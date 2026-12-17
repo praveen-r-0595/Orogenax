@@ -2,16 +2,18 @@ use eframe::egui;
 use egui_flex::{item, Flex, FlexAlign};
 use egui_snarl::NodeId;
 
-use crate::graph::node::{
-    BiomePreset, BrushKind, ColorBlendMode, ColorStop, CombineMode, CurvatureMode, GradientKind,
-    SocketType, SplineKind, TerrainNode, VoronoiMode,
-};
+use crate::graph::node::{BiomePreset, ColorStop, SocketType, TerrainNode};
+use crate::graph::schema::{ParamDescriptor, ParamKind, ParamValue, TerrainNodeMeta};
 use crate::ui::theme;
 
 pub struct Preview2D {
     pub texture: Option<egui::TextureHandle>,
     pub min_val: f32,
     pub max_val: f32,
+    pub min_m: f32,
+    pub max_m: f32,
+    pub mem_bytes: u64,
+    pub slope_hist: [f32; 16],
     pub source_label: String,
     pub last_hash: u64,
 }
@@ -22,6 +24,10 @@ impl Default for Preview2D {
             texture: None,
             min_val: 0.0,
             max_val: 1.0,
+            min_m: 0.0,
+            max_m: 512.0,
+            mem_bytes: 0,
+            slope_hist: [0.0; 16],
             source_label: "None".to_string(),
             last_hash: 0,
         }
@@ -32,6 +38,7 @@ impl Default for Preview2D {
 pub enum InspectorAction {
     ExpandGroup(NodeId),
     SaveMacro(NodeId),
+    OpenSeedExplorer(NodeId),
 }
 
 pub struct InspectorOutput {
@@ -88,16 +95,28 @@ pub fn show_inspector_pane(
     });
 
     ui.add_space(4.0);
-    if theme::pill_button(ui, "Inspect in 3D", false).clicked() {
-        out.inspect_requested = Some((node_id, 0));
-    }
+    ui.horizontal(|ui| {
+        if theme::pill_button(ui, "Inspect in 3D", false).clicked() {
+            out.inspect_requested = Some((node_id, 0));
+        }
+        if theme::pill_button(ui, "Mutate 3x3", false)
+            .on_hover_text("Open 3x3 Seed Variation Matrix for this node")
+            .clicked()
+        {
+            out.action = Some(InspectorAction::OpenSeedExplorer(node_id));
+        }
+    });
     ui.add_space(6.0);
 
     egui::ScrollArea::vertical()
         .id_salt("inspector-scroll")
         .show(ui, |ui| {
             let (changed, action) = theme::section_card(ui, "PARAMETERS", |ui| {
-                draw_node_params(ui, node_id, node, portal_names, scatter_count)
+                let mut changed = draw_schema_params(ui, node);
+                let (extra_changed, action) =
+                    draw_node_extras(ui, node_id, node, portal_names, scatter_count);
+                changed |= extra_changed;
+                (changed, action)
             });
             if changed {
                 out.params_changed = true;
@@ -157,6 +176,41 @@ pub fn show_preview_pane(ui: &mut egui::Ui, preview: &Preview2D) {
             });
         });
 
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(format!("{:.1}m .. {:.1}m", preview.min_m, preview.max_m))
+                .monospace()
+                .size(11.0)
+                .color(p.text_muted),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mem_kb = preview.mem_bytes as f64 / 1024.0;
+            let mem_str = if mem_kb >= 1024.0 {
+                format!("{:.2} MB", mem_kb / 1024.0)
+            } else {
+                format!("{:.0} KB", mem_kb)
+            };
+            ui.label(egui::RichText::new(mem_str).monospace().size(11.0).color(p.text_muted));
+        });
+    });
+
+    // Slope Distribution Histogram (0..90 deg)
+    let hist_w = ui.available_width().max(80.0);
+    let (hrect, _) = ui.allocate_exact_size(egui::vec2(hist_w, 34.0), egui::Sense::hover());
+    let hpainter = ui.painter_at(hrect);
+    hpainter.rect_filled(hrect, 2.0, p.bg_elevated);
+    let bw = hrect.width() / 16.0;
+    for (i, &frac) in preview.slope_hist.iter().enumerate() {
+        let bar_h = (frac.clamp(0.0, 1.0) * (hrect.height() - 4.0)).max(1.0);
+        let bx0 = hrect.left() + i as f32 * bw + 1.0;
+        let bx1 = (bx0 + bw - 2.0).max(bx0 + 1.0);
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(bx0, hrect.bottom() - 2.0 - bar_h),
+            egui::pos2(bx1, hrect.bottom() - 2.0),
+        );
+        hpainter.rect_filled(bar, 1.0, p.accent);
+    }
+
     ui.add_space(6.0);
     if let Some(tex) = &preview.texture {
         let side = ui.available_width().min(ui.available_height()).clamp(96.0, 280.0);
@@ -174,11 +228,14 @@ fn show_preview_block(ui: &mut egui::Ui, preview: &Preview2D) {
     });
 }
 
-fn seed_row(ui: &mut egui::Ui, seed: &mut u32) -> bool {
+fn seed_row(ui: &mut egui::Ui, seed: &mut u32, tooltip: &str) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label("Seed");
-        changed |= ui.add(egui::DragValue::new(seed).range(0..=999_999)).changed();
+        ui.label("Seed").on_hover_text(tooltip);
+        changed |= ui
+            .add(egui::DragValue::new(seed).range(0..=999_999))
+            .on_hover_text(tooltip)
+            .changed();
         if ui.button("Random").clicked() {
             *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223) % 100_000;
             changed = true;
@@ -187,277 +244,154 @@ fn seed_row(ui: &mut egui::Ui, seed: &mut u32) -> bool {
     changed
 }
 
-fn draw_node_params(
+pub fn draw_schema_params(ui: &mut egui::Ui, node: &mut TerrainNode) -> bool {
+    let mut changed = false;
+    let schema = node.param_schema();
+    for desc in schema {
+        changed |= draw_single_param(ui, node, desc);
+    }
+    changed
+}
+
+fn draw_single_param(
     ui: &mut egui::Ui,
-    node_id: NodeId,
     node: &mut TerrainNode,
-    portal_names: &[(String, SocketType)],
-    scatter_count: Option<usize>,
-) -> (bool, Option<InspectorAction>) {
-    let mut c = false;
-    let mut action = None;
-    match node {
-        TerrainNode::Perlin {
-            scale,
-            octaves,
-            persistence,
-            lacunarity,
-            seed,
-            offset,
-        } => {
-            c |= ui.add(egui::Slider::new(scale, 0.5..=16.0).text("Scale")).changed();
-            c |= ui.add(egui::Slider::new(octaves, 1..=10).text("Octaves")).changed();
-            c |= ui.add(egui::Slider::new(persistence, 0.1..=0.9).text("Persistence")).changed();
-            c |= ui.add(egui::Slider::new(lacunarity, 1.2..=3.5).text("Lacunarity")).changed();
+    desc: &ParamDescriptor,
+) -> bool {
+    let Some(val) = node.get_param(desc.key) else {
+        return false;
+    };
+
+    match (desc.kind, val) {
+        (
+            ParamKind::FloatRange {
+                min,
+                max,
+                speed: _,
+                unit,
+            },
+            ParamValue::Float(mut v),
+        ) => {
+            let mut slider = egui::Slider::new(&mut v, min..=max).text(desc.label);
+            if !unit.is_empty() {
+                slider = slider.suffix(format!(" {unit}"));
+            }
+            let resp = ui.add(slider).on_hover_text(desc.tooltip);
+            if resp.changed() {
+                return node.set_param(desc.key, ParamValue::Float(v));
+            }
+            false
+        }
+        (ParamKind::IntRange { min, max, unit }, ParamValue::Int(mut v)) => {
+            let mut slider = egui::Slider::new(&mut v, min..=max).text(desc.label);
+            if !unit.is_empty() {
+                slider = slider.suffix(format!(" {unit}"));
+            }
+            let resp = ui.add(slider).on_hover_text(desc.tooltip);
+            if resp.changed() {
+                return node.set_param(desc.key, ParamValue::Int(v));
+            }
+            false
+        }
+        (ParamKind::Enum { variants }, ParamValue::EnumIdx(mut idx)) => {
+            let selected_text = variants.get(idx).copied().unwrap_or("Unknown");
+            let mut c = false;
+            let resp = egui::ComboBox::from_label(desc.label)
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    for (i, name) in variants.iter().enumerate() {
+                        if ui.selectable_value(&mut idx, i, *name).changed() {
+                            c = true;
+                        }
+                    }
+                });
+            resp.response.on_hover_text(desc.tooltip);
+            if c {
+                return node.set_param(desc.key, ParamValue::EnumIdx(idx));
+            }
+            false
+        }
+        (ParamKind::Bool, ParamValue::Bool(mut v)) => {
+            let resp = ui.checkbox(&mut v, desc.label).on_hover_text(desc.tooltip);
+            if resp.changed() {
+                return node.set_param(desc.key, ParamValue::Bool(v));
+            }
+            false
+        }
+        (ParamKind::Vec2 { speed, unit }, ParamValue::Vec2(mut v)) => {
+            let mut c = false;
             ui.horizontal(|ui| {
-                ui.label("Offset");
-                c |= ui.add(egui::DragValue::new(&mut offset[0]).speed(0.02)).changed();
-                c |= ui.add(egui::DragValue::new(&mut offset[1]).speed(0.02)).changed();
+                ui.label(desc.label).on_hover_text(desc.tooltip);
+                let suffix = if unit.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {unit}")
+                };
+                c |= ui
+                    .add(egui::DragValue::new(&mut v[0]).speed(speed).suffix(suffix.clone()))
+                    .on_hover_text(desc.tooltip)
+                    .changed();
+                c |= ui
+                    .add(egui::DragValue::new(&mut v[1]).speed(speed).suffix(suffix))
+                    .on_hover_text(desc.tooltip)
+                    .changed();
             });
-            c |= seed_row(ui, seed);
+            if c {
+                return node.set_param(desc.key, ParamValue::Vec2(v));
+            }
+            false
         }
-        TerrainNode::Ridged {
-            scale,
-            octaves,
-            lacunarity,
-            gain,
-            sharpness,
-            seed,
-        } => {
-            c |= ui.add(egui::Slider::new(scale, 0.5..=16.0).text("Scale")).changed();
-            c |= ui.add(egui::Slider::new(octaves, 1..=10).text("Octaves")).changed();
-            c |= ui.add(egui::Slider::new(lacunarity, 1.2..=3.5).text("Lacunarity")).changed();
-            c |= ui.add(egui::Slider::new(gain, 0.2..=0.85).text("Gain")).changed();
-            c |= ui.add(egui::Slider::new(sharpness, 0.3..=3.5).text("Sharpness")).changed();
-            c |= seed_row(ui, seed);
-        }
-        TerrainNode::Voronoi {
-            scale,
-            jitter,
-            mode,
-            invert,
-            seed,
-        } => {
-            c |= ui.add(egui::Slider::new(scale, 1.0..=20.0).text("Scale")).changed();
-            c |= ui.add(egui::Slider::new(jitter, 0.0..=1.0).text("Jitter")).changed();
-            egui::ComboBox::from_label("Mode")
-                .selected_text(format!("{mode:?}"))
-                .show_ui(ui, |ui| {
-                    for m in [VoronoiMode::F1, VoronoiMode::F2MinusF1, VoronoiMode::SmoothF1] {
-                        c |= ui.selectable_value(mode, m, format!("{m:?}")).changed();
-                    }
-                });
-            c |= ui.checkbox(invert, "Invert").changed();
-            c |= seed_row(ui, seed);
-        }
-        TerrainNode::Mountain {
-            scale,
-            height,
-            ridge_strength,
-            falloff,
-            seed,
-        } => {
-            c |= ui.add(egui::Slider::new(scale, 0.8..=8.0).text("Scale")).changed();
-            c |= ui.add(egui::Slider::new(height, 0.2..=1.5).text("Height")).changed();
-            c |= ui.add(egui::Slider::new(ridge_strength, 0.0..=1.0).text("Ridge")).changed();
-            c |= ui.add(egui::Slider::new(falloff, 0.5..=2.5).text("Falloff")).changed();
-            c |= seed_row(ui, seed);
-        }
-        TerrainNode::Crater {
-            radius,
-            rim_height,
-            rim_width,
-            floor_depth,
-            breakup,
-            seed,
-        } => {
-            c |= ui.add(egui::Slider::new(radius, 0.1..=0.65).text("Radius")).changed();
-            c |= ui.add(egui::Slider::new(rim_height, 0.1..=1.4).text("Rim Height")).changed();
-            c |= ui.add(egui::Slider::new(rim_width, 0.03..=0.35).text("Rim Width")).changed();
-            c |= ui.add(egui::Slider::new(floor_depth, 0.0..=0.8).text("Floor Depth")).changed();
-            c |= ui.add(egui::Slider::new(breakup, 0.0..=1.0).text("Breakup")).changed();
-            c |= seed_row(ui, seed);
-        }
-        TerrainNode::Gradient {
-            kind,
-            angle,
-            falloff,
-            invert,
-        } => {
-            egui::ComboBox::from_label("Kind")
-                .selected_text(format!("{kind:?}"))
-                .show_ui(ui, |ui| {
-                    for k in [
-                        GradientKind::Linear,
-                        GradientKind::Radial,
-                        GradientKind::Cone,
-                        GradientKind::Plateau,
-                    ] {
-                        c |= ui.selectable_value(kind, k, format!("{k:?}")).changed();
-                    }
-                });
-            c |= ui.add(egui::Slider::new(angle, 0.0..=360.0).text("Angle")).changed();
-            c |= ui.add(egui::Slider::new(falloff, 0.2..=4.0).text("Falloff")).changed();
-            c |= ui.checkbox(invert, "Invert").changed();
-        }
-        TerrainNode::Combine { mode, ratio } => {
-            egui::ComboBox::from_label("Mode")
-                .selected_text(format!("{mode:?}"))
-                .show_ui(ui, |ui| {
-                    for m in [
-                        CombineMode::Add,
-                        CombineMode::Subtract,
-                        CombineMode::Multiply,
-                        CombineMode::Max,
-                        CombineMode::Min,
-                        CombineMode::Screen,
-                        CombineMode::Overlay,
-                        CombineMode::Blend,
-                    ] {
-                        c |= ui.selectable_value(mode, m, format!("{m:?}")).changed();
-                    }
-                });
-            c |= ui.add(egui::Slider::new(ratio, 0.0..=1.0).text("Ratio")).changed();
-        }
-        TerrainNode::Warp {
-            strength,
-            frequency,
-            octaves,
-            seed,
-        } => {
-            c |= ui.add(egui::Slider::new(strength, 0.0..=0.45).text("Strength")).changed();
-            c |= ui.add(egui::Slider::new(frequency, 0.5..=10.0).text("Frequency")).changed();
-            c |= ui.add(egui::Slider::new(octaves, 1..=6).text("Octaves")).changed();
-            c |= seed_row(ui, seed);
-        }
-        TerrainNode::Terrace {
-            steps,
-            sharpness,
-            uniformity,
-        } => {
-            c |= ui.add(egui::Slider::new(steps, 2..=32).text("Steps")).changed();
-            c |= ui.add(egui::Slider::new(sharpness, 0.0..=1.0).text("Sharpness")).changed();
-            c |= ui.add(egui::Slider::new(uniformity, 0.1..=1.0).text("Uniformity")).changed();
-        }
-        TerrainNode::Clamp {
-            min,
-            max,
-            normalize,
-            invert,
-            bias,
-            gain,
-        } => {
-            c |= ui.add(egui::Slider::new(min, 0.0..=1.0).text("Min")).changed();
-            c |= ui.add(egui::Slider::new(max, 0.0..=1.5).text("Max")).changed();
-            c |= ui.checkbox(normalize, "Normalize Range").changed();
-            c |= ui.checkbox(invert, "Invert").changed();
-            c |= ui.add(egui::Slider::new(bias, 0.05..=0.95).text("Bias")).changed();
-            c |= ui.add(egui::Slider::new(gain, 0.05..=0.95).text("Gain")).changed();
-        }
-        TerrainNode::Blur { radius, iterations } => {
-            c |= ui.add(egui::Slider::new(radius, 1.0..=8.0).text("Radius")).changed();
-            c |= ui.add(egui::Slider::new(iterations, 1..=10).text("Iterations")).changed();
-        }
-        TerrainNode::Transform {
-            scale,
-            rotation_deg,
-            offset,
-            tile_mode,
-        } => {
-            c |= ui.add(egui::Slider::new(scale, 0.2..=4.0).text("Scale")).changed();
-            c |= ui.add(egui::Slider::new(rotation_deg, -180.0..=180.0).text("Rotation")).changed();
+        (ParamKind::ColorRgb, ParamValue::ColorRgb(mut rgb)) => {
+            let mut c = false;
             ui.horizontal(|ui| {
-                ui.label("Offset");
-                c |= ui.add(egui::DragValue::new(&mut offset[0]).speed(0.01)).changed();
-                c |= ui.add(egui::DragValue::new(&mut offset[1]).speed(0.01)).changed();
+                ui.label(desc.label).on_hover_text(desc.tooltip);
+                c |= ui.color_edit_button_rgb(&mut rgb).changed();
             });
-            c |= ui.checkbox(tile_mode, "Tile Mode").changed();
+            if c {
+                return node.set_param(desc.key, ParamValue::ColorRgb(rgb));
+            }
+            false
         }
-        TerrainNode::HydraulicErosion {
-            iterations,
-            rain_rate,
-            sediment_capacity,
-            erosion_rate,
-            deposition_rate,
-            evaporation,
-            min_slope,
-        } => {
-            c |= ui.add(egui::Slider::new(iterations, 4..=160).text("Iterations")).changed();
-            c |= ui.add(egui::Slider::new(rain_rate, 0.002..=0.06).text("Rain Rate")).changed();
-            c |= ui.add(egui::Slider::new(sediment_capacity, 0.5..=12.0).text("Capacity")).changed();
-            c |= ui.add(egui::Slider::new(erosion_rate, 0.05..=1.0).text("Erosion Rate")).changed();
-            c |= ui.add(egui::Slider::new(deposition_rate, 0.05..=1.0).text("Deposition")).changed();
-            c |= ui.add(egui::Slider::new(evaporation, 0.005..=0.15).text("Evaporation")).changed();
-            c |= ui.add(egui::Slider::new(min_slope, 0.0..=0.1).text("Min Slope")).changed();
+        (ParamKind::Seed, ParamValue::Seed(mut seed)) => {
+            if seed_row(ui, &mut seed, desc.tooltip) {
+                return node.set_param(desc.key, ParamValue::Seed(seed));
+            }
+            false
         }
-        TerrainNode::ThermalErosion {
-            iterations,
-            talus_angle,
-            strength,
-        } => {
-            c |= ui.add(egui::Slider::new(iterations, 1..=96).text("Iterations")).changed();
-            c |= ui.add(egui::Slider::new(talus_angle, 10.0..=65.0).text("Talus Angle")).changed();
-            c |= ui.add(egui::Slider::new(strength, 0.05..=1.0).text("Strength")).changed();
-        }
-        TerrainNode::SlopeMask {
-            min_angle,
-            max_angle,
-            falloff,
-            height_scale,
-        } => {
-            c |= ui.add(egui::Slider::new(min_angle, 0.0..=85.0).text("Min Angle")).changed();
-            c |= ui.add(egui::Slider::new(max_angle, 5.0..=90.0).text("Max Angle")).changed();
-            c |= ui.add(egui::Slider::new(falloff, 0.02..=1.0).text("Falloff")).changed();
-            c |= ui.add(egui::Slider::new(height_scale, 0.1..=2.0).text("Height Scale")).changed();
-        }
-        TerrainNode::HeightMask {
-            min_height,
-            max_height,
-            falloff,
-        } => {
-            c |= ui.add(egui::Slider::new(min_height, 0.0..=1.0).text("Min Height")).changed();
-            c |= ui.add(egui::Slider::new(max_height, 0.0..=1.5).text("Max Height")).changed();
-            c |= ui.add(egui::Slider::new(falloff, 0.01..=0.5).text("Falloff")).changed();
-        }
-        TerrainNode::CurvatureMask {
-            mode,
-            strength,
-            radius,
-        } => {
-            egui::ComboBox::from_label("Mode")
-                .selected_text(format!("{mode:?}"))
-                .show_ui(ui, |ui| {
-                    for m in [CurvatureMode::All, CurvatureMode::Convex, CurvatureMode::Concave] {
-                        c |= ui.selectable_value(mode, m, format!("{m:?}")).changed();
+        (ParamKind::AssetPath { extensions }, ParamValue::AssetPath(mut path)) => {
+            let mut c = false;
+            ui.label(desc.label).on_hover_text(desc.tooltip);
+            ui.horizontal(|ui| {
+                c |= ui.text_edit_singleline(&mut path).changed();
+                if ui.button("Browse...").clicked() {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("Assets", extensions)
+                        .pick_file()
+                    {
+                        path = p.to_string_lossy().to_string();
+                        c = true;
                     }
-                });
-            c |= ui.add(egui::Slider::new(strength, 0.2..=6.0).text("Strength")).changed();
-            c |= ui.add(egui::Slider::new(radius, 1.0..=6.0).text("Radius")).changed();
+                }
+            });
+            if c {
+                return node.set_param(desc.key, ParamValue::AssetPath(path));
+            }
+            false
         }
-        TerrainNode::AmbientOcclusion {
-            radius,
-            samples,
-            strength,
-            height_scale,
-        } => {
-            c |= ui.add(egui::Slider::new(radius, 0.01..=0.25).text("Radius")).changed();
-            c |= ui.add(egui::Slider::new(samples, 4..=16).text("Samples")).changed();
-            c |= ui.add(egui::Slider::new(strength, 0.1..=2.5).text("Strength")).changed();
-            c |= ui.add(egui::Slider::new(height_scale, 0.1..=2.0).text("Height Scale")).changed();
-        }
-        TerrainNode::ColorRamp { stops } => {
+        (ParamKind::ColorRamp, ParamValue::ColorStops(mut stops)) => {
+            let mut c = false;
             ui.strong("Biome Presets");
             ui.horizontal_wrapped(|ui| {
                 for preset in BiomePreset::all() {
                     if ui.button(preset.label()).clicked() {
-                        *stops = preset.stops();
+                        stops = preset.stops();
                         c = true;
                     }
                 }
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.strong("Color Stops");
+                ui.strong(desc.label);
                 if stops.len() < 8 && ui.button("+ Stop").clicked() {
                     stops.push(ColorStop {
                         pos: 0.5,
@@ -488,33 +422,123 @@ fn draw_node_params(
                 stops.remove(idx);
                 c = true;
             }
+            if c {
+                return node.set_param(desc.key, ParamValue::ColorStops(stops));
+            }
+            false
         }
-        TerrainNode::ColorBlend { opacity, mode } => {
-            egui::ComboBox::from_label("Mode")
-                .selected_text(format!("{mode:?}"))
-                .show_ui(ui, |ui| {
-                    for m in [
-                        ColorBlendMode::Normal,
-                        ColorBlendMode::Multiply,
-                        ColorBlendMode::Overlay,
-                    ] {
-                        c |= ui.selectable_value(mode, m, format!("{m:?}")).changed();
+        (ParamKind::Curve, ParamValue::Curve(mut points)) => {
+            let mut c = false;
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong(format!("{} ({})", desc.label, points.len()));
+                if ui.button("+ Pt").clicked() {
+                    let next = points
+                        .last()
+                        .map(|p| [(p[0] + 0.08).min(0.95), (p[1] + 0.08).min(0.95)])
+                        .unwrap_or([0.5, 0.5]);
+                    points.push(next);
+                    c = true;
+                }
+                if points.len() > 2 && ui.button("- Last").clicked() {
+                    points.pop();
+                    c = true;
+                }
+            });
+            let plot_size = egui::vec2(ui.available_width().max(140.0), 110.0);
+            let (rect, resp) = ui.allocate_exact_size(plot_size, egui::Sense::click_and_drag());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 3.0, egui::Color32::from_gray(24));
+            painter.rect_stroke(
+                rect,
+                3.0,
+                egui::Stroke::new(1.0, egui::Color32::from_gray(64)),
+                egui::StrokeKind::Inside,
+            );
+            for step in 1..4 {
+                let f = step as f32 * 0.25;
+                let gx = egui::lerp(rect.left()..=rect.right(), f);
+                let gy = egui::lerp(rect.bottom()..=rect.top(), f);
+                painter.line_segment(
+                    [egui::pos2(gx, rect.top()), egui::pos2(gx, rect.bottom())],
+                    egui::Stroke::new(1.0, egui::Color32::from_gray(40)),
+                );
+                painter.line_segment(
+                    [egui::pos2(rect.left(), gy), egui::pos2(rect.right(), gy)],
+                    egui::Stroke::new(1.0, egui::Color32::from_gray(40)),
+                );
+            }
+            let to_screen = |p: [f32; 2]| {
+                egui::pos2(
+                    egui::lerp(rect.left()..=rect.right(), p[0].clamp(0.0, 1.0)),
+                    egui::lerp(rect.bottom()..=rect.top(), p[1].clamp(0.0, 1.0)),
+                )
+            };
+            if let Some(pos) = resp.interact_pointer_pos() {
+                if resp.dragged() || resp.clicked() {
+                    let nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                    let ny = ((rect.bottom() - pos.y) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                    if let Some((best_idx, _)) = points
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, a), (_, b)| {
+                            let da = (a[0] - nx).hypot(a[1] - ny);
+                            let db = (b[0] - nx).hypot(b[1] - ny);
+                            da.total_cmp(&db)
+                        })
+                    {
+                        points[best_idx] = [nx, ny];
+                        c = true;
                     }
+                }
+            }
+            if points.len() >= 2 {
+                let mut sorted = points.clone();
+                sorted.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                let screen_pts: Vec<egui::Pos2> = sorted.into_iter().map(to_screen).collect();
+                painter.add(egui::Shape::line(
+                    screen_pts,
+                    egui::Stroke::new(1.8, egui::Color32::from_rgb(130, 185, 240)),
+                ));
+            }
+            for pt in &points {
+                painter.circle_filled(to_screen(*pt), 3.8, egui::Color32::from_rgb(235, 240, 248));
+            }
+            for (idx, pt) in points.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(format!("#{idx}"));
+                    c |= ui
+                        .add(egui::DragValue::new(&mut pt[0]).range(0.0..=1.0).speed(0.005))
+                        .changed();
+                    c |= ui
+                        .add(egui::DragValue::new(&mut pt[1]).range(0.0..=1.0).speed(0.005))
+                        .changed();
                 });
-            c |= ui.add(egui::Slider::new(opacity, 0.0..=1.0).text("Opacity")).changed();
+            }
+            if c {
+                return node.set_param(desc.key, ParamValue::Curve(points));
+            }
+            false
         }
-        TerrainNode::PortalOut { name, socket } => {
+        _ => false,
+    }
+}
+
+fn draw_node_extras(
+    ui: &mut egui::Ui,
+    node_id: NodeId,
+    node: &mut TerrainNode,
+    portal_names: &[(String, SocketType)],
+    scatter_count: Option<usize>,
+) -> (bool, Option<InspectorAction>) {
+    let mut c = false;
+    let mut action = None;
+    match node {
+        TerrainNode::PortalOut { name, .. } => {
             ui.horizontal(|ui| {
                 ui.label("Portal Name");
                 c |= ui.text_edit_singleline(name).changed();
             });
-            egui::ComboBox::from_label("Socket")
-                .selected_text(format!("{socket:?}"))
-                .show_ui(ui, |ui| {
-                    for s in [SocketType::Heightfield, SocketType::Mask, SocketType::Color] {
-                        c |= ui.selectable_value(socket, s, format!("{s:?}")).changed();
-                    }
-                });
         }
         TerrainNode::PortalIn { name, socket } => {
             ui.horizontal(|ui| {
@@ -534,13 +558,6 @@ fn draw_node_params(
                         }
                     });
             }
-            egui::ComboBox::from_label("Socket")
-                .selected_text(format!("{socket:?}"))
-                .show_ui(ui, |ui| {
-                    for s in [SocketType::Heightfield, SocketType::Mask, SocketType::Color] {
-                        c |= ui.selectable_value(socket, s, format!("{s:?}")).changed();
-                    }
-                });
         }
         TerrainNode::Group {
             name,
@@ -563,58 +580,13 @@ fn draw_node_params(
                 }
             });
         }
-        TerrainNode::FileInput {
-            path,
-            is_color,
-            normalize,
-            invert,
-            r16_size,
-        } => {
-            ui.label("External File (.png, .r16, .raw, .jpg, .bmp, .tga)");
-            ui.horizontal(|ui| {
-                c |= ui.text_edit_singleline(path).changed();
-                if ui.button("Browse...").clicked() {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("Heightmaps & Images", &["png", "r16", "raw", "jpg", "jpeg", "bmp", "tga"])
-                        .pick_file()
-                    {
-                        *path = p.to_string_lossy().to_string();
-                        c = true;
-                    }
-                }
-            });
-            c |= ui.checkbox(is_color, "Color Map (RGBA)").changed();
-            if !*is_color {
-                c |= ui.checkbox(normalize, "Normalize [0..1]").changed();
-                c |= ui.checkbox(invert, "Invert").changed();
-                c |= ui
-                    .add(egui::DragValue::new(r16_size).range(16..=8192).prefix("RAW Size: "))
-                    .changed();
-            }
-        }
         TerrainNode::Sculpt {
-            delta,
-            revision,
-            strength,
-            brush,
-            radius,
-            falloff,
-            ..
+            delta, revision, ..
         } => {
             ui.label(
                 egui::RichText::new("Drag LMB on 3D terrain to sculpt (RMB/Alt+LMB orbits)")
                     .size(11.0),
             );
-            ui.horizontal_wrapped(|ui| {
-                for b in BrushKind::all() {
-                    if ui.selectable_label(*brush == *b, b.label()).clicked() {
-                        *brush = *b;
-                    }
-                }
-            });
-            ui.add(egui::Slider::new(radius, 0.02..=0.35).text("Radius"));
-            ui.add(egui::Slider::new(strength, 0.02..=1.0).text("Strength"));
-            ui.add(egui::Slider::new(falloff, 0.0..=1.0).text("Falloff"));
             if ui.button("Clear Sculpt").clicked() {
                 delta.fill(0.0);
                 *revision += 1;
@@ -622,170 +594,85 @@ fn draw_node_params(
             }
         }
         TerrainNode::MaskPaint {
-            values,
-            revision,
-            brush,
-            radius,
-            falloff,
-            strength,
-            ..
+            values, revision, ..
         } => {
             ui.label(
                 egui::RichText::new("Drag LMB on 3D terrain to paint mask (RMB/Alt+LMB orbits)")
                     .size(11.0),
             );
-            ui.horizontal_wrapped(|ui| {
-                for b in BrushKind::all() {
-                    if ui.selectable_label(*brush == *b, b.label()).clicked() {
-                        *brush = *b;
-                    }
-                }
-            });
-            ui.add(egui::Slider::new(radius, 0.02..=0.35).text("Radius"));
-            ui.add(egui::Slider::new(strength, 0.05..=1.0).text("Strength"));
-            ui.add(egui::Slider::new(falloff, 0.0..=1.0).text("Falloff"));
             if ui.button("Clear Mask").clicked() {
                 values.fill(0.0);
                 *revision += 1;
                 c = true;
             }
         }
-        TerrainNode::Spline {
-            kind,
-            points,
-            width,
-            falloff,
-            depth,
-            smoothness,
-        } => {
+        TerrainNode::Spline { .. } => {
             ui.label(
                 egui::RichText::new("Drag handles in 3D · Shift+Click terrain to add point")
                     .size(11.0),
             );
-            egui::ComboBox::from_label("Kind")
-                .selected_text(format!("{kind:?}"))
-                .show_ui(ui, |ui| {
-                    c |= ui.selectable_value(kind, SplineKind::Road, "Road").changed();
-                    c |= ui.selectable_value(kind, SplineKind::River, "River").changed();
-                });
-            c |= ui.add(egui::Slider::new(width, 0.005..=0.12).text("Width")).changed();
-            c |= ui.add(egui::Slider::new(falloff, 0.005..=0.2).text("Falloff")).changed();
-            c |= ui.add(egui::Slider::new(depth, 0.01..=0.4).text("Depth / Blend")).changed();
-            c |= ui.add(egui::Slider::new(smoothness, 2..=20).text("Smoothness")).changed();
-
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.strong(format!("Control Points ({})", points.len()));
-                if ui.button("+ Pt").clicked() {
-                    let next = points
-                        .last()
-                        .map(|p| [(p[0] + 0.08).min(0.95), (p[1] + 0.08).min(0.95)])
-                        .unwrap_or([0.5, 0.5]);
-                    points.push(next);
-                    c = true;
-                }
-                if points.len() > 2 && ui.button("- Last").clicked() {
-                    points.pop();
-                    c = true;
-                }
-            });
-            for (idx, pt) in points.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(format!("#{idx}"));
-                    c |= ui
-                        .add(egui::DragValue::new(&mut pt[0]).range(0.0..=1.0).speed(0.005))
-                        .changed();
-                    c |= ui
-                        .add(egui::DragValue::new(&mut pt[1]).range(0.0..=1.0).speed(0.005))
-                        .changed();
-                });
-            }
         }
-        TerrainNode::ColorErosion {
+        TerrainNode::Stamp { .. } => {
+            ui.label(
+                egui::RichText::new("Drag gizmo in 3D to move Stamp · Shift+Drag to scale/rotate")
+                    .size(11.0),
+            );
+        }
+        TerrainNode::HydraulicErosion {
             iterations,
             rain_rate,
             sediment_capacity,
             erosion_rate,
             deposition_rate,
             evaporation,
-            color_advect,
-            sediment_tint,
+            min_slope,
+            downcutting,
+            lateral_erosion,
+            rock_softness,
+            suspended_ratio,
+            preset,
+            ..
         } => {
-            c |= ui.add(egui::Slider::new(iterations, 4..=120).text("Iterations")).changed();
-            c |= ui.add(egui::Slider::new(rain_rate, 0.002..=0.06).text("Rain Rate")).changed();
-            c |= ui.add(egui::Slider::new(sediment_capacity, 0.5..=12.0).text("Capacity")).changed();
-            c |= ui.add(egui::Slider::new(erosion_rate, 0.05..=1.0).text("Erosion")).changed();
-            c |= ui.add(egui::Slider::new(deposition_rate, 0.05..=1.0).text("Deposition")).changed();
-            c |= ui.add(egui::Slider::new(evaporation, 0.005..=0.15).text("Evaporation")).changed();
-            c |= ui.add(egui::Slider::new(color_advect, 0.0..=1.5).text("Color Advect")).changed();
-            ui.horizontal(|ui| {
-                ui.label("Sediment Tint");
-                c |= ui.color_edit_button_rgb(sediment_tint).changed();
+            use crate::graph::node::ErosionPreset;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Presets:");
+                for p_kind in [
+                    ErosionPreset::Alpine,
+                    ErosionPreset::Canyon,
+                    ErosionPreset::Badlands,
+                    ErosionPreset::GentleRolling,
+                    ErosionPreset::Coastal,
+                ] {
+                    if ui.selectable_label(*preset == p_kind, p_kind.label()).clicked() {
+                        *preset = p_kind;
+                        if let Some((it, r, cap, er, dep, ev, ms, dc, lat, soft, susp)) = p_kind.params() {
+                            *iterations = it;
+                            *rain_rate = r;
+                            *sediment_capacity = cap;
+                            *erosion_rate = er;
+                            *deposition_rate = dep;
+                            *evaporation = ev;
+                            *min_slope = ms;
+                            *downcutting = dc;
+                            *lateral_erosion = lat;
+                            *rock_softness = soft;
+                            *suspended_ratio = susp;
+                        }
+                        c = true;
+                    }
+                }
             });
         }
-        TerrainNode::RiversLakes {
-            river_threshold,
-            carve_depth,
-            carve_width,
-            lake_min_depth,
-            max_lake_depth,
-        } => {
-            c |= ui.add(egui::Slider::new(river_threshold, 0.1..=0.85).text("River Threshold")).changed();
-            c |= ui.add(egui::Slider::new(carve_depth, 0.0..=0.4).text("Carve Depth")).changed();
-            c |= ui.add(egui::Slider::new(carve_width, 0..=5).text("Channel Width")).changed();
-            c |= ui.add(egui::Slider::new(lake_min_depth, 0.001..=0.05).text("Lake Min Depth")).changed();
-            c |= ui.add(egui::Slider::new(max_lake_depth, 0.05..=1.0).text("Max Lake Depth")).changed();
-        }
-        TerrainNode::Snowfield {
-            altitude,
-            max_slope,
-            depth,
-            drift_iters,
-            wind_angle,
-        } => {
-            c |= ui.add(egui::Slider::new(altitude, 0.0..=1.0).text("Snowline Alt")).changed();
-            c |= ui.add(egui::Slider::new(max_slope, 15.0..=80.0).text("Max Slope")).changed();
-            c |= ui.add(egui::Slider::new(depth, 0.01..=0.4).text("Depth")).changed();
-            c |= ui.add(egui::Slider::new(drift_iters, 0..=48).text("Drift Iters")).changed();
-            c |= ui.add(egui::Slider::new(wind_angle, 0.0..=360.0).text("Wind Angle")).changed();
-        }
-        TerrainNode::Glacier {
-            iterations,
-            snowline,
-            flow_rate,
-            carve_strength,
-            ice_thickness,
-        } => {
-            c |= ui.add(egui::Slider::new(iterations, 4..=64).text("Iterations")).changed();
-            c |= ui.add(egui::Slider::new(snowline, 0.1..=0.95).text("Snowline")).changed();
-            c |= ui.add(egui::Slider::new(flow_rate, 0.05..=1.0).text("Ice Flow")).changed();
-            c |= ui.add(egui::Slider::new(carve_strength, 0.0..=1.2).text("Carve Strength")).changed();
-            c |= ui.add(egui::Slider::new(ice_thickness, 0.02..=0.4).text("Max Ice")).changed();
-        }
-        TerrainNode::DebrisScatter {
-            min_slope,
-            max_slope,
-            density,
-            min_spacing,
-            rock_scale,
-            embed_strength,
-            seed,
-        } => {
+        TerrainNode::DebrisScatter { .. } | TerrainNode::AssetScatter { .. } => {
             if let Some(cnt) = scatter_count {
                 ui.label(egui::RichText::new(format!("Scatter Points: {cnt}")).monospace());
             }
-            c |= ui.add(egui::Slider::new(min_slope, 0.0..=75.0).text("Min Slope")).changed();
-            c |= ui.add(egui::Slider::new(max_slope, 10.0..=89.0).text("Max Slope")).changed();
-            c |= ui.add(egui::Slider::new(density, 0.05..=1.0).text("Density")).changed();
-            c |= ui.add(egui::Slider::new(min_spacing, 0.012..=0.15).text("Min Spacing")).changed();
-            c |= ui.add(egui::Slider::new(rock_scale, 0.005..=0.08).text("Rock Scale")).changed();
-            c |= ui.add(egui::Slider::new(embed_strength, 0.0..=0.15).text("Embed Relief")).changed();
-            c |= seed_row(ui, seed);
         }
         TerrainNode::Output => {
             ui.label("Final graph output node.");
             ui.label("Connect Height, Color, and up to 4 RGBA Splat masks for Game Pack export.");
         }
+        _ => {}
     }
     (c, action)
 }

@@ -1,24 +1,69 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use eframe::egui::emath::TSTransform;
-use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect, Stroke, Ui};
 use egui_snarl::ui::{AnyPins, PinInfo, SnarlPin, SnarlStyle, SnarlViewer, SnarlWidget};
 use egui_snarl::{InPin, InPinId, NodeId, OutPin, OutPinId, Snarl};
 
-use super::can_connect;
+use super::diagnostics::{DiagnosticSeverity, NodeDiagnostic};
 use super::node::{NodeCategory, TerrainNode};
+use super::ops::{knife_cut_wires, try_auto_splice_node};
+use super::{can_connect, GraphBackdrop, GraphDoc, NodeFlags};
 use crate::ui::theme::{self, StudioPalette};
 
-#[derive(Default)]
+pub struct GraphOverlayData<'a> {
+    pub node_flags: &'a mut BTreeMap<String, NodeFlags>,
+    pub compare_node: &'a mut Option<(usize, NodeId, usize)>,
+    pub diagnostics: &'a [NodeDiagnostic],
+    pub cook_ms: &'a HashMap<(usize, NodeId), f32>,
+    pub thumbnails: &'a HashMap<(usize, NodeId), egui::TextureId>,
+    pub backdrops: &'a [GraphBackdrop],
+    pub show_thumbnails: bool,
+}
+
 pub struct SnarlCanvasState {
     pub node_screen_rects: HashMap<NodeId, Rect>,
     pub out_pin_screen_pos: HashMap<OutPinId, Pos2>,
+    pub in_pin_screen_pos: HashMap<InPinId, Pos2>,
     pub dropped_wire_menu_shown: bool,
     pub marquee_start: Option<Pos2>,
     pub marquee_current: Option<Pos2>,
     pub marquee_locked_transform: Option<TSTransform>,
     pub last_transform: TSTransform,
     pub last_snarl_selection: Vec<NodeId>,
+    pub knife_mode: bool,
+    pub knife_start: Option<Pos2>,
+    pub knife_current: Option<Pos2>,
+    pub show_minimap: bool,
+    pub show_thumbnails: bool,
+    pub dragging_node: Option<NodeId>,
+}
+
+impl Default for SnarlCanvasState {
+    fn default() -> Self {
+        Self {
+            node_screen_rects: HashMap::new(),
+            out_pin_screen_pos: HashMap::new(),
+            in_pin_screen_pos: HashMap::new(),
+            dropped_wire_menu_shown: false,
+            marquee_start: None,
+            marquee_current: None,
+            marquee_locked_transform: None,
+            last_transform: TSTransform::IDENTITY,
+            last_snarl_selection: Vec::new(),
+            knife_mode: false,
+            knife_start: None,
+            knife_current: None,
+            show_minimap: true,
+            show_thumbnails: true,
+            dragging_node: None,
+        }
+    }
+}
+
+fn minimap_rect(canvas_rect: Rect) -> Rect {
+    let size = vec2(148.0, 90.0);
+    Rect::from_min_size(canvas_rect.right_bottom() - size - vec2(10.0, 10.0), size)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -36,6 +81,7 @@ pub fn show_snarl_with_marquee(
     graph_changed: &mut bool,
     expand_requested: &mut Option<NodeId>,
     save_macro_requested: &mut Option<NodeId>,
+    overlays: Option<GraphOverlayData<'_>>,
 ) {
     canvas.dropped_wire_menu_shown = false;
     let canvas_rect = ui.available_rect_before_wrap();
@@ -53,22 +99,78 @@ pub fn show_snarl_with_marquee(
             )
         });
 
-    if canvas.marquee_start.is_none()
+    let palette = theme::palette_for_ui(ui);
+
+    // Paint backdrops behind graph nodes
+    if let Some(ref ov) = overlays {
+        let painter = ui.painter_at(canvas_rect);
+        for bd in ov.backdrops.iter().filter(|b| b.sheet == active_sheet) {
+            let r_graph = Rect::from_min_max(pos2(bd.min[0], bd.min[1]), pos2(bd.max[0], bd.max[1]));
+            let r_screen = canvas.last_transform.mul_rect(r_graph);
+            let col = Color32::from_rgb(bd.color[0], bd.color[1], bd.color[2]);
+            painter.rect(
+                r_screen,
+                6.0,
+                Color32::from_rgba_unmultiplied(bd.color[0], bd.color[1], bd.color[2], 32),
+                Stroke::new(1.2, col),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                r_screen.left_top() + vec2(8.0, 5.0),
+                egui::Align2::LEFT_TOP,
+                &bd.title,
+                egui::FontId::proportional(12.0),
+                col,
+            );
+        }
+    }
+
+    let has_minimap =
+        canvas.show_minimap && canvas_rect.width() > 260.0 && canvas_rect.height() > 180.0;
+    let mm_rect = minimap_rect(canvas_rect);
+    let over_minimap = press_pos.map(|p| has_minimap && mm_rect.contains(p)).unwrap_or(false);
+
+    let knife_gesture = canvas.knife_mode || (alt_down && shift_down);
+    if knife_gesture && primary_pressed && !over_minimap && !egui::Popup::is_any_open(ui.ctx()) {
+        if let Some(pos) = press_pos {
+            if canvas_rect.contains(pos) {
+                canvas.knife_start = Some(pos);
+                canvas.knife_current = Some(pos);
+            }
+        }
+    } else if canvas.knife_start.is_some() && primary_down {
+        if let Some(pos) = latest_pos {
+            canvas.knife_current = Some(pos);
+        }
+    }
+
+    if canvas.knife_start.is_none()
+        && canvas.marquee_start.is_none()
         && primary_pressed
         && !middle_down
         && !alt_down
+        && !over_minimap
         && !egui::Popup::is_any_open(ui.ctx())
     {
         if let Some(pos) = press_pos {
             let over_node = canvas
                 .node_screen_rects
-                .values()
-                .any(|r| r.expand(10.0).contains(pos));
+                .iter()
+                .find(|(_, r)| r.expand(10.0).contains(pos))
+                .map(|(id, _)| *id);
             let over_pin = canvas
                 .out_pin_screen_pos
                 .values()
-                .any(|p| p.distance(pos) <= 14.0);
-            if canvas_rect.contains(pos) && !over_node && !over_pin {
+                .any(|p| p.distance(pos) <= 14.0)
+                || canvas
+                    .in_pin_screen_pos
+                    .values()
+                    .any(|p| p.distance(pos) <= 14.0);
+            if let Some(nid) = over_node {
+                if !over_pin {
+                    canvas.dragging_node = Some(nid);
+                }
+            } else if canvas_rect.contains(pos) && !over_pin {
                 canvas.marquee_start = Some(pos);
                 canvas.marquee_current = Some(pos);
                 canvas.marquee_locked_transform = Some(canvas.last_transform);
@@ -80,8 +182,13 @@ pub fn show_snarl_with_marquee(
         }
     }
 
+    let lock_tx = if canvas.knife_start.is_some() {
+        Some(canvas.last_transform)
+    } else {
+        canvas.marquee_locked_transform
+    };
+
     let widget = SnarlWidget::new().id_salt(id_salt).style(style.clone());
-    let palette = theme::palette_for_ui(ui);
     let mut viewer = TerrainSnarlViewer {
         selected,
         selected_set,
@@ -93,10 +200,12 @@ pub fn show_snarl_with_marquee(
         save_macro_requested,
         node_screen_rects: &mut canvas.node_screen_rects,
         out_pin_screen_pos: &mut canvas.out_pin_screen_pos,
+        in_pin_screen_pos: Some(&mut canvas.in_pin_screen_pos),
         dropped_wire_menu_shown: &mut canvas.dropped_wire_menu_shown,
-        lock_transform: canvas.marquee_locked_transform,
+        lock_transform: lock_tx,
         to_global: canvas.last_transform,
         palette,
+        overlays,
     };
 
     widget.show(snarl, &mut viewer, ui);
@@ -107,6 +216,51 @@ pub fn show_snarl_with_marquee(
     canvas
         .out_pin_screen_pos
         .retain(|pin, _| snarl.get_node(pin.node).is_some());
+    canvas
+        .in_pin_screen_pos
+        .retain(|pin, _| snarl.get_node(pin.node).is_some());
+
+    // Handle drop-node-onto-wire auto-splice on drag release
+    if !primary_down {
+        if let Some(drag_id) = canvas.dragging_node.take() {
+            if let Some(&rect) = canvas.node_screen_rects.get(&drag_id) {
+                if try_auto_splice_node(
+                    snarl,
+                    drag_id,
+                    rect,
+                    &canvas.out_pin_screen_pos,
+                    &canvas.in_pin_screen_pos,
+                ) {
+                    *graph_changed = true;
+                }
+            }
+        }
+    }
+
+    // Handle knife wire-cut line drawing and cut execution
+    if let (Some(k0), Some(k1)) = (canvas.knife_start, canvas.knife_current) {
+        ui.painter_at(canvas_rect).line_segment(
+            [k0, k1],
+            Stroke::new(2.2, Color32::from_rgb(239, 68, 68)),
+        );
+        if !primary_down {
+            if k0.distance(k1) > 6.0 {
+                let cut = knife_cut_wires(
+                    snarl,
+                    k0,
+                    k1,
+                    &canvas.out_pin_screen_pos,
+                    &canvas.in_pin_screen_pos,
+                );
+                if cut > 0 {
+                    *graph_changed = true;
+                }
+            }
+            canvas.knife_start = None;
+            canvas.knife_current = None;
+            ui.ctx().request_repaint();
+        }
+    }
 
     // Sync egui-snarl's built-in Shift+Left-Drag selection if active
     let snarl_sel = SnarlWidget::new()
@@ -167,6 +321,55 @@ pub fn show_snarl_with_marquee(
             ui.ctx().request_repaint();
         }
     }
+
+    // Paint Minimap overlay
+    if has_minimap && !canvas.node_screen_rects.is_empty() {
+        let painter = ui.painter_at(canvas_rect);
+        painter.rect(
+            mm_rect,
+            4.0,
+            Color32::from_rgba_unmultiplied(
+                palette.bg_chrome.r(),
+                palette.bg_chrome.g(),
+                palette.bg_chrome.b(),
+                215,
+            ),
+            Stroke::new(1.0, palette.border_strong),
+            egui::StrokeKind::Inside,
+        );
+
+        let mut min_pt = pos2(f32::INFINITY, f32::INFINITY);
+        let mut max_pt = pos2(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (id, _) in snarl.node_ids() {
+            if let Some(info) = snarl.get_node_info(id) {
+                min_pt.x = min_pt.x.min(info.pos.x);
+                min_pt.y = min_pt.y.min(info.pos.y);
+                max_pt.x = max_pt.x.max(info.pos.x + 170.0);
+                max_pt.y = max_pt.y.max(info.pos.y + 95.0);
+            }
+        }
+        if min_pt.x.is_finite() {
+            let inner = mm_rect.shrink(6.0);
+            let span_x = (max_pt.x - min_pt.x).max(200.0);
+            let span_y = (max_pt.y - min_pt.y).max(120.0);
+            let scale = (inner.width() / span_x).min(inner.height() / span_y);
+            for (id, node) in snarl.node_ids() {
+                if let Some(info) = snarl.get_node_info(id) {
+                    let rx = inner.left() + (info.pos.x - min_pt.x) * scale;
+                    let ry = inner.top() + (info.pos.y - min_pt.y) * scale;
+                    let rw = (160.0 * scale).max(4.0);
+                    let rh = (80.0 * scale).max(3.0);
+                    let is_sel = selected_set.contains(&id) || *selected == Some(id);
+                    let fill = if is_sel {
+                        palette.accent
+                    } else {
+                        node.category().header_color()
+                    };
+                    painter.rect_filled(Rect::from_min_size(pos2(rx, ry), vec2(rw, rh)), 1.5, fill);
+                }
+            }
+        }
+    }
 }
 
 pub struct TerrainSnarlViewer<'a> {
@@ -180,10 +383,12 @@ pub struct TerrainSnarlViewer<'a> {
     pub save_macro_requested: &'a mut Option<NodeId>,
     pub node_screen_rects: &'a mut HashMap<NodeId, Rect>,
     pub out_pin_screen_pos: &'a mut HashMap<OutPinId, Pos2>,
+    pub in_pin_screen_pos: Option<&'a mut HashMap<InPinId, Pos2>>,
     pub dropped_wire_menu_shown: &'a mut bool,
     pub lock_transform: Option<TSTransform>,
     pub to_global: TSTransform,
     pub palette: StudioPalette,
+    pub overlays: Option<GraphOverlayData<'a>>,
 }
 
 impl<'a> TerrainSnarlViewer<'a> {
@@ -198,6 +403,28 @@ impl<'a> TerrainSnarlViewer<'a> {
             self.selected_set.insert(node);
             *self.selected = Some(node);
         }
+    }
+
+    fn flags_for(&self, node: NodeId) -> NodeFlags {
+        let key = GraphDoc::node_flag_key(self.active_sheet, node);
+        self.overlays
+            .as_ref()
+            .and_then(|ov| ov.node_flags.get(&key).cloned())
+            .unwrap_or_default()
+    }
+
+    fn node_diag_severity(&self, node: NodeId) -> Option<DiagnosticSeverity> {
+        let ov = self.overlays.as_ref()?;
+        let mut worst: Option<DiagnosticSeverity> = None;
+        for d in ov.diagnostics {
+            if d.sheet == self.active_sheet && d.node == node {
+                match d.severity {
+                    DiagnosticSeverity::Error => return Some(DiagnosticSeverity::Error),
+                    DiagnosticSeverity::Warning => worst = Some(DiagnosticSeverity::Warning),
+                }
+            }
+        }
+        worst
     }
 }
 
@@ -214,11 +441,21 @@ impl<'a> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a> {
         _outputs: &[OutPin],
         snarl: &Snarl<TerrainNode>,
     ) -> egui::Frame {
-        let color = snarl
-            .get_node(node)
-            .map(|n| n.category().header_color())
-            .unwrap_or(self.palette.border_strong);
-        default.fill(color)
+        let flags = self.flags_for(node);
+        let color = if let Some([r, g, b]) = flags.custom_color {
+            Color32::from_rgb(r, g, b)
+        } else {
+            snarl
+                .get_node(node)
+                .map(|n| n.category().header_color())
+                .unwrap_or(self.palette.border_strong)
+        };
+        let fill = if flags.bypassed {
+            color.gamma_multiply(0.55)
+        } else {
+            color
+        };
+        default.fill(fill)
     }
 
     fn node_frame(
@@ -229,6 +466,16 @@ impl<'a> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a> {
         _outputs: &[OutPin],
         _snarl: &Snarl<TerrainNode>,
     ) -> egui::Frame {
+        match self.node_diag_severity(node) {
+            Some(DiagnosticSeverity::Error) => {
+                return default.stroke(Stroke::new(2.5, Color32::from_rgb(239, 68, 68)));
+            }
+            Some(DiagnosticSeverity::Warning) => {
+                return default.stroke(Stroke::new(2.0, Color32::from_rgb(245, 158, 11)));
+            }
+            None => {}
+        }
+
         if *self.selected == Some(node) {
             default.stroke(Stroke::new(2.0, self.palette.accent))
         } else if self.selected_set.contains(&node) {
@@ -253,6 +500,28 @@ impl<'a> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a> {
         let is_inspected = *self.inspected_sheet == self.active_sheet
             && self.inspected.map(|(id, _)| id == node).unwrap_or(false);
         let shift = ui.input(|i| i.modifiers.shift);
+        let flags = self.flags_for(node);
+        let is_compare = self
+            .overlays
+            .as_ref()
+            .and_then(|ov| *ov.compare_node)
+            .map(|(s, id, _)| s == self.active_sheet && id == node)
+            .unwrap_or(false);
+        let cook_ms = self
+            .overlays
+            .as_ref()
+            .and_then(|ov| ov.cook_ms.get(&(self.active_sheet, node)).copied());
+        let diag_msgs: Vec<(DiagnosticSeverity, String)> = self
+            .overlays
+            .as_ref()
+            .map(|ov| {
+                ov.diagnostics
+                    .iter()
+                    .filter(|d| d.sheet == self.active_sheet && d.node == node)
+                    .map(|d| (d.severity, format!("[{}] {}", d.code, d.message)))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         ui.horizontal(|ui| {
             let label_resp = ui.add(
@@ -265,6 +534,67 @@ impl<'a> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a> {
             );
             if label_resp.clicked() {
                 self.select_node(node, shift);
+            }
+
+            if !diag_msgs.is_empty() {
+                let is_err = diag_msgs
+                    .iter()
+                    .any(|(s, _)| *s == DiagnosticSeverity::Error);
+                let col = if is_err {
+                    Color32::from_rgb(254, 202, 202)
+                } else {
+                    Color32::from_rgb(254, 240, 138)
+                };
+                let tip = diag_msgs
+                    .iter()
+                    .map(|(_, m)| m.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ui.label(egui::RichText::new("[!]").strong().size(11.0).color(col))
+                    .on_hover_text(tip);
+            }
+
+            if flags.bypassed {
+                ui.label(
+                    egui::RichText::new("[M]")
+                        .size(10.5)
+                        .color(Color32::from_rgb(254, 215, 170)),
+                )
+                .on_hover_text("Bypassed / Muted (M)");
+            }
+            if flags.frozen {
+                ui.label(
+                    egui::RichText::new("[F]")
+                        .size(10.5)
+                        .color(Color32::from_rgb(165, 243, 252)),
+                )
+                .on_hover_text("Frozen / Cache-Locked (L)");
+            }
+            if is_compare {
+                ui.label(
+                    egui::RichText::new("[A]")
+                        .size(10.5)
+                        .color(Color32::from_rgb(253, 224, 71)),
+                )
+                .on_hover_text("Compare A reference (C)");
+            }
+            if flags.mark_export {
+                ui.label(
+                    egui::RichText::new("[E]")
+                        .size(10.5)
+                        .color(Color32::from_rgb(167, 243, 208)),
+                )
+                .on_hover_text("Marked for Export (E)");
+            }
+
+            if let Some(ms) = cook_ms {
+                if ms >= 0.05 {
+                    ui.label(
+                        egui::RichText::new(format!("{ms:.1}ms"))
+                            .size(10.0)
+                            .color(Color32::from_rgba_unmultiplied(255, 255, 255, 185)),
+                    );
+                }
             }
 
             let eye_text = if is_inspected { "[Eye*]" } else { "[Eye]" };
@@ -280,7 +610,7 @@ impl<'a> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a> {
             .frame(false);
             if ui
                 .add(eye_btn)
-                .on_hover_text("Pin 3D Viewport & 2D Preview to this node")
+                .on_hover_text("Display / Pin 3D Viewport to this node (D)")
                 .clicked()
             {
                 self.select_node(node, false);
@@ -288,6 +618,34 @@ impl<'a> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a> {
                 *self.inspected = Some((node, 0));
             }
         });
+    }
+
+    fn has_footer(&mut self, node: &TerrainNode) -> bool {
+        let _ = node;
+        self.overlays
+            .as_ref()
+            .map(|ov| ov.show_thumbnails && !ov.thumbnails.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn show_footer(
+        &mut self,
+        node: NodeId,
+        _inputs: &[InPin],
+        _outputs: &[OutPin],
+        ui: &mut Ui,
+        _snarl: &mut Snarl<TerrainNode>,
+    ) {
+        if let Some(tex) = self
+            .overlays
+            .as_ref()
+            .filter(|ov| ov.show_thumbnails)
+            .and_then(|ov| ov.thumbnails.get(&(self.active_sheet, node)).copied())
+        {
+            ui.vertical_centered(|ui| {
+                ui.image((tex, vec2(48.0, 48.0)));
+            });
+        }
     }
 
     fn inputs(&mut self, node: &TerrainNode) -> usize {
@@ -316,8 +674,13 @@ impl<'a> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a> {
         };
 
         let shift = ui.input(|i| i.modifiers.shift);
-        if ui.label(label).clicked() {
+        let resp = ui.add(egui::Label::new(label).sense(egui::Sense::click()));
+        if resp.clicked() {
             self.select_node(pin.id.node, shift);
+        }
+        let local_pin = Pos2::new(ui.max_rect().left() + 3.5, resp.rect.center().y);
+        if let Some(map) = self.in_pin_screen_pos.as_deref_mut() {
+            map.insert(pin.id, self.to_global * local_pin);
         }
         PinInfo::circle().with_fill(color)
     }
@@ -620,11 +983,79 @@ impl<'a> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a> {
         ui: &mut Ui,
         snarl: &mut Snarl<TerrainNode>,
     ) {
-        if ui.button("Inspect in 3D").clicked() {
+        if ui.button("Display / Inspect in 3D (D)").clicked() {
             self.select_node(node, false);
             *self.inspected_sheet = self.active_sheet;
             *self.inspected = Some((node, 0));
             ui.close();
+        }
+        let sheet = self.active_sheet;
+        let key = GraphDoc::node_flag_key(sheet, node);
+        if let Some(ov) = self.overlays.as_mut() {
+            let mut flags = ov.node_flags.get(&key).cloned().unwrap_or_default();
+            if ui
+                .checkbox(&mut flags.bypassed, "Bypass / Mute (M)")
+                .changed()
+            {
+                ov.node_flags.insert(key.clone(), flags.clone());
+                *self.graph_changed = true;
+                ui.close();
+            }
+            if ui
+                .checkbox(&mut flags.frozen, "Freeze / Cache-Lock (L)")
+                .changed()
+            {
+                ov.node_flags.insert(key.clone(), flags.clone());
+                *self.graph_changed = true;
+                ui.close();
+            }
+            if ui
+                .checkbox(&mut flags.mark_export, "Mark for Export (E)")
+                .changed()
+            {
+                ov.node_flags.insert(key.clone(), flags.clone());
+                *self.graph_changed = true;
+                ui.close();
+            }
+            let is_cmp = ov
+                .compare_node
+                .map(|(s, id, _)| s == sheet && id == node)
+                .unwrap_or(false);
+            if ui
+                .button(if is_cmp {
+                    "Clear Compare A (C)"
+                } else {
+                    "Set Compare A (C)"
+                })
+                .clicked()
+            {
+                *ov.compare_node = if is_cmp {
+                    None
+                } else {
+                    Some((sheet, node, 0))
+                };
+                *self.graph_changed = true;
+                ui.close();
+            }
+            ui.menu_button("Color Tag", |ui| {
+                let tags: [(&str, Option<[u8; 3]>); 7] = [
+                    ("Default", None),
+                    ("Slate", Some([71, 85, 105])),
+                    ("Red", Some([185, 28, 28])),
+                    ("Amber", Some([180, 83, 9])),
+                    ("Emerald", Some([4, 120, 87])),
+                    ("Cyan", Some([14, 116, 144])),
+                    ("Violet", Some([109, 40, 217])),
+                ];
+                for (name, col) in tags {
+                    if ui.button(name).clicked() {
+                        flags.custom_color = col;
+                        ov.node_flags.insert(key.clone(), flags.clone());
+                        *self.graph_changed = true;
+                        ui.close();
+                    }
+                }
+            });
         }
         if matches!(snarl.get_node(node), Some(TerrainNode::Group { .. })) {
             if ui.button("Expand Group").clicked() {

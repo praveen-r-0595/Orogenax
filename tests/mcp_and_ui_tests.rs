@@ -5,7 +5,7 @@ use egui_snarl::ui::{SnarlStyle, SnarlWidget};
 use egui_snarl::{InPinId, NodeId, OutPinId};
 use serde_json::{json, Value};
 
-use orogenax::app::{default_dock_state, StudioTab};
+use orogenax::app::{build_dock_layout, default_dock_state, LayoutPreset, StudioTab};
 use orogenax::graph::node::TerrainNode;
 use orogenax::graph::presets::{build_preset, PresetKind};
 use orogenax::graph::viewer::{show_snarl_with_marquee, SnarlCanvasState, TerrainSnarlViewer};
@@ -45,10 +45,12 @@ fn run_snarl_frame(
                 save_macro_requested: &mut save_macro_req,
                 node_screen_rects: node_rects,
                 out_pin_screen_pos: out_pins,
+                in_pin_screen_pos: None,
                 dropped_wire_menu_shown: &mut dropped_shown,
                 lock_transform: None,
                 to_global: egui::emath::TSTransform::IDENTITY,
                 palette: theme::palette(ThemeMode::Dark),
+                overlays: None,
             };
             SnarlWidget::new()
                 .id_salt(("test-snarl", doc.active_sheet))
@@ -282,10 +284,12 @@ fn test_node_selection_and_inspector_seed_headless() {
                     save_macro_requested: &mut save_macro_req,
                     node_screen_rects: node_rects,
                     out_pin_screen_pos: out_pins,
+                    in_pin_screen_pos: None,
                     dropped_wire_menu_shown: &mut dropped_shown,
                     lock_transform: None,
                     to_global: egui::emath::TSTransform::IDENTITY,
                     palette: theme::palette(ThemeMode::Dark),
+                    overlays: None,
                 };
                 SnarlWidget::new()
                     .id_salt(("test-sel", doc.active_sheet))
@@ -570,6 +574,7 @@ fn test_marquee_drag_select_and_delete_output() {
                     &mut graph_changed,
                     &mut expand_req,
                     &mut save_macro_req,
+                    None,
                 );
             });
         });
@@ -912,8 +917,10 @@ fn test_dark_light_themes_and_studio_chrome_headless() {
                     preview_res: 512,
                     build_res: 2048,
                     eval_ms: 4.2,
+                    cache_bytes: 16 * 1024 * 1024,
+                    eval_progress: None,
                     status_msg: Some("Ready"),
-                    open_tabs: [true; 5],
+                    open_tabs: [true; 7],
                 };
                 let mut actions = Vec::new();
                 title_h = chrome::show_title_bar(ui, &state, &mut actions).rect.height();
@@ -989,4 +996,52 @@ fn test_dark_light_themes_and_studio_chrome_headless() {
     let status_json: Value =
         serde_json::from_str(status["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(status_json["theme"], "light");
+}
+
+#[test]
+fn test_view05_layout_presets_and_vram_hud() {
+    for preset in [
+        LayoutPreset::SplitGraph3D,
+        LayoutPreset::FullGraph,
+        LayoutPreset::ViewportFocus,
+    ] {
+        let dock = build_dock_layout(preset);
+        for tab in StudioTab::ALL {
+            assert!(
+                dock.find_tab(&tab).is_some(),
+                "LayoutPreset::{preset:?} must contain tab {tab:?}"
+            );
+        }
+    }
+
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, ThemeMode::Dark);
+    let mut status_ok = false;
+    let mut out = ctx.run_ui(base_input(0.0, vec![]), |ui| {
+        let state = ChromeState {
+            doc_title: "Alpine Peaks",
+            theme_mode: ThemeMode::Dark,
+            active_preset: Some(PresetKind::AlpinePeaks),
+            can_undo: false,
+            can_redo: false,
+            can_group: false,
+            node_count: 10,
+            wire_count: 9,
+            selected_count: 1,
+            sheet_name: "Main",
+            inspected_label: "Output",
+            preview_res: 512,
+            build_res: 2048,
+            eval_ms: 3.1,
+            cache_bytes: 24 * 1024 * 1024,
+            eval_progress: None,
+            status_msg: Some("Ready"),
+            open_tabs: [true; 7],
+        };
+        let mut actions = Vec::new();
+        let resp = chrome::show_status_bar(ui, &state, &mut actions);
+        status_ok = resp.rect.height() >= 20.0;
+    });
+    out.textures_delta.clear();
+    assert!(status_ok);
 }

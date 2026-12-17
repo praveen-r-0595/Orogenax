@@ -19,6 +19,61 @@ fn sample_clamped(uv: vec2<f32>, res: u32) -> f32 {
     return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
 }
 
+fn sample_texel(ix: i32, iy: i32, res: u32) -> f32 {
+    let cx = clamp(ix, 0, i32(res) - 1);
+    let cy = clamp(iy, 0, i32(res) - 1);
+    return in_a[u32(cy) * res + u32(cx)];
+}
+
+fn cubic_weight(x: f32) -> f32 {
+    let ax = abs(x);
+    if (ax <= 1.0) {
+        return 1.5 * ax * ax * ax - 2.5 * ax * ax + 1.0;
+    } else if (ax < 2.0) {
+        return -0.5 * ax * ax * ax + 2.5 * ax * ax - 4.0 * ax + 2.0;
+    }
+    return 0.0;
+}
+
+fn lanczos2_weight(x: f32) -> f32 {
+    let ax = abs(x);
+    if (ax < 1e-4) {
+        return 1.0;
+    } else if (ax >= 2.0) {
+        return 0.0;
+    }
+    let pix = 3.14159265 * ax;
+    return (sin(pix) / pix) * (sin(pix * 0.5) / (pix * 0.5));
+}
+
+fn sample_filtered(uv: vec2<f32>, res: u32, filter_mode: u32) -> f32 {
+    let max_i = f32(res - 1u);
+    let p = clamp(uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)) * max_i;
+    if (filter_mode == 0u) {
+        let ix = i32(round(p.x));
+        let iy = i32(round(p.y));
+        return sample_texel(ix, iy, res);
+    } else if (filter_mode == 1u) {
+        return sample_clamped(uv, res);
+    }
+    let ix0 = i32(floor(p.x));
+    let iy0 = i32(floor(p.y));
+    let fx = p.x - f32(ix0);
+    let fy = p.y - f32(iy0);
+    var sum = 0.0;
+    var wsum = 0.0;
+    for (var dy = -1; dy <= 2; dy = dy + 1) {
+        let wy = select(lanczos2_weight(f32(dy) - fy), cubic_weight(f32(dy) - fy), filter_mode == 2u);
+        for (var dx = -1; dx <= 2; dx = dx + 1) {
+            let wx = select(lanczos2_weight(f32(dx) - fx), cubic_weight(f32(dx) - fx), filter_mode == 2u);
+            let w = wx * wy;
+            sum = sum + sample_texel(ix0 + dx, iy0 + dy, res) * w;
+            wsum = wsum + w;
+        }
+    }
+    return sum / max(abs(wsum), 1e-5);
+}
+
 fn sample_b_clamped(uv: vec2<f32>, res: u32) -> f32 {
     let max_i = f32(res - 1u);
     let p = clamp(uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)) * max_i;
@@ -44,6 +99,7 @@ fn cs_combine(@builtin(global_invocation_id) gid: vec3<u32>) {
     let has_mask = (uniforms.u.w & 1u) != 0u;
     let m = select(1.0, clamp(in_mask[idx], 0.0, 1.0), has_mask);
     let ratio = uniforms.p0.x * m;
+    let k = max(uniforms.p0.y, 1e-4);
     let mode = uniforms.u.y;
 
     var res_val = a;
@@ -72,9 +128,38 @@ fn cs_combine(@builtin(global_invocation_id) gid: vec3<u32>) {
         let bc = clamp(b, 0.0, 1.0);
         let ov = select(1.0 - 2.0 * (1.0 - ac) * (1.0 - bc), 2.0 * ac * bc, ac < 0.5);
         res_val = mix(a, ov, ratio);
-    } else {
+    } else if (mode == 7u) {
         // Blend
         res_val = mix(a, b, ratio);
+    } else if (mode == 8u) {
+        // Divide
+        let denom = select(-max(abs(b), 1e-4), max(abs(b), 1e-4), b >= 0.0);
+        res_val = mix(a, clamp(a / denom, -1.0, 2.0), ratio);
+    } else if (mode == 9u) {
+        // Average
+        res_val = mix(a, 0.5 * (a + b), ratio);
+    } else if (mode == 10u) {
+        // SmoothMin (polynomial smin)
+        let h = max(k - abs(a - b), 0.0) / k;
+        let smin_v = min(a, b) - h * h * k * 0.25;
+        res_val = mix(a, smin_v, ratio);
+    } else if (mode == 11u) {
+        // SmoothMax
+        let h = max(k - abs(a - b), 0.0) / k;
+        let smax_v = max(a, b) + h * h * k * 0.25;
+        res_val = mix(a, smax_v, ratio);
+    } else if (mode == 12u) {
+        // Difference
+        res_val = mix(a, abs(a - b), ratio);
+    } else {
+        // HeightBlend
+        let sharp = max(uniforms.p0.y, 0.02);
+        let ma = a + (1.0 - ratio);
+        let mb = b + ratio;
+        let mx = max(ma, mb);
+        let wa = exp((ma - mx) / sharp);
+        let wb = exp((mb - mx) / sharp);
+        res_val = (a * wa + b * wb) / max(wa + wb, 1e-5);
     }
 
     out_field[idx] = clamp(res_val, -1.0, 2.0);
@@ -84,24 +169,44 @@ fn cs_combine(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn cs_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
     let res = uniforms.u.x;
     if (gid.x >= res || gid.y >= res) { return; }
-    let uv = vec2<f32>(f32(gid.x), f32(gid.y)) / max(f32(res - 1u), 1.0);
+    var p = vec2<f32>(f32(gid.x), f32(gid.y)) / max(f32(res - 1u), 1.0);
     let strength = uniforms.p0.x;
     let freq = uniforms.p0.y;
+    let dir_bias = clamp(uniforms.p0.z, 0.0, 1.0);
+    let dir_vec = vec2<f32>(uniforms.p0.w, uniforms.p1.x);
     let octaves = uniforms.u.y;
     let seed = uniforms.u.z;
-    let has_field = (uniforms.u.w & 1u) != 0u;
+    let flags = uniforms.u.w;
+    let has_field = (flags & 1u) != 0u;
+    let has_mask = (flags & 2u) != 0u;
+    let curl_mode = (flags & 4u) != 0u;
+    let passes = clamp((flags >> 4u) & 15u, 1u, 8u);
+    let idx = gid.y * res + gid.x;
+    let mask_m = select(1.0, clamp(in_mask[idx], 0.0, 1.0), has_mask);
+    let step_str = (strength * mask_m) / f32(passes);
 
-    var dx = fbm2d(uv * freq, octaves, 0.5, 2.0, seed) - 0.5;
-    var dy = fbm2d(uv * freq + vec2<f32>(5.2, 1.7), octaves, 0.5, 2.0, seed + 41u) - 0.5;
-    if (has_field) {
-        let eps = 1.0 / max(f32(res - 1u), 1.0);
-        let gx = sample_b_clamped(uv + vec2<f32>(eps, 0.0), res) - sample_b_clamped(uv - vec2<f32>(eps, 0.0), res);
-        let gy = sample_b_clamped(uv + vec2<f32>(0.0, eps), res) - sample_b_clamped(uv - vec2<f32>(0.0, eps), res);
-        dx = dx * 0.4 + gx * 8.0;
-        dy = dy * 0.4 + gy * 8.0;
+    for (var pass_i = 0u; pass_i < passes; pass_i = pass_i + 1u) {
+        let p_seed = seed + pass_i * 73u;
+        var disp = vec2<f32>(0.0, 0.0);
+        if (curl_mode) {
+            let c = curl2d(p * freq, p_seed) * 0.22;
+            disp = c;
+        } else {
+            let dx = fbm2d(p * freq, octaves, 0.5, 2.0, p_seed) - 0.5;
+            let dy = fbm2d(p * freq + vec2<f32>(5.2, 1.7), octaves, 0.5, 2.0, p_seed + 41u) - 0.5;
+            disp = vec2<f32>(dx, dy);
+        }
+        disp = mix(disp, dir_vec * (0.45 + length(disp)), dir_bias);
+        if (has_field) {
+            let eps = 1.0 / max(f32(res - 1u), 1.0);
+            let gx = sample_b_clamped(p + vec2<f32>(eps, 0.0), res) - sample_b_clamped(p - vec2<f32>(eps, 0.0), res);
+            let gy = sample_b_clamped(p + vec2<f32>(0.0, eps), res) - sample_b_clamped(p - vec2<f32>(0.0, eps), res);
+            disp = disp * 0.4 + vec2<f32>(gx, gy) * 8.0;
+        }
+        p = p + disp * step_str;
     }
 
-    out_field[gid.y * res + gid.x] = sample_clamped(uv + vec2<f32>(dx, dy) * strength, res);
+    out_field[idx] = sample_clamped(p, res);
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -203,11 +308,21 @@ fn cs_blur_v(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn cs_transform(@builtin(global_invocation_id) gid: vec3<u32>) {
     let res = uniforms.u.x;
     if (gid.x >= res || gid.y >= res) { return; }
-    let uv = vec2<f32>(f32(gid.x), f32(gid.y)) / max(f32(res - 1u), 1.0);
+    var uv = vec2<f32>(f32(gid.x), f32(gid.y)) / max(f32(res - 1u), 1.0);
     let scale = max(uniforms.p0.x, 0.05);
     let ang = radians(uniforms.p0.y);
     let offset = uniforms.p0.zw;
-    let tile = (uniforms.u.w & 1u) != 0u;
+    let crop_min = uniforms.p1.xy;
+    let crop_max = uniforms.p1.zw;
+    let flags = uniforms.u.w;
+    let tile = (flags & 1u) != 0u;
+    let flip_x = (flags & 2u) != 0u;
+    let flip_y = (flags & 4u) != 0u;
+    let filter_mode = (flags >> 3u) & 3u;
+
+    if (flip_x) { uv.x = 1.0 - uv.x; }
+    if (flip_y) { uv.y = 1.0 - uv.y; }
+    uv = mix(crop_min, crop_max, uv);
 
     let centered = (uv - vec2<f32>(0.5, 0.5)) / scale;
     let c = cos(ang);
@@ -217,5 +332,103 @@ fn cs_transform(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (tile) {
         suv = fract(suv);
     }
-    out_field[gid.y * res + gid.x] = sample_clamped(suv, res);
+    out_field[gid.y * res + gid.x] = sample_filtered(suv, res, filter_mode);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_edge_falloff(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let res = uniforms.u.x;
+    if (gid.x >= res || gid.y >= res) { return; }
+    let idx = gid.y * res + gid.x;
+    let uv = world_uv(gid.xy, uniforms);
+    let width = clamp(uniforms.p0.x, 0.01, 0.5);
+    let power = max(uniforms.p0.y, 0.1);
+    let shape = uniforms.u.y;
+    let seed = uniforms.u.z;
+
+    let d = abs(uv - vec2<f32>(0.5, 0.5)) * 2.0;
+    var r = 0.0;
+    if (shape == 0u) {
+        r = length(d);
+    } else if (shape == 1u) {
+        r = max(d.x, d.y);
+    } else if (shape == 3u) {
+        let j = (fbm2d(uv * 5.0, 4u, 0.5, 2.0, seed) - 0.5) * 0.25;
+        r = length(d) + j;
+    } else {
+        r = pow(pow(d.x, 3.0) + pow(d.y, 3.0), 1.0 / 3.0);
+    }
+    let start_r = max(1.0 - width * 2.0, 0.0);
+    let t = clamp((1.0 - r) / max(1.0 - start_r, 1e-4), 0.0, 1.0);
+    let env = pow(smoothstep(0.0, 1.0, t), power);
+    out_field[idx] = in_a[idx] * env;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_mask_utility(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let res = uniforms.u.x;
+    if (gid.x >= res || gid.y >= res) { return; }
+    let idx = gid.y * res + gid.x;
+    let op = uniforms.u.y;
+    let seed = uniforms.u.z;
+    let r = i32(clamp(uniforms.u.w, 1u, 16u));
+    let low = uniforms.p0.x;
+    let high = uniforms.p0.y;
+    let strength = uniforms.p0.z;
+    let norm_min = uniforms.p1.x;
+    let norm_max = uniforms.p1.y;
+    let x = i32(gid.x);
+    let y = i32(gid.y);
+    let v = in_a[idx];
+    var out_v = v;
+
+    if (op == 0u) {
+        // Levels
+        out_v = clamp((v - low) / max(high - low, 1e-5), 0.0, 1.0);
+    } else if (op == 1u) {
+        // AutoLevel
+        out_v = clamp((v - norm_min) / max(norm_max - norm_min, 1e-5), 0.0, 1.0);
+    } else if (op == 2u) {
+        // HistogramScan (pos=low, contrast=high)
+        let w = mix(0.45, 0.01, clamp(high, 0.0, 1.0));
+        out_v = smoothstep(low - w, low + w, v);
+    } else if (op == 3u) {
+        // Dilate (max in window)
+        var mv = v;
+        for (var dy = -r; dy <= r; dy = dy + 1) {
+            for (var dx = -r; dx <= r; dx = dx + 1) {
+                mv = max(mv, sample_texel(x + dx, y + dy, res));
+            }
+        }
+        out_v = mv;
+    } else if (op == 4u) {
+        // Erode (min in window)
+        var mv = v;
+        for (var dy = -r; dy <= r; dy = dy + 1) {
+            for (var dx = -r; dx <= r; dx = dx + 1) {
+                mv = min(mv, sample_texel(x + dx, y + dy, res));
+            }
+        }
+        out_v = mv;
+    } else if (op == 5u) {
+        // Sharpen
+        let avg = (
+            sample_texel(x - 1, y, res) + sample_texel(x + 1, y, res)
+            + sample_texel(x, y - 1, res) + sample_texel(x, y + 1, res)
+        ) * 0.25;
+        out_v = clamp(v + (v - avg) * strength, 0.0, 1.0);
+    } else if (op == 6u) {
+        // NoiseBreakup
+        let uv = vec2<f32>(f32(gid.x), f32(gid.y)) / max(f32(res - 1u), 1.0);
+        let disp = vec2<f32>(
+            fbm2d(uv * 8.0, 4u, 0.5, 2.0, seed) - 0.5,
+            fbm2d(uv * 8.0 + vec2<f32>(4.1, 2.3), 4u, 0.5, 2.0, seed + 29u) - 0.5
+        ) * strength * 0.05;
+        out_v = clamp(sample_clamped(uv + disp, res), 0.0, 1.0);
+    } else {
+        // Quantize
+        let steps = max(f32(r), 2.0);
+        out_v = clamp(round(v * steps) / steps, 0.0, 1.0);
+    }
+    out_field[idx] = out_v;
 }

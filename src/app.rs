@@ -1,5 +1,5 @@
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, ColorImage, Vec2};
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
@@ -7,27 +7,40 @@ use egui_flex::{item, Flex, FlexAlign};
 use egui_snarl::ui::SnarlStyle;
 use egui_snarl::NodeId;
 
-use crate::engine::buffers::{read_color_field, read_scalar_field, FieldFormat, GpuField};
-use crate::engine::sculpt::{apply_sculpt_dab, sample_grid_bilinear, subdivide_spline_points};
-use crate::engine::GpuEngine;
-use crate::export::export_game_pack;
-use crate::export::heightmap::compute_min_max;
-use crate::graph::node::{BrushKind, SplineKind, TerrainNode};
-use crate::graph::presets::{build_preset, PresetKind};
-use crate::graph::viewer::{show_snarl_with_marquee, SnarlCanvasState};
-use crate::graph::{
-    collapse_to_group, expand_group, instantiate_macro, GraphDoc, HistoryStack, MacroDef,
+use crate::core::{AutosaveManager, CameraBookmark, CameraState, ProjectFile};
+use crate::engine::buffers::GpuField;
+use crate::engine::gameplay::{analyze_walkability, evaluate_sightline, subdivide_spline_curve};
+use crate::engine::scatter::ScatterInstance;
+use crate::engine::scheduler::{AsyncComputeScheduler, ComputeJobResult};
+use crate::engine::sculpt::{
+    apply_sculpt_dab, apply_sculpt_dab_ex, sample_grid_bilinear, BrushOptions,
 };
+use crate::engine::{EvalProfile, EvalProgress, GpuEngine};
+use crate::export::export_game_pack;
+use crate::graph::diagnostics::{validate_graph, DiagnosticSeverity, NodeDiagnostic};
+use crate::graph::node::{BrushKind, SplineKind, TerrainNode};
+use crate::graph::ops::{auto_layout_snarl, copy_nodes, paste_nodes, GraphClipboard};
+use crate::graph::presets::{build_preset, PresetKind};
+use crate::graph::viewer::{show_snarl_with_marquee, GraphOverlayData, SnarlCanvasState};
+use crate::graph::{
+    collapse_to_group, expand_group, instantiate_macro, GraphBackdrop, GraphBookmark, GraphDoc,
+    HistoryStack, InlineModifier, MacroDef,
+};
+use crate::graph::schema::{ParamKind, ParamValue, TerrainNodeMeta};
 use crate::mcp::{execute_tool, ControlBridge, ControlRequest, ToolContext};
 use crate::ui::chrome::{self, ChromeAction, ChromeState};
 use crate::ui::export_dialog::{show_export_dialog, ExportDialogState};
 use crate::ui::inspector::{show_inspector_pane, show_preview_pane, InspectorAction, Preview2D};
-use crate::ui::library::{show_node_library, NodeLibraryState};
+use crate::ui::library::{show_material_slots_browser, show_node_library, NodeLibraryState};
+use crate::ui::seed_explorer::{
+    generate_seed_mutations, populate_seed_explorer_textures, show_seed_explorer_window,
+    SeedExplorerAction, SeedExplorerState,
+};
 use crate::ui::theme::{self, ThemeMode};
 use crate::ui::viewport_bar::show_viewport_bar;
-use crate::viewport::camera::OrbitCamera;
+use crate::viewport::camera::{CameraMode, OrbitCamera};
 use crate::viewport::raycast::raycast_heightfield;
-use crate::viewport::{ViewportRenderer, ViewportSettings};
+use crate::viewport::{ScaleRefPropKind, ShadingMode, ViewportRenderer, ViewportSettings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StudioTab {
@@ -36,15 +49,19 @@ pub enum StudioTab {
     NodeLibrary,
     Inspector,
     Preview2D,
+    Outliner,
+    ExportPanel,
 }
 
 impl StudioTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Viewport3D,
         Self::NodeGraph,
         Self::NodeLibrary,
         Self::Inspector,
         Self::Preview2D,
+        Self::Outliner,
+        Self::ExportPanel,
     ];
 
     pub fn label(self) -> &'static str {
@@ -54,18 +71,85 @@ impl StudioTab {
             Self::NodeLibrary => "Node Library",
             Self::Inspector => "Inspector",
             Self::Preview2D => "2D Preview",
+            Self::Outliner => "Outliner",
+            Self::ExportPanel => "Export",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutPreset {
+    SplitGraph3D,
+    FullGraph,
+    ViewportFocus,
+}
+
+impl LayoutPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SplitGraph3D => "Split Graph + 3D",
+            Self::FullGraph => "Full Graph Focus",
+            Self::ViewportFocus => "Viewport + Inspector",
+        }
+    }
+}
+
+pub fn build_dock_layout(preset: LayoutPreset) -> DockState<StudioTab> {
+    match preset {
+        LayoutPreset::SplitGraph3D => {
+            let mut dock = DockState::new(vec![StudioTab::Viewport3D]);
+            let surface = dock.main_surface_mut();
+            let [center, _lib] = surface.split_left(
+                NodeIndex::root(),
+                0.17,
+                vec![StudioTab::NodeLibrary, StudioTab::Outliner],
+            );
+            let [center, right] = surface.split_right(center, 0.74, vec![StudioTab::Inspector]);
+            let [_vp, _graph] = surface.split_below(center, 0.48, vec![StudioTab::NodeGraph]);
+            let [_insp, _prev] = surface.split_below(
+                right,
+                0.66,
+                vec![StudioTab::Preview2D, StudioTab::ExportPanel],
+            );
+            dock
+        }
+        LayoutPreset::FullGraph => {
+            let mut dock = DockState::new(vec![StudioTab::NodeGraph]);
+            let surface = dock.main_surface_mut();
+            let [center, _lib] = surface.split_left(
+                NodeIndex::root(),
+                0.16,
+                vec![StudioTab::NodeLibrary, StudioTab::Outliner],
+            );
+            let [_graph, right] = surface.split_right(center, 0.78, vec![StudioTab::Viewport3D]);
+            let [_vp, _insp] = surface.split_below(
+                right,
+                0.38,
+                vec![StudioTab::Inspector, StudioTab::Preview2D, StudioTab::ExportPanel],
+            );
+            dock
+        }
+        LayoutPreset::ViewportFocus => {
+            let mut dock = DockState::new(vec![StudioTab::Viewport3D]);
+            let surface = dock.main_surface_mut();
+            let [vp, right] = surface.split_right(NodeIndex::root(), 0.76, vec![StudioTab::Inspector]);
+            let [_vp, _graph] = surface.split_below(
+                vp,
+                0.78,
+                vec![StudioTab::NodeGraph, StudioTab::NodeLibrary, StudioTab::Outliner],
+            );
+            let [_insp, _prev] = surface.split_below(
+                right,
+                0.62,
+                vec![StudioTab::Preview2D, StudioTab::ExportPanel],
+            );
+            dock
         }
     }
 }
 
 pub fn default_dock_state() -> DockState<StudioTab> {
-    let mut dock = DockState::new(vec![StudioTab::Viewport3D]);
-    let surface = dock.main_surface_mut();
-    let [center, _lib] = surface.split_left(NodeIndex::root(), 0.17, vec![StudioTab::NodeLibrary]);
-    let [center, right] = surface.split_right(center, 0.74, vec![StudioTab::Inspector]);
-    let [_vp, _graph] = surface.split_below(center, 0.48, vec![StudioTab::NodeGraph]);
-    let [_insp, _prev] = surface.split_below(right, 0.66, vec![StudioTab::Preview2D]);
-    dock
+    build_dock_layout(LayoutPreset::SplitGraph3D)
 }
 
 struct MatGenTabViewer<'a> {
@@ -97,6 +181,8 @@ impl<'a> TabViewer for MatGenTabViewer<'a> {
             StudioTab::NodeLibrary => self.app.show_library_pane(ui),
             StudioTab::Inspector => self.app.show_inspector_dock_pane(ui, !self.has_preview_tab),
             StudioTab::Preview2D => show_preview_pane(ui, &self.app.preview_2d),
+            StudioTab::Outliner => self.app.show_outliner_pane(ui),
+            StudioTab::ExportPanel => self.app.show_export_dock_pane(ui),
         }
     }
 }
@@ -106,9 +192,11 @@ pub struct MatGenApp {
     history: HistoryStack,
     selected_set: HashSet<NodeId>,
     active_preset: Option<PresetKind>,
-    engine: GpuEngine,
+    engine: Arc<Mutex<GpuEngine>>,
+    scheduler: AsyncComputeScheduler,
     viewport: ViewportRenderer,
     camera: OrbitCamera,
+    camera_bookmarks: [Option<CameraBookmark>; 9],
     vp_settings: ViewportSettings,
     snarl_style: SnarlStyle,
     preview_2d: Preview2D,
@@ -118,14 +206,41 @@ pub struct MatGenApp {
     canvas: SnarlCanvasState,
     quick_add_open: bool,
     quick_add_query: String,
+    command_palette_open: bool,
+    command_palette_query: String,
+    outliner_filter: String,
     last_eval_ms: f32,
+    last_edit_time: std::time::Instant,
+    idle_upgraded: bool,
+    active_progress: Option<EvalProgress>,
     dirty_eval: bool,
+    doc_revision: u64,
     status_msg: Option<String>,
+    inspected_fields: (Option<GpuField>, Option<GpuField>, Option<GpuField>),
+    compare_height: Option<GpuField>,
+    hole_mask: Option<GpuField>,
+    scatter_preview: Vec<ScatterInstance>,
+    node_cook_ms: HashMap<(usize, NodeId), f32>,
+    node_thumb_textures: HashMap<(usize, NodeId), egui::TextureHandle>,
+    non_finite_nodes: HashSet<(usize, NodeId)>,
+    diagnostics: Vec<NodeDiagnostic>,
+    cache_bytes: u64,
+    clipboard: Option<GraphClipboard>,
+    dummy_scalar: GpuField,
+    dummy_color: GpuField,
     viewport_heights: Vec<f32>,
     viewport_heights_res: u32,
     flatten_target: f32,
+    ramp_start: Option<([f32; 2], f32)>,
     active_spline_handle: Option<usize>,
+    active_sightline_handle: Option<usize>,
+    dragging_sun_gizmo: bool,
     theme_mode: ThemeMode,
+    autosave: AutosaveManager,
+    show_recovery_prompt: bool,
+    seed_explorer: SeedExplorerState,
+    templates_open: bool,
+    new_var_name: String,
     control: Option<ControlBridge>,
 }
 
@@ -154,13 +269,20 @@ impl MatGenApp {
         let device = Arc::new(rs.device.clone());
         let queue = Arc::new(rs.queue.clone());
 
-        let engine = GpuEngine::new(device.clone(), queue.clone());
-        let viewport = ViewportRenderer::new(device, queue);
+        let mut raw_engine = GpuEngine::new(device.clone(), queue.clone());
         let doc = build_preset(PresetKind::AlpinePeaks);
+        let dummy_scalar = raw_engine.dummy_scalar_field(doc.preview_res);
+        let dummy_color = raw_engine.dummy_color_field(doc.preview_res);
+        let engine = Arc::new(Mutex::new(raw_engine));
+        let scheduler = AsyncComputeScheduler::new(engine.clone());
+        let viewport = ViewportRenderer::new(device, queue);
         let mut selected_set = HashSet::new();
         if let Some(s) = doc.selected {
             selected_set.insert(s);
         }
+
+        let autosave = AutosaveManager::default();
+        let show_recovery_prompt = autosave.has_crash_recovery();
 
         let mut app = Self {
             doc,
@@ -168,8 +290,10 @@ impl MatGenApp {
             selected_set,
             active_preset: Some(PresetKind::AlpinePeaks),
             engine,
+            scheduler,
             viewport,
             camera: OrbitCamera::default(),
+            camera_bookmarks: Default::default(),
             vp_settings: ViewportSettings::default(),
             snarl_style: theme::snarl_style(initial_theme),
             preview_2d: Preview2D::default(),
@@ -179,18 +303,74 @@ impl MatGenApp {
             canvas: SnarlCanvasState::default(),
             quick_add_open: false,
             quick_add_query: String::new(),
+            command_palette_open: false,
+            command_palette_query: String::new(),
+            outliner_filter: String::new(),
             last_eval_ms: 0.0,
-            dirty_eval: true,
+            last_edit_time: std::time::Instant::now(),
+            idle_upgraded: false,
+            active_progress: None,
+            dirty_eval: false,
+            doc_revision: 0,
             status_msg: None,
+            inspected_fields: (None, None, None),
+            compare_height: None,
+            hole_mask: None,
+            scatter_preview: Vec::new(),
+            node_cook_ms: HashMap::new(),
+            node_thumb_textures: HashMap::new(),
+            non_finite_nodes: HashSet::new(),
+            diagnostics: Vec::new(),
+            cache_bytes: 0,
+            clipboard: None,
+            dummy_scalar,
+            dummy_color,
             viewport_heights: Vec::new(),
             viewport_heights_res: 0,
             flatten_target: 0.0,
+            ramp_start: None,
             active_spline_handle: None,
+            active_sightline_handle: None,
+            dragging_sun_gizmo: false,
             theme_mode: initial_theme,
+            autosave,
+            show_recovery_prompt,
+            seed_explorer: SeedExplorerState::default(),
+            templates_open: false,
+            new_var_name: "var_scale".to_string(),
             control,
         };
-        app.evaluate_and_refresh_preview(&cc.egui_ctx);
+        let init_res = app.scheduler.evaluate_sync(&app.doc, app.doc.preview_res);
+        app.apply_compute_result(&cc.egui_ctx, init_res);
         app
+    }
+
+    fn build_project_file(&self) -> ProjectFile {
+        ProjectFile::new(
+            self.doc.clone(),
+            CameraState::from_orbit(&self.camera, self.camera_bookmarks.clone()),
+            self.export_dialog.settings.clone(),
+            self.theme_mode,
+        )
+    }
+
+    fn apply_project_file(&mut self, ctx: &egui::Context, proj: ProjectFile) {
+        self.history.push_discrete(self.doc.clone());
+        self.doc = proj.graph;
+        proj.camera.apply_to_orbit(&mut self.camera);
+        self.camera_bookmarks = proj.camera.bookmarks;
+        self.export_dialog.settings = proj.export_settings;
+        self.set_theme_mode(ctx, proj.theme_mode);
+        self.selected_set.clear();
+        if let Some(s) = self.doc.selected {
+            self.selected_set.insert(s);
+        }
+        self.active_preset = None;
+        self.scheduler.cancel_active();
+        if let Ok(mut eng) = self.engine.lock() {
+            eng.clear_cache();
+        }
+        self.dirty_eval = true;
     }
 
     fn set_theme_mode(&mut self, ctx: &egui::Context, mode: ThemeMode) {
@@ -199,10 +379,6 @@ impl MatGenApp {
         self.snarl_style = theme::snarl_style(mode);
         theme::apply_theme(ctx, mode);
         ctx.request_repaint();
-    }
-
-    fn resolve_inspected_fields(&mut self) -> (Option<GpuField>, Option<GpuField>, Option<GpuField>, String) {
-        self.engine.resolve_inspected_fields(&self.doc)
     }
 
     fn process_control_requests(&mut self, ctx: &egui::Context) {
@@ -216,12 +392,13 @@ impl MatGenApp {
         for req in requests {
             let prev_theme = self.theme_mode;
             let res = {
+                let mut eng = self.engine.lock().expect("GpuEngine mutex poisoned");
                 let mut tool_ctx = ToolContext {
                     doc: &mut self.doc,
                     history: &mut self.history,
                     selected_set: &mut self.selected_set,
                     active_preset: &mut self.active_preset,
-                    engine: &mut self.engine,
+                    engine: &mut eng,
                     viewport: &mut self.viewport,
                     camera: &mut self.camera,
                     vp_settings: &mut self.vp_settings,
@@ -238,90 +415,80 @@ impl MatGenApp {
                 self.set_theme_mode(ctx, self.theme_mode);
             }
             if self.dirty_eval {
-                self.evaluate_and_refresh_preview(ctx);
+                self.evaluate_sync_and_refresh(ctx);
             }
             let _ = req.reply.send(res);
             ctx.request_repaint();
         }
     }
 
-    fn evaluate_and_refresh_preview(&mut self, ctx: &egui::Context) {
-        let res = self.doc.preview_res;
-        let eval = self.engine.evaluate(&self.doc, res);
-        self.last_eval_ms = eval.eval_ms;
-        self.dirty_eval = false;
+    fn apply_compute_result(&mut self, ctx: &egui::Context, res: ComputeJobResult) {
+        self.last_eval_ms = res.eval.eval_ms;
+        self.active_progress = None;
+        self.preview_2d.source_label = res.source_label;
+        self.preview_2d.min_val = res.preview_min;
+        self.preview_2d.max_val = res.preview_max;
+        self.preview_2d.min_m = res.preview_min_m;
+        self.preview_2d.max_m = res.preview_max_m;
+        self.preview_2d.mem_bytes = res.preview_mem_bytes;
+        self.preview_2d.slope_hist = res.slope_hist;
+        self.inspected_fields = (res.insp_h, res.insp_c, res.insp_m);
+        self.compare_height = res.compare_h;
+        self.hole_mask = res.hole_h;
+        self.scatter_preview = res.scatter_preview;
+        self.vp_settings.compare_active = self.compare_height.is_some();
+        self.node_cook_ms = res.node_cook_ms;
+        self.non_finite_nodes = res.non_finite_nodes;
+        self.cache_bytes = res.cache_bytes;
+        self.diagnostics = validate_graph(
+            &self.doc,
+            &self.non_finite_nodes,
+            self.export_dialog.settings.normalize_splatmap,
+        );
+        self.viewport_heights = res.raycast_heights;
+        self.viewport_heights_res = res.raycast_res;
 
-        let (insp_h, insp_c, insp_m, label) = self.resolve_inspected_fields();
-        self.preview_2d.source_label = label;
-
-        // Refresh compact 128x128 height cache for 3D raycasting & spline gizmo projection
-        if let Some(h_field) = insp_h.as_ref() {
-            let vals = read_scalar_field(&self.engine.device, &self.engine.queue, h_field);
-            let w = h_field.width as usize;
-            let ray_n = 128usize;
-            let mut down = Vec::with_capacity(ray_n * ray_n);
-            for y in 0..ray_n {
-                let sy = (y * w / ray_n).min(w - 1);
-                for x in 0..ray_n {
-                    let sx = (x * w / ray_n).min(w - 1);
-                    down.push(vals[sy * w + sx]);
-                }
+        self.node_thumb_textures.retain(|k, _| res.node_thumbs.contains_key(k));
+        for ((sheet, nid), rgba) in res.node_thumbs {
+            let side = 32usize;
+            if rgba.len() == side * side * 4 {
+                let pixels: Vec<egui::Color32> = rgba
+                    .chunks_exact(4)
+                    .map(|c| egui::Color32::from_rgb(c[0], c[1], c[2]))
+                    .collect();
+                let img = ColorImage {
+                    size: [side, side],
+                    source_size: egui::vec2(side as f32, side as f32),
+                    pixels,
+                };
+                let tex = ctx.load_texture(
+                    format!("node-thumb-{sheet}-{}", nid.0),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.node_thumb_textures.insert((sheet, nid), tex);
             }
-            self.viewport_heights = down;
-            self.viewport_heights_res = ray_n as u32;
-        } else {
-            self.viewport_heights.clear();
-            self.viewport_heights_res = 0;
         }
 
-        let preview_field = insp_m
-            .as_ref()
-            .or(insp_c.as_ref())
-            .or(insp_h.as_ref());
-
-        if let Some(field) = preview_field {
-            let thumb_n = 128usize;
-            let w = field.width as usize;
-            let mut pixels = vec![egui::Color32::BLACK; thumb_n * thumb_n];
-
-            match field.format {
-                FieldFormat::ScalarF32 => {
-                    let vals = read_scalar_field(&self.engine.device, &self.engine.queue, field);
-                    let (min_v, max_v) = compute_min_max(&vals);
-                    self.preview_2d.min_val = min_v;
-                    self.preview_2d.max_val = max_v;
-                    let span = (max_v - min_v).max(1e-6);
-
-                    for y in 0..thumb_n {
-                        let sy = (y * w / thumb_n).min(w - 1);
-                        for x in 0..thumb_n {
-                            let sx = (x * w / thumb_n).min(w - 1);
-                            let v = vals[sy * w + sx];
-                            let t = ((v - min_v) / span).clamp(0.0, 1.0);
-                            let g = (t * 255.0) as u8;
-                            pixels[y * thumb_n + x] = egui::Color32::from_rgb(g, g, g);
-                        }
-                    }
-                }
-                FieldFormat::RgbaU8Packed => {
-                    let rgba = read_color_field(&self.engine.device, &self.engine.queue, field);
-                    self.preview_2d.min_val = 0.0;
-                    self.preview_2d.max_val = 1.0;
-                    for y in 0..thumb_n {
-                        let sy = (y * w / thumb_n).min(w - 1);
-                        for x in 0..thumb_n {
-                            let sx = (x * w / thumb_n).min(w - 1);
-                            let p = (sy * w + sx) * 4;
-                            pixels[y * thumb_n + x] =
-                                egui::Color32::from_rgb(rgba[p], rgba[p + 1], rgba[p + 2]);
-                        }
-                    }
+        if let Some(h) = self.inspected_fields.0.as_ref() {
+            if self.dummy_scalar.width != h.width {
+                if let Ok(mut eng) = self.engine.try_lock() {
+                    self.dummy_scalar = eng.dummy_scalar_field(h.width);
+                    self.dummy_color = eng.dummy_color_field(h.width);
                 }
             }
+        }
 
+        let dim = res.preview_dim as usize;
+        if dim > 0 && res.preview_rgba.len() == dim * dim * 4 {
+            let pixels: Vec<egui::Color32> = res
+                .preview_rgba
+                .chunks_exact(4)
+                .map(|c| egui::Color32::from_rgb(c[0], c[1], c[2]))
+                .collect();
             let image = ColorImage {
-                size: [thumb_n, thumb_n],
-                source_size: egui::vec2(thumb_n as f32, thumb_n as f32),
+                size: [dim, dim],
+                source_size: egui::vec2(dim as f32, dim as f32),
                 pixels,
             };
             self.preview_2d.texture = Some(ctx.load_texture(
@@ -332,6 +499,23 @@ impl MatGenApp {
         }
     }
 
+    fn evaluate_sync_and_refresh(&mut self, ctx: &egui::Context) {
+        self.dirty_eval = false;
+        self.last_edit_time = std::time::Instant::now();
+        self.idle_upgraded = false;
+        let res = self.scheduler.evaluate_sync(&self.doc, self.doc.preview_res);
+        self.apply_compute_result(ctx, res);
+    }
+
+    fn dispatch_async_eval(&mut self, ctx: &egui::Context) {
+        self.dirty_eval = false;
+        self.last_edit_time = std::time::Instant::now();
+        self.idle_upgraded = false;
+        self.doc_revision = self.doc_revision.wrapping_add(1);
+        self.scheduler
+            .submit(self.doc.clone(), EvalProfile::Preview, 16, Some(ctx.clone()));
+    }
+
     fn load_preset(&mut self, preset: PresetKind, ctx: &egui::Context) {
         self.history.push_discrete(self.doc.clone());
         self.doc = build_preset(preset);
@@ -340,10 +524,13 @@ impl MatGenApp {
             self.selected_set.insert(s);
         }
         self.active_preset = Some(preset);
-        self.engine.clear_cache();
-        self.dirty_eval = true;
+        self.scheduler.cancel_active();
+        if let Ok(mut eng) = self.engine.lock() {
+            eng.clear_cache();
+        }
+        self.doc_revision = self.doc_revision.wrapping_add(1);
         self.status_msg = Some(format!("Loaded preset: {}", preset.label()));
-        self.evaluate_and_refresh_preview(ctx);
+        self.evaluate_sync_and_refresh(ctx);
     }
 
     fn perform_undo(&mut self) {
@@ -368,8 +555,37 @@ impl MatGenApp {
         }
     }
 
-    fn handle_group_action(&mut self, action: InspectorAction) {
+    fn refresh_seed_explorer(&mut self, ctx: &egui::Context) {
+        let Some(nid) = self.seed_explorer.target_node else {
+            return;
+        };
+        let sheet = self.seed_explorer.target_sheet;
+        let nonce = self.seed_explorer.batch_nonce;
+        let thumb_res = 64u32;
+        let raw = {
+            let mut eng = self.engine.lock().expect("GpuEngine mutex poisoned");
+            generate_seed_mutations(&mut eng, &self.doc, sheet, nid, 9, thumb_res, nonce)
+        };
+        populate_seed_explorer_textures(ctx, &mut self.seed_explorer, raw, thumb_res);
+    }
+
+    fn handle_group_action(&mut self, action: InspectorAction, ctx: &egui::Context) {
         match action {
+            InspectorAction::OpenSeedExplorer(gid) => {
+                let sheet = self.doc.active_sheet;
+                let title = self
+                    .doc
+                    .active_snarl()
+                    .get_node(gid)
+                    .map(|n| n.display_title())
+                    .unwrap_or_else(|| "Node".to_string());
+                self.seed_explorer.open = true;
+                self.seed_explorer.target_sheet = sheet;
+                self.seed_explorer.target_node = Some(gid);
+                self.seed_explorer.node_label = title;
+                self.seed_explorer.batch_nonce = self.seed_explorer.batch_nonce.wrapping_add(1);
+                self.refresh_seed_explorer(ctx);
+            }
             InspectorAction::ExpandGroup(gid) => {
                 let before = self.doc.clone();
                 match expand_group(self.doc.active_snarl_mut(), gid) {
@@ -404,22 +620,14 @@ impl MatGenApp {
         }
     }
 
-    fn open_graph_dialog(&mut self) {
+    fn open_graph_dialog(&mut self, ctx: &egui::Context) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("Terrain Graph", &["tgraph.json", "json"])
             .pick_file()
         {
-            match GraphDoc::load_from_file(&path) {
-                Ok(loaded) => {
-                    self.history.push_discrete(self.doc.clone());
-                    self.doc = loaded;
-                    self.selected_set.clear();
-                    if let Some(s) = self.doc.selected {
-                        self.selected_set.insert(s);
-                    }
-                    self.active_preset = None;
-                    self.engine.clear_cache();
-                    self.dirty_eval = true;
+            match ProjectFile::load_from_file(&path) {
+                Ok(proj) => {
+                    self.apply_project_file(ctx, proj);
                     self.status_msg = Some(format!("Opened {}", path.display()));
                 }
                 Err(e) => self.status_msg = Some(e),
@@ -433,7 +641,8 @@ impl MatGenApp {
             .set_file_name("terrain.tgraph.json")
             .save_file()
         {
-            match self.doc.save_to_file(&path) {
+            let proj = self.build_project_file();
+            match proj.save_to_file(&path) {
                 Ok(()) => self.status_msg = Some(format!("Saved {}", path.display())),
                 Err(e) => self.status_msg = Some(e),
             }
@@ -536,7 +745,7 @@ impl MatGenApp {
     fn handle_chrome_actions(&mut self, ctx: &egui::Context, actions: Vec<ChromeAction>) {
         for action in actions {
             match action {
-                ChromeAction::OpenGraph => self.open_graph_dialog(),
+                ChromeAction::OpenGraph => self.open_graph_dialog(ctx),
                 ChromeAction::SaveGraph => self.save_graph_dialog(),
                 ChromeAction::LoadMacro => self.load_macro_dialog(),
                 ChromeAction::OpenExport => {
@@ -551,6 +760,10 @@ impl MatGenApp {
                 ChromeAction::QuickAddNode => {
                     self.quick_add_open = !self.quick_add_open;
                     self.quick_add_query.clear();
+                }
+                ChromeAction::OpenCommandPalette => {
+                    self.command_palette_open = !self.command_palette_open;
+                    self.command_palette_query.clear();
                 }
                 ChromeAction::NewSheet => {
                     let before = self.doc.clone();
@@ -567,11 +780,15 @@ impl MatGenApp {
                     }
                 }
                 ChromeAction::ClearCache => {
-                    self.engine.clear_cache();
+                    self.scheduler.cancel_active();
+                    if let Ok(mut eng) = self.engine.lock() {
+                        eng.clear_cache();
+                    }
                     self.dirty_eval = true;
                     self.status_msg = Some("Cleared GPU cache".to_string());
                 }
                 ChromeAction::LoadPreset(preset) => self.load_preset(preset, ctx),
+                ChromeAction::OpenTemplates => self.templates_open = true,
                 ChromeAction::SetTheme(mode) => {
                     self.set_theme_mode(ctx, mode);
                     self.status_msg = Some(format!("Theme: {} Mode", mode.label()));
@@ -585,6 +802,10 @@ impl MatGenApp {
                         self.dock_state.push_to_focused_leaf(tab);
                     }
                 }
+                ChromeAction::SetLayoutPreset(preset) => {
+                    self.dock_state = build_dock_layout(preset);
+                    self.status_msg = Some(format!("Layout: {}", preset.label()));
+                }
                 ChromeAction::ResetLayout => self.dock_state = default_dock_state(),
                 ChromeAction::ResetCamera => self.camera.reset(),
                 ChromeAction::SetPreviewRes(res) => {
@@ -594,6 +815,11 @@ impl MatGenApp {
                 ChromeAction::SetBuildRes(res) => {
                     self.doc.build_res = res;
                     self.export_dialog.settings.resolution = res;
+                }
+                ChromeAction::CancelEval => {
+                    self.scheduler.cancel_active();
+                    self.active_progress = None;
+                    self.status_msg = Some("Compute cancelled".to_string());
                 }
             }
         }
@@ -609,6 +835,16 @@ impl MatGenApp {
         let mut do_group = false;
         let mut do_save = false;
         let mut do_open = false;
+        let mut do_copy = false;
+        let mut do_paste = false;
+        let mut do_duplicate = false;
+        let mut toggle_display = false;
+        let mut toggle_pin = false;
+        let mut toggle_bypass = false;
+        let mut toggle_freeze = false;
+        let mut toggle_export = false;
+        let mut toggle_compare = false;
+        let mut toggle_knife = false;
 
         ctx.input(|i| {
             if i.modifiers.ctrl && i.key_pressed(egui::Key::Z) {
@@ -621,14 +857,79 @@ impl MatGenApp {
                 do_redo = true;
             } else if i.modifiers.ctrl && i.key_pressed(egui::Key::G) {
                 do_group = true;
+            } else if i.modifiers.ctrl && i.key_pressed(egui::Key::C) {
+                do_copy = true;
+            } else if i.modifiers.ctrl && i.key_pressed(egui::Key::V) {
+                do_paste = true;
+            } else if i.modifiers.ctrl && i.key_pressed(egui::Key::D) {
+                do_duplicate = true;
+            } else if i.modifiers.ctrl && i.key_pressed(egui::Key::K) {
+                self.command_palette_open = !self.command_palette_open;
+                self.command_palette_query.clear();
             }
 
-            if i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Tab) {
-                self.quick_add_open = !self.quick_add_open;
-                self.quick_add_query.clear();
+            let num_keys = [
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Num5,
+                egui::Key::Num6,
+                egui::Key::Num7,
+                egui::Key::Num8,
+                egui::Key::Num9,
+            ];
+            for (slot, key) in num_keys.iter().enumerate() {
+                if i.key_pressed(*key) {
+                    if i.modifiers.ctrl && i.modifiers.shift {
+                        self.doc.meta.graph_bookmarks[slot] = Some(GraphBookmark {
+                            name: format!("Graph {}", slot + 1),
+                            sheet: self.doc.active_sheet,
+                            focus_node: self.doc.selected,
+                        });
+                        self.status_msg = Some(format!("Saved Graph Bookmark {}", slot + 1));
+                    } else if i.modifiers.ctrl {
+                        self.camera_bookmarks[slot] =
+                            Some(self.camera.to_bookmark(format!("Cam {}", slot + 1)));
+                        self.status_msg = Some(format!("Saved Camera Bookmark {}", slot + 1));
+                    } else if !i.modifiers.alt && !i.modifiers.shift {
+                        if let Some(bm) = &self.camera_bookmarks[slot] {
+                            self.camera.apply_bookmark(bm);
+                            self.status_msg = Some(format!("Loaded Bookmark {}", bm.name));
+                        }
+                    }
+                }
             }
-            if i.key_pressed(egui::Key::F) {
-                self.camera.reset();
+
+            if !i.modifiers.ctrl && !i.modifiers.alt {
+                if i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Tab) {
+                    self.quick_add_open = !self.quick_add_open;
+                    self.quick_add_query.clear();
+                }
+                if i.key_pressed(egui::Key::F) {
+                    self.camera.reset();
+                }
+                if i.key_pressed(egui::Key::D) {
+                    toggle_display = true;
+                }
+                if i.key_pressed(egui::Key::P) {
+                    toggle_pin = true;
+                }
+                if i.key_pressed(egui::Key::M) {
+                    toggle_bypass = true;
+                }
+                if i.key_pressed(egui::Key::L) {
+                    toggle_freeze = true;
+                }
+                if i.key_pressed(egui::Key::E) {
+                    toggle_export = true;
+                }
+                if i.key_pressed(egui::Key::C) {
+                    toggle_compare = true;
+                }
+                if i.key_pressed(egui::Key::K) {
+                    toggle_knife = true;
+                }
             }
             if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
                 do_delete = true;
@@ -645,7 +946,7 @@ impl MatGenApp {
             self.save_graph_dialog();
         }
         if do_open {
-            self.open_graph_dialog();
+            self.open_graph_dialog(ctx);
         }
         if do_undo {
             self.perform_undo();
@@ -659,9 +960,111 @@ impl MatGenApp {
         if do_delete {
             self.delete_selected_nodes();
         }
+        if do_copy {
+            let sel: HashSet<NodeId> = if !self.selected_set.is_empty() {
+                self.selected_set.clone()
+            } else {
+                self.doc.selected.into_iter().collect()
+            };
+            let clip = copy_nodes(self.doc.active_snarl(), &sel);
+            if !clip.nodes.is_empty() {
+                self.status_msg = Some(format!("Copied {} node(s)", clip.nodes.len()));
+                self.clipboard = Some(clip);
+            }
+        }
+        if do_paste {
+            if let Some(clip) = self.clipboard.clone() {
+                let before = self.doc.clone();
+                let new_ids = paste_nodes(self.doc.active_snarl_mut(), &clip, egui::vec2(48.0, 48.0));
+                if !new_ids.is_empty() {
+                    self.history.push_discrete(before);
+                    self.selected_set = new_ids.iter().copied().collect();
+                    self.doc.selected = new_ids.first().copied();
+                    self.dirty_eval = true;
+                    self.status_msg = Some(format!("Pasted {} node(s)", new_ids.len()));
+                }
+            }
+        }
+        if do_duplicate {
+            let sel: HashSet<NodeId> = if !self.selected_set.is_empty() {
+                self.selected_set.clone()
+            } else {
+                self.doc.selected.into_iter().collect()
+            };
+            let clip = copy_nodes(self.doc.active_snarl(), &sel);
+            if !clip.nodes.is_empty() {
+                let before = self.doc.clone();
+                let new_ids = paste_nodes(self.doc.active_snarl_mut(), &clip, egui::vec2(48.0, 48.0));
+                self.history.push_discrete(before);
+                self.selected_set = new_ids.iter().copied().collect();
+                self.doc.selected = new_ids.first().copied();
+                self.dirty_eval = true;
+            }
+        }
+        if toggle_display {
+            if let Some(nid) = self.doc.selected {
+                self.doc.inspected_sheet = self.doc.active_sheet;
+                self.doc.inspected = Some((nid, 0));
+                self.dirty_eval = true;
+            }
+        }
+        if toggle_pin {
+            self.vp_settings.lock_preview = !self.vp_settings.lock_preview;
+        }
+        if toggle_knife {
+            self.canvas.knife_mode = !self.canvas.knife_mode;
+            self.status_msg = Some(if self.canvas.knife_mode {
+                "Knife wire-cut mode ON (drag across wires)".to_string()
+            } else {
+                "Knife wire-cut mode OFF".to_string()
+            });
+        }
+        if toggle_bypass || toggle_freeze || toggle_export {
+            if let Some(nid) = self.doc.selected {
+                let before = self.doc.clone();
+                let sheet = self.doc.active_sheet;
+                let flags = self.doc.node_flags_mut(sheet, nid);
+                if toggle_bypass {
+                    flags.bypassed = !flags.bypassed;
+                }
+                if toggle_freeze {
+                    flags.frozen = !flags.frozen;
+                }
+                if toggle_export {
+                    flags.mark_export = !flags.mark_export;
+                }
+                self.history.push_discrete(before);
+                self.dirty_eval = true;
+            }
+        }
+        if toggle_compare {
+            if let Some(nid) = self.doc.selected {
+                let sheet = self.doc.active_sheet;
+                let is_same = self
+                    .doc
+                    .compare_node
+                    .map(|(s, id, _)| s == sheet && id == nid)
+                    .unwrap_or(false);
+                self.doc.compare_node = if is_same { None } else { Some((sheet, nid, 0)) };
+                self.dirty_eval = true;
+            }
+        }
     }
 
     fn show_library_pane(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if theme::pill_button(ui, "Nodes", !self.library_state.show_materials_tab).clicked() {
+                self.library_state.show_materials_tab = false;
+            }
+            if theme::pill_button(ui, "Materials", self.library_state.show_materials_tab).clicked() {
+                self.library_state.show_materials_tab = true;
+            }
+        });
+        ui.separator();
+        if self.library_state.show_materials_tab {
+            show_material_slots_browser(ui, &mut self.vp_settings);
+            return;
+        }
         if let Some(entry) = show_node_library(ui, &mut self.library_state) {
             let before = self.doc.clone();
             let offset = (self.doc.active_snarl().node_ids().count() as f32) * 28.0;
@@ -681,9 +1084,14 @@ impl MatGenApp {
         let portal_names = self.doc.all_portal_out_names();
         let sel = self.doc.selected;
         let scatter_count = sel.and_then(|id| {
-            self.engine
-                .get_scatter_points(self.doc.active_sheet, id)
-                .map(|s| s.len())
+            self.engine.try_lock().ok().and_then(|eng| {
+                eng.get_scatter_points(self.doc.active_sheet, id)
+                    .map(|s| s.len())
+                    .or_else(|| {
+                        eng.get_scatter_instances(self.doc.active_sheet, id)
+                            .map(|s| s.len())
+                    })
+            })
         });
         let node_mut = sel.and_then(|id| self.doc.active_snarl_mut().get_node_mut(id));
         let insp_out = show_inspector_pane(
@@ -710,7 +1118,310 @@ impl MatGenApp {
             }
         }
         if let Some(action) = insp_out.action {
-            self.handle_group_action(action);
+            self.handle_group_action(action, ui.ctx());
+        }
+
+        if let Some(sel_id) = sel {
+            let sheet = self.doc.active_sheet;
+            ui.add_space(6.0);
+            ui.separator();
+            ui.strong("Inline Modifier Stack");
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("+ Clamp").clicked() {
+                    let before = self.doc.clone();
+                    self.doc.node_flags_mut(sheet, sel_id).modifiers.push(InlineModifier::Clamp { min: 0.0, max: 1.0 });
+                    self.history.push_discrete(before);
+                    self.dirty_eval = true;
+                }
+                if ui.small_button("+ AutoLevel").clicked() {
+                    let before = self.doc.clone();
+                    self.doc.node_flags_mut(sheet, sel_id).modifiers.push(InlineModifier::AutoLevel);
+                    self.history.push_discrete(before);
+                    self.dirty_eval = true;
+                }
+                if ui.small_button("+ Invert").clicked() {
+                    let before = self.doc.clone();
+                    self.doc.node_flags_mut(sheet, sel_id).modifiers.push(InlineModifier::Invert);
+                    self.history.push_discrete(before);
+                    self.dirty_eval = true;
+                }
+                if ui.small_button("+ Terrace").clicked() {
+                    let before = self.doc.clone();
+                    self.doc.node_flags_mut(sheet, sel_id).modifiers.push(InlineModifier::Terrace { steps: 8, sharpness: 0.6 });
+                    self.history.push_discrete(before);
+                    self.dirty_eval = true;
+                }
+                if ui.small_button("+ Smooth").clicked() {
+                    let before = self.doc.clone();
+                    self.doc.node_flags_mut(sheet, sel_id).modifiers.push(InlineModifier::Smooth { radius: 2 });
+                    self.history.push_discrete(before);
+                    self.dirty_eval = true;
+                }
+                if ui.small_button("+ DropFloor").clicked() {
+                    let before = self.doc.clone();
+                    self.doc.node_flags_mut(sheet, sel_id).modifiers.push(InlineModifier::DropToFloor);
+                    self.history.push_discrete(before);
+                    self.dirty_eval = true;
+                }
+            });
+
+            let mut mods = self.doc.node_flags(sheet, sel_id).modifiers;
+            let mut mod_changed = false;
+            let mut remove_mod = None;
+            for (idx, m) in mods.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(m.label());
+                    match m {
+                        InlineModifier::Clamp { min, max } => {
+                            mod_changed |= ui.add(egui::DragValue::new(min).speed(0.01)).changed();
+                            mod_changed |= ui.add(egui::DragValue::new(max).speed(0.01)).changed();
+                        }
+                        InlineModifier::Terrace { steps, sharpness } => {
+                            mod_changed |= ui.add(egui::DragValue::new(steps).range(2..=32)).changed();
+                            mod_changed |= ui.add(egui::DragValue::new(sharpness).range(0.0..=1.0).speed(0.02)).changed();
+                        }
+                        InlineModifier::Smooth { radius } => {
+                            mod_changed |= ui.add(egui::DragValue::new(radius).range(1..=6)).changed();
+                        }
+                        _ => {}
+                    }
+                    if ui.small_button("x").clicked() {
+                        remove_mod = Some(idx);
+                    }
+                });
+            }
+            if let Some(rm) = remove_mod {
+                mods.remove(rm);
+                mod_changed = true;
+            }
+            if mod_changed {
+                let before = self.doc.clone();
+                self.doc.node_flags_mut(sheet, sel_id).modifiers = mods;
+                self.history.push_discrete(before);
+                self.dirty_eval = true;
+            }
+
+            // Parameter Expressions (`fx`)
+            let numeric_keys: Vec<(&'static str, &'static str)> = self
+                .doc
+                .snarl_at(sheet)
+                .and_then(|s| s.get_node(sel_id))
+                .map(|n| {
+                    n.param_schema()
+                        .iter()
+                        .filter(|d| matches!(d.kind, ParamKind::FloatRange { .. } | ParamKind::IntRange { .. }))
+                        .map(|d| (d.key, d.label))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !numeric_keys.is_empty() {
+                ui.add_space(4.0);
+                ui.strong("Parameter Expressions (fx)");
+                let mut expr_changed = false;
+                for (pkey, plabel) in numeric_keys {
+                    let fkey = crate::graph::expr::expr_key(sheet, sel_id, pkey);
+                    let mut val = self.doc.meta.param_exprs.get(&fkey).cloned().unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{plabel} ="));
+                        if ui.text_edit_singleline(&mut val).changed() {
+                            if val.trim().is_empty() {
+                                self.doc.meta.param_exprs.remove(&fkey);
+                            } else {
+                                self.doc.meta.param_exprs.insert(fkey, val);
+                            }
+                            expr_changed = true;
+                        }
+                    });
+                }
+                if expr_changed {
+                    self.dirty_eval = true;
+                }
+            }
+        }
+    }
+
+    fn show_outliner_pane(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Filter");
+            ui.text_edit_singleline(&mut self.outliner_filter);
+        });
+        ui.separator();
+        let q = self.outliner_filter.trim().to_lowercase();
+        let sheet_count = self.doc.sheet_count();
+        let mut switch_target = None;
+        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            for s_idx in 0..sheet_count {
+                let sheet_name = self.doc.sheet_name(s_idx).to_string();
+                let Some(snarl) = self.doc.snarl_at(s_idx) else {
+                    continue;
+                };
+                ui.strong(format!("Sheet {}: {sheet_name}", s_idx + 1));
+                for (nid, node) in snarl.node_ids() {
+                    let title = node.display_title();
+                    if !q.is_empty() && !title.to_lowercase().contains(&q) {
+                        continue;
+                    }
+                    let f = self.doc.node_flags(s_idx, nid);
+                    let mut badges = String::new();
+                    if f.bypassed {
+                        badges.push_str(" [M]");
+                    }
+                    if f.frozen {
+                        badges.push_str(" [F]");
+                    }
+                    if f.mark_export {
+                        badges.push_str(" [E]");
+                    }
+                    let selected =
+                        self.doc.active_sheet == s_idx && self.doc.selected == Some(nid);
+                    if ui
+                        .selectable_label(selected, format!("  #{} {title}{badges}", nid.0))
+                        .clicked()
+                    {
+                        switch_target = Some((s_idx, nid));
+                    }
+                }
+            }
+        });
+        if let Some((s_idx, nid)) = switch_target {
+            self.doc.active_sheet = s_idx;
+            self.doc.selected = Some(nid);
+            self.selected_set.clear();
+            self.selected_set.insert(nid);
+        }
+
+        ui.separator();
+        ui.strong("Camera Bookmarks (Ctrl+1..9 Save / 1..9 Recall)");
+        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+            for slot in 0..9 {
+                ui.horizontal(|ui| {
+                    let label = self.camera_bookmarks[slot]
+                        .as_ref()
+                        .map(|b| format!("{}. {}", slot + 1, b.name))
+                        .unwrap_or_else(|| format!("{}. (Empty)", slot + 1));
+                    if ui
+                        .add_enabled(self.camera_bookmarks[slot].is_some(), egui::Button::new(label))
+                        .clicked()
+                    {
+                        if let Some(bm) = &self.camera_bookmarks[slot] {
+                            self.camera.apply_bookmark(bm);
+                        }
+                    }
+                    if ui.small_button("Save").clicked() {
+                        self.camera_bookmarks[slot] =
+                            Some(self.camera.to_bookmark(format!("Cam {}", slot + 1)));
+                    }
+                });
+            }
+        });
+
+        ui.separator();
+        ui.strong("Graph Bookmarks (Ctrl+Shift+1..9)");
+        egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
+            for slot in 0..9 {
+                ui.horizontal(|ui| {
+                    let label = self.doc.meta.graph_bookmarks[slot]
+                        .as_ref()
+                        .map(|b| format!("{}. {} (S{})", slot + 1, b.name, b.sheet + 1))
+                        .unwrap_or_else(|| format!("{}. (Empty)", slot + 1));
+                    if ui
+                        .add_enabled(self.doc.meta.graph_bookmarks[slot].is_some(), egui::Button::new(label))
+                        .clicked()
+                    {
+                        if let Some(bm) = &self.doc.meta.graph_bookmarks[slot] {
+                            self.doc.active_sheet = bm.sheet.min(self.doc.sheet_count() - 1);
+                            self.doc.selected = bm.focus_node;
+                            self.selected_set = bm.focus_node.into_iter().collect();
+                        }
+                    }
+                    if ui.small_button("Save").clicked() {
+                        self.doc.meta.graph_bookmarks[slot] = Some(GraphBookmark {
+                            name: format!("Branch {}", slot + 1),
+                            sheet: self.doc.active_sheet,
+                            focus_node: self.doc.selected,
+                        });
+                    }
+                });
+            }
+        });
+
+        ui.separator();
+        ui.strong("Global Variables");
+        ui.horizontal(|ui| {
+            ui.text_edit_singleline(&mut self.new_var_name);
+            if ui.small_button("+ Var").clicked() && !self.new_var_name.trim().is_empty() {
+                self.doc
+                    .meta
+                    .variables
+                    .entry(self.new_var_name.trim().to_string())
+                    .or_insert(1.0);
+                self.dirty_eval = true;
+            }
+        });
+        let var_keys: Vec<String> = self.doc.meta.variables.keys().cloned().collect();
+        for k in var_keys {
+            ui.horizontal(|ui| {
+                ui.label(&k);
+                if let Some(v) = self.doc.meta.variables.get_mut(&k) {
+                    if ui.add(egui::DragValue::new(v).speed(0.5)).changed() {
+                        self.dirty_eval = true;
+                    }
+                }
+            });
+        }
+
+        if !self.diagnostics.is_empty() {
+            ui.separator();
+            ui.strong(format!("Diagnostics ({})", self.diagnostics.len()));
+            for diag in self.diagnostics.clone() {
+                if ui.selectable_label(false, format!("[{}] {}", diag.code, diag.message)).clicked() {
+                    self.doc.active_sheet = diag.sheet.min(self.doc.sheet_count() - 1);
+                    self.doc.selected = Some(diag.node);
+                    self.selected_set.clear();
+                    self.selected_set.insert(diag.node);
+                }
+            }
+        }
+    }
+
+    fn show_export_dock_pane(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Build & Marked Export Targets");
+        ui.label(format!(
+            "Build Res: {}x{}  |  Preview: {}x{}",
+            self.doc.build_res, self.doc.build_res, self.doc.preview_res, self.doc.preview_res
+        ));
+        if ui.button("Open Export Game Pack Dialog...").clicked() {
+            self.export_dialog.settings.resolution = self.doc.build_res;
+            self.export_dialog.open = true;
+        }
+        ui.separator();
+        ui.strong("Marked Nodes ([E])");
+        let mut toggle_unmark = None;
+        let sheet_count = self.doc.sheet_count();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let mut any = false;
+            for s_idx in 0..sheet_count {
+                let Some(snarl) = self.doc.snarl_at(s_idx) else {
+                    continue;
+                };
+                for (nid, node) in snarl.node_ids() {
+                    if self.doc.node_flags(s_idx, nid).mark_export {
+                        any = true;
+                        ui.horizontal(|ui| {
+                            ui.label(format!("#{} {}", nid.0, node.display_title()));
+                            if ui.small_button("Unmark").clicked() {
+                                toggle_unmark = Some((s_idx, nid));
+                            }
+                        });
+                    }
+                }
+            }
+            if !any {
+                ui.weak("No nodes marked with (E). Select a node and press E to include it in marked/ export.");
+            }
+        });
+        if let Some((s_idx, nid)) = toggle_unmark {
+            self.doc.node_flags_mut(s_idx, nid).mark_export = false;
         }
     }
 
@@ -745,9 +1456,9 @@ impl MatGenApp {
         let px_w = ((avail.x * ppp) as u32).max(64);
         let px_h = ((avail.y * ppp) as u32).max(64);
 
-        let (insp_h, insp_c, insp_m, _) = self.resolve_inspected_fields();
-        let dummy_s = self.engine.dummy_scalar_field(self.doc.preview_res);
-        let dummy_c = self.engine.dummy_color_field(self.doc.preview_res);
+        let (insp_h, insp_c, insp_m) = self.inspected_fields.clone();
+        let dummy_s = self.dummy_scalar.clone();
+        let dummy_c = self.dummy_color.clone();
 
         if let Some(rs) = frame.wgpu_render_state() {
             let tex_id = {
@@ -756,12 +1467,14 @@ impl MatGenApp {
             };
 
             let h_field = insp_h.as_ref().unwrap_or(&dummy_s);
-            self.viewport.render(
+            self.viewport.render_with_compare_and_hole(
                 &self.camera,
                 &self.vp_settings,
                 h_field,
                 insp_c.as_ref(),
                 insp_m.as_ref(),
+                self.compare_height.as_ref(),
+                self.hole_mask.as_ref(),
                 &dummy_s,
                 &dummy_c,
             );
@@ -808,22 +1521,38 @@ impl MatGenApp {
                         kind,
                         points,
                         smoothness,
+                        curve_mode,
+                        closed,
+                        point_attrs,
                         ..
                     } = n
                     {
-                        Some((*kind, points.clone(), *smoothness))
+                        Some((
+                            *kind,
+                            points.clone(),
+                            *smoothness,
+                            *curve_mode,
+                            *closed,
+                            point_attrs.clone(),
+                        ))
                     } else {
                         None
                     }
                 });
 
-                if let Some((kind, points, smoothness)) = spline_snapshot {
+                if let Some((kind, points, smoothness, curve_mode, closed, point_attrs)) =
+                    spline_snapshot
+                {
                     let painter = ui.painter_at(resp.rect);
                     let stroke_col = match kind {
                         SplineKind::River => egui::Color32::from_rgb(34, 211, 238),
                         SplineKind::Road => egui::Color32::from_rgb(251, 191, 36),
                     };
-                    let poly = subdivide_spline_points(&points, smoothness);
+                    let poly: Vec<[f32; 2]> =
+                        subdivide_spline_curve(&points, &point_attrs, curve_mode, closed, smoothness)
+                            .into_iter()
+                            .map(|(pt, _)| pt)
+                            .collect();
                     let to_world = |uv: [f32; 2]| {
                         let h = if !self.viewport_heights.is_empty() {
                             sample_grid_bilinear(
@@ -909,8 +1638,82 @@ impl MatGenApp {
                 }
             }
 
+            let mut stamp_consumed_drag = false;
+            if let Some(nid) = sel_id {
+                let stamp_snap = self.doc.active_snarl().get_node(nid).and_then(|n| {
+                    if let TerrainNode::Stamp { center, scale, rotation_deg, .. } = n {
+                        Some((*center, *scale, *rotation_deg))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((center, scale, rot_deg)) = stamp_snap {
+                    let painter = ui.painter_at(resp.rect);
+                    let to_world = |uv: [f32; 2]| {
+                        let h = if !self.viewport_heights.is_empty() {
+                            sample_grid_bilinear(
+                                &self.viewport_heights,
+                                self.viewport_heights_res,
+                                uv[0],
+                                uv[1],
+                            )
+                        } else {
+                            0.2
+                        };
+                        glam::Vec3::new(
+                            (uv[0] - 0.5) * 4.0,
+                            h * self.vp_settings.height_scale + 0.02,
+                            (uv[1] - 0.5) * 4.0,
+                        )
+                    };
+                    let mut ring_pts = Vec::with_capacity(25);
+                    for i in 0..=24 {
+                        let a = (i as f32 / 24.0) * std::f32::consts::TAU + rot_deg.to_radians();
+                        let uv = [
+                            (center[0] + a.cos() * scale * 0.5).clamp(0.0, 1.0),
+                            (center[1] + a.sin() * scale * 0.5).clamp(0.0, 1.0),
+                        ];
+                        ring_pts.push(self.camera.world_to_screen(to_world(uv), resp.rect));
+                    }
+                    for w in ring_pts.windows(2) {
+                        if let (Some(a), Some(b)) = (w[0], w[1]) {
+                            painter.line_segment(
+                                [a, b],
+                                egui::Stroke::new(2.0, egui::Color32::from_rgb(245, 158, 11)),
+                            );
+                        }
+                    }
+                    if let Some(sc) = self.camera.world_to_screen(to_world(center), resp.rect) {
+                        painter.circle_filled(sc, 6.0, egui::Color32::from_rgb(245, 158, 11));
+                    }
+                    if !alt_down && resp.dragged_by(egui::PointerButton::Primary) {
+                        if let Some((uv, _)) = ray_hit {
+                            stamp_consumed_drag = true;
+                            let before = self.doc.clone();
+                            if let Some(TerrainNode::Stamp {
+                                center: c_mut,
+                                scale: s_mut,
+                                rotation_deg: r_mut,
+                                ..
+                            }) = self.doc.active_snarl_mut().get_node_mut(nid)
+                            {
+                                if shift_down {
+                                    let d = resp.drag_delta();
+                                    *s_mut = (*s_mut + d.y * -0.002).clamp(0.05, 1.2);
+                                    *r_mut = (*r_mut + d.x * 0.5).clamp(-180.0, 180.0);
+                                } else {
+                                    *c_mut = uv;
+                                }
+                                self.history.record_continuous(&before);
+                                self.dirty_eval = true;
+                            }
+                        }
+                    }
+                }
+            }
+
             let mut brush_consumed_lmb = false;
-            if brush_active && !alt_down && !shift_down && !spline_consumed_drag {
+            if brush_active && !alt_down && !shift_down && !spline_consumed_drag && !stamp_consumed_drag {
                 let lmb_down = ui.input(|i| i.pointer.primary_down());
                 let lmb_pressed = ui.input(|i| i.pointer.primary_pressed());
                 if (resp.dragged_by(egui::PointerButton::Primary) || (resp.hovered() && lmb_down))
@@ -930,12 +1733,29 @@ impl MatGenApp {
                                     brush,
                                     radius,
                                     falloff,
+                                    symmetry,
+                                    target_height,
+                                    min_height_lock,
+                                    max_height_lock,
+                                    max_slope_lock_deg,
                                 } => {
                                     if lmb_pressed || (*brush == BrushKind::Flatten && self.flatten_target == 0.0) {
                                         self.flatten_target =
                                             sample_grid_bilinear(delta, *grid_res, uv[0], uv[1]);
                                     }
-                                    if apply_sculpt_dab(
+                                    if lmb_pressed && *brush == BrushKind::Ramp {
+                                        self.ramp_start = Some((uv, self.flatten_target));
+                                    }
+                                    let opts = BrushOptions {
+                                        symmetry: *symmetry,
+                                        target_height: *target_height,
+                                        ramp_start: self.ramp_start,
+                                        min_height_lock: *min_height_lock,
+                                        max_height_lock: *max_height_lock,
+                                        max_slope_lock_deg: *max_slope_lock_deg,
+                                        seed: *revision as u32,
+                                    };
+                                    if apply_sculpt_dab_ex(
                                         delta,
                                         *grid_res,
                                         uv,
@@ -945,6 +1765,7 @@ impl MatGenApp {
                                         *strength,
                                         self.flatten_target,
                                         false,
+                                        opts,
                                     ) {
                                         *revision += 1;
                                         self.history.record_continuous(&before);
@@ -987,19 +1808,394 @@ impl MatGenApp {
                 }
             }
 
-            if !brush_consumed_lmb && !spline_consumed_drag {
+            // Walkability HUD summary + Interactive Sightline + Scale Reference Prop overlays
+            if self.vp_settings.walkability_overlay && !self.viewport_heights.is_empty() {
+                let rep = analyze_walkability(
+                    &self.viewport_heights,
+                    self.viewport_heights_res as usize,
+                    &self.doc.world_bounds,
+                    self.vp_settings.walkable_max_deg,
+                    self.vp_settings.walkable_max_deg + 13.0,
+                );
+                let hud_rect = egui::Rect::from_min_size(
+                    resp.rect.left_top() + egui::vec2(10.0, 10.0),
+                    egui::vec2(265.0, 24.0),
+                );
+                let p_hud = ui.painter_at(resp.rect);
+                p_hud.rect_filled(hud_rect, 4.0, egui::Color32::from_black_alpha(180));
+                p_hud.text(
+                    hud_rect.left_center() + egui::vec2(8.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    format!(
+                        "Walkable: {:.0}%  Steep: {:.0}%  Cliff: {:.0}%",
+                        rep.walkable_pct, rep.steep_pct, rep.cliff_pct
+                    ),
+                    egui::FontId::monospace(11.0),
+                    egui::Color32::from_rgb(220, 230, 225),
+                );
+            }
+
+            let mut sightline_consumed_drag = false;
+            if self.vp_settings.sightline_active {
+                let painter = ui.painter_at(resp.rect);
+                let sample_world = |uv: [f32; 2], y_off_m: f32| {
+                    let h = if !self.viewport_heights.is_empty() {
+                        sample_grid_bilinear(
+                            &self.viewport_heights,
+                            self.viewport_heights_res,
+                            uv[0],
+                            uv[1],
+                        )
+                    } else {
+                        0.2
+                    };
+                    let y_off_norm =
+                        y_off_m / self.doc.world_bounds.elevation_range_m().max(1.0);
+                    glam::Vec3::new(
+                        (uv[0] - 0.5) * 2.0,
+                        (h + y_off_norm) * self.vp_settings.height_scale + 0.015,
+                        (uv[1] - 0.5) * 2.0,
+                    )
+                };
+                let los = evaluate_sightline(
+                    &self.viewport_heights,
+                    self.viewport_heights_res as usize,
+                    &self.doc.world_bounds,
+                    self.vp_settings.sightline_a,
+                    self.vp_settings.sightline_b,
+                    1.7,
+                );
+                let los_col = if los.visible {
+                    egui::Color32::from_rgb(52, 211, 153)
+                } else {
+                    egui::Color32::from_rgb(248, 113, 113)
+                };
+                let sa = self
+                    .camera
+                    .world_to_screen(sample_world(self.vp_settings.sightline_a, 1.7), resp.rect);
+                let sb = self
+                    .camera
+                    .world_to_screen(sample_world(self.vp_settings.sightline_b, 1.7), resp.rect);
+                if let (Some(a), Some(b)) = (sa, sb) {
+                    painter.line_segment([a, b], egui::Stroke::new(2.2, los_col));
+                }
+                for (idx, sp) in [sa, sb].into_iter().enumerate() {
+                    if let Some(p) = sp {
+                        painter.circle_filled(p, 6.5, los_col);
+                        painter.circle_stroke(
+                            p,
+                            6.5,
+                            egui::Stroke::new(1.5, egui::Color32::BLACK),
+                        );
+                        painter.text(
+                            p + egui::vec2(8.0, -8.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            if idx == 0 { "A" } else { "B" },
+                            egui::FontId::monospace(11.0),
+                            los_col,
+                        );
+                    }
+                }
+                if ui.input(|i| i.pointer.primary_pressed()) && !alt_down {
+                    if let Some(mpos) = pointer_pos {
+                        let d_a = sa.map(|p| p.distance(mpos)).unwrap_or(f32::INFINITY);
+                        let d_b = sb.map(|p| p.distance(mpos)).unwrap_or(f32::INFINITY);
+                        if d_a < 16.0 || d_b < 16.0 {
+                            self.active_sightline_handle =
+                                Some(if d_a <= d_b { 0 } else { 1 });
+                        }
+                    }
+                }
+                if !ui.input(|i| i.pointer.primary_down()) {
+                    self.active_sightline_handle = None;
+                }
+                if let (Some(h_idx), Some((uv, _))) = (self.active_sightline_handle, ray_hit) {
+                    sightline_consumed_drag = true;
+                    if h_idx == 0 {
+                        self.vp_settings.sightline_a = uv;
+                    } else {
+                        self.vp_settings.sightline_b = uv;
+                    }
+                }
+                // Compact Elevation Profile HUD Card
+                let card_rect = egui::Rect::from_min_size(
+                    resp.rect.right_bottom() - egui::vec2(236.0, 82.0),
+                    egui::vec2(224.0, 72.0),
+                );
+                painter.rect_filled(card_rect, 4.0, egui::Color32::from_black_alpha(190));
+                painter.text(
+                    card_rect.left_top() + egui::vec2(8.0, 6.0),
+                    egui::Align2::LEFT_TOP,
+                    format!(
+                        "LOS: {}  {:.0}m  MaxGrade {:.0}%",
+                        if los.visible { "CLEAR" } else { "BLOCKED" },
+                        los.distance_m,
+                        los.max_grade_pct
+                    ),
+                    egui::FontId::monospace(10.5),
+                    los_col,
+                );
+                let plot_r = egui::Rect::from_min_max(
+                    card_rect.left_top() + egui::vec2(8.0, 24.0),
+                    card_rect.right_bottom() - egui::vec2(8.0, 6.0),
+                );
+                if los.profile.len() >= 2 {
+                    let h_min = los
+                        .profile
+                        .iter()
+                        .map(|(_, y)| *y)
+                        .fold(f32::INFINITY, f32::min);
+                    let h_max = los
+                        .profile
+                        .iter()
+                        .map(|(_, y)| *y)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let span = (h_max - h_min).max(1.0);
+                    let pts: Vec<egui::Pos2> = los
+                        .profile
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &(_, elev))| {
+                            let tx = i as f32 / (los.profile.len() - 1) as f32;
+                            let ty = ((elev - h_min) / span).clamp(0.0, 1.0);
+                            egui::pos2(
+                                plot_r.left() + tx * plot_r.width(),
+                                plot_r.bottom() - ty * plot_r.height(),
+                            )
+                        })
+                        .collect();
+                    for w in pts.windows(2) {
+                        painter.line_segment(
+                            [w[0], w[1]],
+                            egui::Stroke::new(1.5, egui::Color32::from_gray(220)),
+                        );
+                    }
+                }
+            }
+
+            if self.vp_settings.scale_prop != ScaleRefPropKind::None {
+                let painter = ui.painter_at(resp.rect);
+                let uv = self.vp_settings.scale_prop_uv;
+                let base_h = if !self.viewport_heights.is_empty() {
+                    sample_grid_bilinear(
+                        &self.viewport_heights,
+                        self.viewport_heights_res,
+                        uv[0],
+                        uv[1],
+                    )
+                } else {
+                    0.2
+                };
+                let (wx_m, wy_m, wz_m, prop_col) = match self.vp_settings.scale_prop {
+                    ScaleRefPropKind::Mannequin18m => {
+                        (0.6, 1.8, 0.5, egui::Color32::from_rgb(56, 189, 248))
+                    }
+                    ScaleRefPropKind::Vehicle45m => {
+                        (2.0, 1.6, 4.5, egui::Color32::from_rgb(250, 204, 21))
+                    }
+                    ScaleRefPropKind::Building10m => {
+                        (10.0, 6.0, 10.0, egui::Color32::from_rgb(244, 114, 182))
+                    }
+                    ScaleRefPropKind::None => (0.0, 0.0, 0.0, egui::Color32::WHITE),
+                };
+                let sx = (wx_m / self.doc.world_bounds.size_xz_m[0].max(10.0)).max(0.008);
+                let sz = (wz_m / self.doc.world_bounds.size_xz_m[1].max(10.0)).max(0.008);
+                let sy = (wy_m / self.doc.world_bounds.elevation_range_m().max(10.0))
+                    * self.vp_settings.height_scale;
+                let cx = (uv[0] - 0.5) * 2.0;
+                let cy = base_h * self.vp_settings.height_scale;
+                let cz = (uv[1] - 0.5) * 2.0;
+                let corners = [
+                    glam::Vec3::new(cx - sx, cy, cz - sz),
+                    glam::Vec3::new(cx + sx, cy, cz - sz),
+                    glam::Vec3::new(cx + sx, cy, cz + sz),
+                    glam::Vec3::new(cx - sx, cy, cz + sz),
+                    glam::Vec3::new(cx - sx, cy + sy, cz - sz),
+                    glam::Vec3::new(cx + sx, cy + sy, cz - sz),
+                    glam::Vec3::new(cx + sx, cy + sy, cz + sz),
+                    glam::Vec3::new(cx - sx, cy + sy, cz + sz),
+                ];
+                let sc: Vec<Option<egui::Pos2>> = corners
+                    .iter()
+                    .map(|&p| self.camera.world_to_screen(p, resp.rect))
+                    .collect();
+                const EDGES: [(usize, usize); 12] = [
+                    (0, 1), (1, 2), (2, 3), (3, 0),
+                    (4, 5), (5, 6), (6, 7), (7, 4),
+                    (0, 4), (1, 5), (2, 6), (3, 7),
+                ];
+                for (i, j) in EDGES {
+                    if let (Some(a), Some(b)) = (sc[i], sc[j]) {
+                        painter.line_segment([a, b], egui::Stroke::new(1.8, prop_col));
+                    }
+                }
+            }
+
+            if self.vp_settings.show_scatter_proxies && !self.scatter_preview.is_empty() {
+                let painter = ui.painter_at(resp.rect);
+                for inst in self.scatter_preview.iter().take(600) {
+                    let base = glam::Vec3::new(
+                        inst.pos_xyz[0],
+                        inst.pos_xyz[1] * self.vp_settings.height_scale,
+                        inst.pos_xyz[2],
+                    );
+                    let top = base + glam::Vec3::new(0.0, 0.045 * inst.scale_xyz[1], 0.0);
+                    if let (Some(sb), Some(st)) = (
+                        self.camera.world_to_screen(base, resp.rect),
+                        self.camera.world_to_screen(top, resp.rect),
+                    ) {
+                        let c = egui::Color32::from_rgb(
+                            (inst.color_tint[0] * 255.0) as u8,
+                            (inst.color_tint[1] * 255.0) as u8,
+                            (inst.color_tint[2] * 255.0) as u8,
+                        );
+                        painter.line_segment([sb, st], egui::Stroke::new(1.6, c));
+                        painter.circle_filled(st, 2.8, c);
+                    }
+                }
+            }
+
+            // Flow Vector / Streamline Overlay (16x16 sampled gradient descent vectors)
+            if self.vp_settings.flow_overlay
+                && self.viewport_heights_res >= 4
+                && !self.viewport_heights.is_empty()
+            {
+                let painter = ui.painter_at(resp.rect);
+                let step_n = 14usize;
+                for iy in 1..step_n {
+                    for ix in 1..step_n {
+                        let u = ix as f32 / step_n as f32;
+                        let v = iy as f32 / step_n as f32;
+                        let eps = 0.025;
+                        let h0 = sample_grid_bilinear(
+                            &self.viewport_heights,
+                            self.viewport_heights_res,
+                            u,
+                            v,
+                        );
+                        let hl = sample_grid_bilinear(
+                            &self.viewport_heights,
+                            self.viewport_heights_res,
+                            (u - eps).max(0.0),
+                            v,
+                        );
+                        let hr = sample_grid_bilinear(
+                            &self.viewport_heights,
+                            self.viewport_heights_res,
+                            (u + eps).min(1.0),
+                            v,
+                        );
+                        let hd = sample_grid_bilinear(
+                            &self.viewport_heights,
+                            self.viewport_heights_res,
+                            u,
+                            (v - eps).max(0.0),
+                        );
+                        let hu = sample_grid_bilinear(
+                            &self.viewport_heights,
+                            self.viewport_heights_res,
+                            u,
+                            (v + eps).min(1.0),
+                        );
+                        let mut dx = -(hr - hl);
+                        let mut dz = -(hu - hd);
+                        let mag = (dx * dx + dz * dz).sqrt();
+                        if mag > 0.004 {
+                            dx /= mag;
+                            dz /= mag;
+                            let len = (mag * 0.4).clamp(0.02, 0.07);
+                            let p0 = glam::Vec3::new(
+                                (u - 0.5) * 2.0,
+                                h0 * self.vp_settings.height_scale + 0.02,
+                                (v - 0.5) * 2.0,
+                            );
+                            let p1 = p0 + glam::Vec3::new(dx * len, 0.0, dz * len);
+                            if let (Some(s0), Some(s1)) = (
+                                self.camera.world_to_screen(p0, resp.rect),
+                                self.camera.world_to_screen(p1, resp.rect),
+                            ) {
+                                painter.line_segment(
+                                    [s0, s1],
+                                    egui::Stroke::new(1.5, egui::Color32::from_rgb(56, 189, 248)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Interactive Sun Azimuth/Elevation Compass Gizmo in top-right corner
+            let mut sun_gizmo_consumed = false;
+            {
+                let sun_center = resp.rect.right_top() + egui::vec2(-34.0, 34.0);
+                let sun_rad = 22.0;
+                let painter = ui.painter_at(resp.rect);
+                painter.circle_filled(sun_center, sun_rad, egui::Color32::from_black_alpha(170));
+                painter.circle_stroke(
+                    sun_center,
+                    sun_rad,
+                    egui::Stroke::new(1.2, egui::Color32::from_gray(120)),
+                );
+                let az_rad = self.vp_settings.sun_azimuth_deg.to_radians();
+                let el_t = (1.0 - (self.vp_settings.sun_elevation_deg - 5.0) / 80.0).clamp(0.15, 0.92);
+                let sun_pt = sun_center
+                    + egui::vec2(az_rad.cos(), az_rad.sin()) * (sun_rad * el_t);
+                painter.line_segment(
+                    [sun_center, sun_pt],
+                    egui::Stroke::new(1.8, egui::Color32::from_rgb(251, 191, 36)),
+                );
+                painter.circle_filled(sun_pt, 4.0, egui::Color32::from_rgb(253, 224, 71));
+                if ui.input(|i| i.pointer.primary_pressed()) && !alt_down {
+                    if let Some(mpos) = pointer_pos {
+                        if sun_center.distance(mpos) <= sun_rad + 4.0 {
+                            self.dragging_sun_gizmo = true;
+                        }
+                    }
+                }
+                if !ui.input(|i| i.pointer.primary_down()) {
+                    self.dragging_sun_gizmo = false;
+                }
+                if self.dragging_sun_gizmo {
+                    sun_gizmo_consumed = true;
+                    if let Some(mpos) = pointer_pos {
+                        let d = mpos - sun_center;
+                        self.vp_settings.sun_azimuth_deg =
+                            d.y.atan2(d.x).to_degrees().rem_euclid(360.0);
+                        let norm_r = (d.length() / sun_rad).clamp(0.1, 1.0);
+                        self.vp_settings.sun_elevation_deg =
+                            (5.0 + (1.0 - norm_r) * 80.0).clamp(5.0, 85.0);
+                    }
+                }
+            }
+
+            if !brush_consumed_lmb
+                && !spline_consumed_drag
+                && !stamp_consumed_drag
+                && !sightline_consumed_drag
+                && !sun_gizmo_consumed
+            {
                 if resp.dragged_by(egui::PointerButton::Primary) {
                     let d = resp.drag_delta();
-                    if shift_down {
-                        self.camera.pan(d.x, d.y);
-                    } else {
-                        self.camera.orbit(d.x, d.y);
+                    match self.camera.mode {
+                        CameraMode::Orbit => {
+                            if shift_down {
+                                self.camera.pan(d.x, d.y);
+                            } else {
+                                self.camera.orbit(d.x, d.y);
+                            }
+                        }
+                        CameraMode::FreeFly | CameraMode::FirstPersonWalk => {
+                            self.camera.look(d.x, d.y);
+                        }
                     }
                 }
             }
             if resp.dragged_by(egui::PointerButton::Secondary) {
                 let d = resp.drag_delta();
-                self.camera.orbit(d.x, d.y);
+                match self.camera.mode {
+                    CameraMode::Orbit => self.camera.orbit(d.x, d.y),
+                    CameraMode::FreeFly | CameraMode::FirstPersonWalk => self.camera.look(d.x, d.y),
+                }
             } else if resp.dragged_by(egui::PointerButton::Middle) {
                 let d = resp.drag_delta();
                 self.camera.pan(d.x, d.y);
@@ -1009,6 +2205,29 @@ impl MatGenApp {
                 if scroll.abs() > 0.0 {
                     self.camera.zoom(scroll);
                 }
+                if !matches!(self.camera.mode, CameraMode::Orbit) && !ui.ctx().egui_wants_keyboard_input() {
+                    let (fwd, right, up, sprint, dt) = ui.input(|i| {
+                        let f = f32::from(i.key_down(egui::Key::W))
+                            - f32::from(i.key_down(egui::Key::S));
+                        let r = f32::from(i.key_down(egui::Key::D))
+                            - f32::from(i.key_down(egui::Key::A));
+                        let u = f32::from(i.key_down(egui::Key::E))
+                            - f32::from(i.key_down(egui::Key::Q));
+                        (f, r, u, i.modifiers.shift, i.stable_dt)
+                    });
+                    if fwd.abs() > 0.0 || right.abs() > 0.0 || up.abs() > 0.0 {
+                        self.camera.move_wasd(fwd, right, up, dt, sprint);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+            if matches!(self.camera.mode, CameraMode::FirstPersonWalk) {
+                self.camera.clamp_walk_height(
+                    &self.viewport_heights,
+                    self.viewport_heights_res,
+                    self.vp_settings.height_scale,
+                    self.export_dialog.settings.world_size_meters,
+                );
             }
         }
     }
@@ -1097,6 +2316,99 @@ impl MatGenApp {
                     }
                 });
 
+                flex.add_ui(item(), |ui| {
+                    if ui.button("Layout").on_hover_text("Auto-arrange graph nodes left-to-right").clicked() {
+                        let before = self.doc.clone();
+                        auto_layout_snarl(self.doc.active_snarl_mut());
+                        self.history.push_discrete(before);
+                    }
+                });
+
+                flex.add_ui(item(), |ui| {
+                    if ui
+                        .add_enabled(!self.selected_set.is_empty(), egui::Button::new("+ Frame"))
+                        .on_hover_text("Add backdrop frame around selected nodes")
+                        .clicked()
+                    {
+                        let sheet = self.doc.active_sheet;
+                        let mut min_p = [f32::INFINITY, f32::INFINITY];
+                        let mut max_p = [f32::NEG_INFINITY, f32::NEG_INFINITY];
+                        for &nid in &self.selected_set {
+                            if let Some(info) = self.doc.active_snarl().get_node_info(nid) {
+                                min_p[0] = min_p[0].min(info.pos.x - 24.0);
+                                min_p[1] = min_p[1].min(info.pos.y - 32.0);
+                                max_p[0] = max_p[0].max(info.pos.x + 210.0);
+                                max_p[1] = max_p[1].max(info.pos.y + 135.0);
+                            }
+                        }
+                        if min_p[0].is_finite() {
+                            let before = self.doc.clone();
+                            self.doc.backdrops.push(GraphBackdrop {
+                                title: format!("Section {}", self.doc.backdrops.len() + 1),
+                                sheet,
+                                min: min_p,
+                                max: max_p,
+                                color: [120, 140, 165],
+                            });
+                            self.history.push_discrete(before);
+                        }
+                    }
+                });
+
+                flex.add_ui(item(), |ui| {
+                    if theme::pill_button(ui, "Knife (K)", self.canvas.knife_mode)
+                        .on_hover_text("Drag across wires to cut (or Alt+Shift+Drag)")
+                        .clicked()
+                    {
+                        self.canvas.knife_mode = !self.canvas.knife_mode;
+                    }
+                });
+
+                flex.add_ui(item(), |ui| {
+                    if theme::pill_button(ui, "Map", self.canvas.show_minimap).clicked() {
+                        self.canvas.show_minimap = !self.canvas.show_minimap;
+                    }
+                });
+
+                flex.add_ui(item(), |ui| {
+                    if theme::pill_button(ui, "Thumbs", self.canvas.show_thumbnails).clicked() {
+                        self.canvas.show_thumbnails = !self.canvas.show_thumbnails;
+                    }
+                });
+
+                let err_cnt = self
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.severity == DiagnosticSeverity::Error)
+                    .count();
+                let warn_cnt = self
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.severity == DiagnosticSeverity::Warning)
+                    .count();
+                if err_cnt > 0 || warn_cnt > 0 {
+                    flex.add_ui(item(), |ui| {
+                        let col = if err_cnt > 0 {
+                            egui::Color32::from_rgb(239, 68, 68)
+                        } else {
+                            egui::Color32::from_rgb(245, 158, 11)
+                        };
+                        let tip = self
+                            .diagnostics
+                            .iter()
+                            .map(|d| format!("[{}] {}", d.code, d.message))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        ui.label(
+                            egui::RichText::new(format!("{err_cnt} err · {warn_cnt} warn"))
+                                .size(11.0)
+                                .strong()
+                                .color(col),
+                        )
+                        .on_hover_text(tip);
+                    });
+                }
+
                 flex.add_ui(item().grow(1.0), |_| {});
 
                 flex.add_ui(item(), |ui| {
@@ -1117,26 +2429,48 @@ impl MatGenApp {
         let mut graph_changed = false;
         let mut expand_req = None;
         let mut save_macro_req = None;
+        let mut thumb_ids: HashMap<(usize, NodeId), egui::TextureId> =
+            HashMap::with_capacity(self.node_thumb_textures.len());
+        for (k, tex) in &self.node_thumb_textures {
+            thumb_ids.insert(*k, tex.id());
+        }
+        let show_thumbs = self.canvas.show_thumbnails;
+        let mut node_flags = std::mem::take(&mut self.doc.node_flags);
+        let mut compare_node = self.doc.compare_node;
         let snarl_ref = if active_sheet == 0 || active_sheet - 1 >= self.doc.extra_sheets.len() {
             &mut self.doc.snarl
         } else {
             &mut self.doc.extra_sheets[active_sheet - 1].snarl
         };
-        show_snarl_with_marquee(
-            ui,
-            snarl_ref,
-            &self.snarl_style,
-            ("matgen-snarl", active_sheet),
-            &mut self.doc.selected,
-            &mut self.selected_set,
-            active_sheet,
-            &mut self.doc.inspected,
-            &mut self.doc.inspected_sheet,
-            &mut self.canvas,
-            &mut graph_changed,
-            &mut expand_req,
-            &mut save_macro_req,
-        );
+        {
+            let ov = GraphOverlayData {
+                node_flags: &mut node_flags,
+                compare_node: &mut compare_node,
+                diagnostics: &self.diagnostics,
+                cook_ms: &self.node_cook_ms,
+                thumbnails: &thumb_ids,
+                backdrops: &self.doc.backdrops,
+                show_thumbnails: show_thumbs,
+            };
+            show_snarl_with_marquee(
+                ui,
+                snarl_ref,
+                &self.snarl_style,
+                ("matgen-snarl", active_sheet),
+                &mut self.doc.selected,
+                &mut self.selected_set,
+                active_sheet,
+                &mut self.doc.inspected,
+                &mut self.doc.inspected_sheet,
+                &mut self.canvas,
+                &mut graph_changed,
+                &mut expand_req,
+                &mut save_macro_req,
+                Some(ov),
+            );
+        }
+        self.doc.node_flags = node_flags;
+        self.doc.compare_node = compare_node;
 
         if self.vp_settings.lock_preview {
             self.doc.inspected_sheet = prev_inspected.0;
@@ -1150,10 +2484,10 @@ impl MatGenApp {
             self.dirty_eval = true;
         }
         if let Some(gid) = expand_req {
-            self.handle_group_action(InspectorAction::ExpandGroup(gid));
+            self.handle_group_action(InspectorAction::ExpandGroup(gid), ui.ctx());
         }
         if let Some(gid) = save_macro_req {
-            self.handle_group_action(InspectorAction::SaveMacro(gid));
+            self.handle_group_action(InspectorAction::SaveMacro(gid), ui.ctx());
         }
     }
 }
@@ -1162,11 +2496,21 @@ impl eframe::App for MatGenApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.process_control_requests(&ctx);
+        if let Some(prog) = self.scheduler.poll_progress() {
+            if prog.cancelled {
+                self.active_progress = None;
+            } else {
+                self.active_progress = Some(prog);
+            }
+        }
+        if let Some(res) = self.scheduler.poll_result() {
+            self.apply_compute_result(&ctx, res);
+        }
         let pointer_down = ctx.input(|i| i.pointer.any_down());
         self.history.flush_continuous(pointer_down);
         self.handle_shortcuts(&ctx);
 
-        let mut open_tabs = [false; 5];
+        let mut open_tabs = [false; 7];
         for (idx, tab) in StudioTab::ALL.iter().enumerate() {
             open_tabs[idx] = self.dock_state.find_tab(tab).is_some();
         }
@@ -1182,6 +2526,11 @@ impl eframe::App for MatGenApp {
         } else {
             usize::from(self.doc.selected.is_some())
         };
+        let eval_progress = self
+            .active_progress
+            .as_ref()
+            .filter(|_| self.scheduler.is_busy())
+            .map(|p| (p.current_node.as_str(), p.percent));
         let chrome_state = ChromeState {
             doc_title,
             theme_mode: self.theme_mode,
@@ -1197,6 +2546,8 @@ impl eframe::App for MatGenApp {
             preview_res: self.doc.preview_res,
             build_res: self.doc.build_res,
             eval_ms: self.last_eval_ms,
+            cache_bytes: self.cache_bytes,
+            eval_progress,
             status_msg: self.status_msg.as_deref(),
             open_tabs,
         };
@@ -1208,7 +2559,16 @@ impl eframe::App for MatGenApp {
         self.handle_chrome_actions(&ctx, chrome_actions);
 
         if self.dirty_eval {
-            self.evaluate_and_refresh_preview(&ctx);
+            self.dispatch_async_eval(&ctx);
+        } else if !self.scheduler.is_busy()
+            && !self.idle_upgraded
+            && self.doc.preview_res < 1024
+            && !pointer_down
+            && self.last_edit_time.elapsed().as_secs_f32() >= 1.5
+        {
+            self.idle_upgraded = true;
+            self.scheduler
+                .submit_at_res(self.doc.clone(), 1024, EvalProfile::Preview, 0, Some(ctx.clone()));
         }
 
         // Dockable Workspace (egui_dock)
@@ -1276,10 +2636,206 @@ impl eframe::App for MatGenApp {
             self.quick_add_open = open;
         }
 
-        // Export Modal
+        // Global Command Palette (Ctrl+K)
+        if self.command_palette_open {
+            let mut open = self.command_palette_open;
+            let mut close_after = false;
+            egui::Window::new("Command Palette  (Ctrl+K)")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, -40.0])
+                .show(&ctx, |ui| {
+                    ui.set_min_width(340.0);
+                    let resp = ui.text_edit_singleline(&mut self.command_palette_query);
+                    resp.request_focus();
+                    let q = self.command_palette_query.trim().to_lowercase();
+                    ui.separator();
+                    egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                        for preset in [
+                            LayoutPreset::SplitGraph3D,
+                            LayoutPreset::FullGraph,
+                            LayoutPreset::ViewportFocus,
+                        ] {
+                            let label = format!("Layout: {}", preset.label());
+                            if (q.is_empty() || label.to_lowercase().contains(&q))
+                                && ui.button(label).clicked()
+                            {
+                                self.dock_state = build_dock_layout(preset);
+                                close_after = true;
+                            }
+                        }
+                        for mode in ShadingMode::ALL {
+                            let label = format!("Shading: {}", mode.label());
+                            if (q.is_empty() || label.to_lowercase().contains(&q))
+                                && ui.button(label).clicked()
+                            {
+                                self.vp_settings.shading = mode;
+                                close_after = true;
+                            }
+                        }
+                        for cmode in [
+                            CameraMode::Orbit,
+                            CameraMode::FreeFly,
+                            CameraMode::FirstPersonWalk,
+                        ] {
+                            let label = format!("Camera: {}", cmode.label());
+                            if (q.is_empty() || label.to_lowercase().contains(&q))
+                                && ui.button(label).clicked()
+                            {
+                                self.camera.set_mode(cmode);
+                                close_after = true;
+                            }
+                        }
+                        let builtins: [(&str, fn(&mut Self, &egui::Context)); 4] = [
+                            ("Action: Export Game Pack...", |app, _| {
+                                app.export_dialog.open = true;
+                            }),
+                            ("Action: Auto-Layout Active Sheet", |app, _| {
+                                let before = app.doc.clone();
+                                auto_layout_snarl(app.doc.active_snarl_mut());
+                                app.history.push_discrete(before);
+                            }),
+                            ("Action: Toggle Light / Dark Theme", |app, ctx| {
+                                let next = app.theme_mode.toggle();
+                                app.set_theme_mode(ctx, next);
+                            }),
+                            ("Action: Reset 3D Camera (F)", |app, _| {
+                                app.camera.reset();
+                            }),
+                        ];
+                        for (label, exec) in builtins {
+                            if (q.is_empty() || label.to_lowercase().contains(&q))
+                                && ui.button(label).clicked()
+                            {
+                                exec(self, &ctx);
+                                close_after = true;
+                            }
+                        }
+                        for entry in TerrainNode::catalog() {
+                            let label = format!("Add Node: {} [{}]", entry.name, entry.shortcode);
+                            if (q.is_empty()
+                                || label.to_lowercase().contains(&q)
+                                || entry.shortcode == q)
+                                && ui.button(label).clicked()
+                            {
+                                let before = self.doc.clone();
+                                let offset =
+                                    (self.doc.active_snarl().node_ids().count() as f32) * 28.0;
+                                let id = self.doc.active_snarl_mut().insert_node(
+                                    egui::pos2(
+                                        220.0 + (offset % 320.0),
+                                        80.0 + (offset % 180.0),
+                                    ),
+                                    (entry.make)(),
+                                );
+                                self.history.push_discrete(before);
+                                self.selected_set.clear();
+                                self.selected_set.insert(id);
+                                self.doc.selected = Some(id);
+                                self.dirty_eval = true;
+                                close_after = true;
+                            }
+                        }
+                    });
+                });
+            if close_after {
+                self.command_palette_open = false;
+            } else {
+                self.command_palette_open = open;
+            }
+        }
+
+        // Seed Explorer (3x3 Mutate Matrix)
+        if let Some(action) = show_seed_explorer_window(&ctx, &mut self.seed_explorer) {
+            match action {
+                SeedExplorerAction::Regenerate => {
+                    self.refresh_seed_explorer(&ctx);
+                }
+                SeedExplorerAction::Promote {
+                    local_seed,
+                    world_seed,
+                } => {
+                    if let Some(nid) = self.seed_explorer.target_node {
+                        let sheet = self.seed_explorer.target_sheet;
+                        let before = self.doc.clone();
+                        let updated_local = self
+                            .doc
+                            .snarl_at_mut(sheet)
+                            .and_then(|s| s.get_node_mut(nid))
+                            .map(|n| n.set_param("seed", ParamValue::Seed(local_seed)))
+                            .unwrap_or(false);
+                        if !updated_local {
+                            self.doc.world_seed = world_seed;
+                        }
+                        self.history.push_discrete(before);
+                        self.dirty_eval = true;
+                        self.seed_explorer.open = false;
+                        self.status_msg = Some(format!("Promoted seed {local_seed}"));
+                    }
+                }
+            }
+        }
+
+        // Starter Graph Templates Gallery Modal
+        if self.templates_open {
+            let mut open = self.templates_open;
+            let mut picked = None;
+            egui::Window::new("Starter Graph Templates")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.set_min_width(420.0);
+                    for preset in PresetKind::all() {
+                        ui.horizontal(|ui| {
+                            if ui.button(preset.label()).clicked() {
+                                picked = Some(*preset);
+                            }
+                            ui.weak(preset.description());
+                        });
+                    }
+                });
+            if let Some(p) = picked {
+                self.load_preset(p, &ctx);
+                self.templates_open = false;
+            } else {
+                self.templates_open = open;
+            }
+        }
+
+        // Export Modal (keep pre-bake node stats synced)
+        {
+            let est = crate::engine::budget::estimate_graph_bake_budget(
+                &self.doc,
+                &self.export_dialog.settings,
+            );
+            self.export_dialog.graph_node_count = est.node_count;
+            self.export_dialog.graph_heavy_nodes = self
+                .doc
+                .active_snarl()
+                .node_ids()
+                .filter(|(_, n)| {
+                    matches!(
+                        n,
+                        TerrainNode::HydraulicErosion { .. }
+                            | TerrainNode::ThermalErosion { .. }
+                            | TerrainNode::DropletErosion { .. }
+                            | TerrainNode::RiversLakes { .. }
+                            | TerrainNode::AmbientOcclusion { .. }
+                    )
+                })
+                .count();
+        }
         if let Some(folder) = show_export_dialog(&ctx, &mut self.export_dialog) {
+            self.scheduler.cancel_active();
             let settings = self.export_dialog.settings.clone();
-            match export_game_pack(&mut self.engine, &self.doc, &folder, &settings) {
+            let export_res = {
+                let mut eng = self.engine.lock().expect("GpuEngine mutex poisoned");
+                export_game_pack(&mut eng, &self.doc, &folder, &settings)
+            };
+            match export_res {
                 Ok(report) => {
                     let msg = format!(
                         "Exported {} files to {} ({:.1} ms)",
@@ -1289,9 +2845,10 @@ impl eframe::App for MatGenApp {
                     );
                     self.export_dialog.status = Some(msg.clone());
                     self.status_msg = Some(msg);
-                    // Re-evaluate at preview resolution so 3D viewport stays fast
-                    self.engine.clear_cache();
-                    self.evaluate_and_refresh_preview(&ctx);
+                    if let Ok(mut eng) = self.engine.lock() {
+                        eng.clear_cache();
+                    }
+                    self.dirty_eval = true;
                 }
                 Err(e) => {
                     self.export_dialog.status = Some(format!("Export failed: {e}"));
@@ -1299,10 +2856,75 @@ impl eframe::App for MatGenApp {
             }
         }
 
-        if self.dirty_eval {
-            self.evaluate_and_refresh_preview(&ctx);
+        // Crash Recovery Prompt
+        if self.show_recovery_prompt {
+            let mut recover_clicked = false;
+            let mut dismiss_clicked = false;
+            egui::Window::new("Crash Recovery")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.label("Orogenax detected an unsaved session autosave.");
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Recover Autosave").clicked() {
+                            recover_clicked = true;
+                        }
+                        if ui.button("Dismiss").clicked() {
+                            dismiss_clicked = true;
+                        }
+                    });
+                });
+            if recover_clicked {
+                match self.autosave.load_recovery() {
+                    Ok(proj) => {
+                        self.apply_project_file(&ctx, proj);
+                        self.status_msg = Some("Recovered autosaved project".to_string());
+                    }
+                    Err(e) => {
+                        self.status_msg = Some(format!("Recovery failed: {e}"));
+                    }
+                }
+                self.show_recovery_prompt = false;
+            } else if dismiss_clicked {
+                self.autosave.dismiss_recovery();
+                self.show_recovery_prompt = false;
+            }
         }
 
+        if self.dirty_eval {
+            self.dispatch_async_eval(&ctx);
+        } else if !self.scheduler.is_busy()
+            && !self.idle_upgraded
+            && self.doc.preview_res < 1024
+            && !pointer_down
+            && self.last_edit_time.elapsed().as_secs_f32() >= 1.5
+        {
+            self.idle_upgraded = true;
+            self.scheduler
+                .submit_at_res(self.doc.clone(), 1024, EvalProfile::Preview, 0, Some(ctx.clone()));
+        }
+
+        let doc = &self.doc;
+        let camera = &self.camera;
+        let bookmarks = &self.camera_bookmarks;
+        let export_settings = &self.export_dialog.settings;
+        let theme_mode = self.theme_mode;
+        self.autosave.maybe_autosave(self.doc_revision, || {
+            ProjectFile::new(
+                doc.clone(),
+                CameraState::from_orbit(camera, bookmarks.clone()),
+                export_settings.clone(),
+                theme_mode,
+            )
+        });
+
         chrome::handle_window_resize_and_border(&ctx, self.theme_mode);
+    }
+
+    fn on_exit(&mut self) {
+        self.scheduler.cancel_active();
+        self.autosave.mark_clean_exit();
     }
 }

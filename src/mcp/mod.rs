@@ -321,6 +321,8 @@ pub fn execute_tool(ctx: &mut ToolContext<'_>, tool: &str, args: &Value) -> Resu
                 "inspected": ctx.doc.inspected.map(|(n, p)| json!({ "node": n.0, "pin": p })),
                 "preview_res": ctx.doc.preview_res,
                 "build_res": ctx.doc.build_res,
+                "world_seed": ctx.doc.world_seed,
+                "world_bounds": ctx.doc.world_bounds,
                 "last_eval_ms": *ctx.last_eval_ms,
                 "shading": ctx.vp_settings.shading.label(),
                 "theme": ctx.theme_mode.label().to_lowercase(),
@@ -727,6 +729,9 @@ pub fn execute_tool(ctx: &mut ToolContext<'_>, tool: &str, args: &Value) -> Resu
                     "clay" => ShadingMode::Clay,
                     "mask" => ShadingMode::MaskHeatmap,
                     "normals" => ShadingMode::Normals,
+                    "albedo" => ShadingMode::MacroAlbedo,
+                    "wireframe" => ShadingMode::Wireframe,
+                    "2d" | "topdown" => ShadingMode::TopDown2D,
                     _ => ShadingMode::LitPbr,
                 };
             }

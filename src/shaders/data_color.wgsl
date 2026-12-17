@@ -59,7 +59,11 @@ fn cs_curvature_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
     let mode = uniforms.u.y;
 
     let hc = sample_h(x, y, res);
-    let avg = (sample_h(x - r, y, res) + sample_h(x + r, y, res) + sample_h(x, y - r, res) + sample_h(x, y + r, res)) * 0.25;
+    let hl = sample_h(x - r, y, res);
+    let hr = sample_h(x + r, y, res);
+    let hd = sample_h(x, y - r, res);
+    let hu = sample_h(x, y + r, res);
+    let avg = (hl + hr + hd + hu) * 0.25;
     let lap = (hc - avg) * f32(res) * 0.15 * strength;
 
     var val = 0.0;
@@ -69,6 +73,19 @@ fn cs_curvature_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (mode == 2u) {
         // Concave (crevices)
         val = clamp(-lap, 0.0, 1.0);
+    } else if (mode == 3u || mode == 4u) {
+        // Profile / Plan curvature via finite second derivatives
+        let gx = (hr - hl) * 0.5;
+        let gy = (hu - hd) * 0.5;
+        let g2 = gx * gx + gy * gy + 1e-6;
+        let dxx = hr - 2.0 * hc + hl;
+        let dyy = hu - 2.0 * hc + hd;
+        let dxy = (sample_h(x + r, y + r, res) - sample_h(x - r, y + r, res)
+                 - sample_h(x + r, y - r, res) + sample_h(x - r, y - r, res)) * 0.25;
+        let prof = -(dxx * gx * gx + 2.0 * dxy * gx * gy + dyy * gy * gy) / g2;
+        let plan = -(dxx * gy * gy - 2.0 * dxy * gx * gy + dyy * gx * gx) / g2;
+        let curv = select(plan, prof, mode == 3u);
+        val = clamp(curv * f32(res) * 0.04 * strength + 0.5, 0.0, 1.0);
     } else {
         // All
         val = clamp(abs(lap), 0.0, 1.0);
@@ -211,4 +228,80 @@ fn cs_normal_map(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n = normalize(vec3<f32>(-dhdx, ny, 1.0));
     let encoded = n * 0.5 + vec3<f32>(0.5, 0.5, 0.5);
     out_packed[gid.y * res + gid.x] = pack4x8unorm(vec4<f32>(clamp(encoded, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_aspect_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let res = uniforms.u.x;
+    if (gid.x >= res || gid.y >= res) { return; }
+    let x = i32(gid.x);
+    let y = i32(gid.y);
+    let target_rad = radians(uniforms.p0.x);
+    let spread_rad = max(radians(uniforms.p0.y), 0.05);
+    let min_slope = uniforms.p0.z;
+    let h_scale = uniforms.p0.w;
+
+    let dhdx = (sample_h(x + 1, y, res) - sample_h(x - 1, y, res)) * f32(res) * 0.5 * h_scale;
+    let dhdy = (sample_h(x, y + 1, res) - sample_h(x, y - 1, res)) * f32(res) * 0.5 * h_scale;
+    let grad = vec2<f32>(-dhdx, -dhdy);
+    let slope_deg = degrees(atan(length(grad)));
+    let aspect_rad = atan2(grad.x, -grad.y);
+    let cos_diff = cos(aspect_rad - target_rad);
+    let ang_diff = acos(clamp(cos_diff, -1.0, 1.0));
+    let ang_mask = clamp(1.0 - smoothstep(spread_rad * 0.5, spread_rad, ang_diff), 0.0, 1.0);
+    let slope_mask = smoothstep(min_slope, min_slope + 4.0, slope_deg);
+    out_scalar[gid.y * res + gid.x] = ang_mask * slope_mask;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_cavity_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let res = uniforms.u.x;
+    if (gid.x >= res || gid.y >= res) { return; }
+    let x = i32(gid.x);
+    let y = i32(gid.y);
+    let r = i32(clamp(round(uniforms.p0.x), 1.0, 8.0));
+    let strength = uniforms.p0.y;
+    let bias = uniforms.p0.z;
+
+    let hc = sample_h(x, y, res);
+    var sum = 0.0;
+    var count = 0.0;
+    for (var dy = -r; dy <= r; dy = dy + 1) {
+        for (var dx = -r; dx <= r; dx = dx + 1) {
+            if (dx == 0 && dy == 0) { continue; }
+            sum = sum + sample_h(x + dx, y + dy, res);
+            count = count + 1.0;
+        }
+    }
+    let avg = sum / max(count, 1.0);
+    let diff = (hc - avg) * f32(res) * 0.08 * strength + bias;
+    out_scalar[gid.y * res + gid.x] = clamp(diff, 0.0, 1.0);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_roughness_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let res = uniforms.u.x;
+    if (gid.x >= res || gid.y >= res) { return; }
+    let x = i32(gid.x);
+    let y = i32(gid.y);
+    let r = i32(clamp(round(uniforms.p0.x), 1.0, 8.0));
+    let gain = uniforms.p0.y;
+    let do_norm = (uniforms.u.w & 1u) != 0u;
+
+    var sum = 0.0;
+    var sum2 = 0.0;
+    var count = 0.0;
+    for (var dy = -r; dy <= r; dy = dy + 1) {
+        for (var dx = -r; dx <= r; dx = dx + 1) {
+            let v = sample_h(x + dx, y + dy, res);
+            sum = sum + v;
+            sum2 = sum2 + v * v;
+            count = count + 1.0;
+        }
+    }
+    let mean = sum / max(count, 1.0);
+    let variance = max(sum2 / max(count, 1.0) - mean * mean, 0.0);
+    let stddev = sqrt(variance);
+    let scale = select(1.0, f32(res) * 0.025, do_norm);
+    out_scalar[gid.y * res + gid.x] = clamp(stddev * gain * scale, 0.0, 1.0);
 }

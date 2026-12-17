@@ -8,6 +8,7 @@ use crate::ui::theme;
 pub struct NodeLibraryState {
     pub query: String,
     pub category_filter: Option<NodeCategory>,
+    pub show_materials_tab: bool,
 }
 
 const CATEGORIES: &[NodeCategory] = &[
@@ -175,4 +176,63 @@ pub fn show_node_library(
         });
 
     clicked
+}
+
+pub fn show_material_slots_browser(
+    ui: &mut egui::Ui,
+    settings: &mut crate::viewport::ViewportSettings,
+) {
+    let p = theme::palette_for_ui(ui);
+    ui.label(
+        egui::RichText::new("LOOKDEV PBR MATERIAL SLOTS")
+            .monospace()
+            .size(11.0)
+            .color(p.text_muted),
+    );
+    ui.horizontal(|ui| {
+        ui.label("Tiling");
+        ui.add(egui::Slider::new(&mut settings.pbr_tiling_scale, 0.2..=6.0).max_decimals(2));
+    });
+    ui.horizontal(|ui| {
+        ui.label("Cliff°");
+        ui.add(egui::Slider::new(&mut settings.pbr_triplanar_angle_deg, 10.0..=75.0).max_decimals(0));
+    });
+    ui.horizontal(|ui| {
+        ui.label("Contrast");
+        ui.add(egui::Slider::new(&mut settings.pbr_height_contrast, 0.05..=1.0).max_decimals(2));
+    });
+    ui.separator();
+
+    egui::ScrollArea::vertical()
+        .id_salt("pbr-mat-slots-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (idx, slot) in settings.pbr_materials.iter_mut().enumerate() {
+                theme::section_card(ui, &format!("SLOT {} · {}", idx, slot.name.to_uppercase()), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Tint");
+                        ui.color_edit_button_rgb(&mut slot.albedo_tint);
+                        ui.label("Rough");
+                        ui.add(egui::DragValue::new(&mut slot.roughness).range(0.05..=1.0).speed(0.01));
+                    });
+                    for (lbl, field) in [
+                        ("Albedo", &mut slot.albedo_path),
+                        ("Normal", &mut slot.normal_path),
+                        ("Roughness", &mut slot.roughness_path),
+                        ("Height", &mut slot.height_path),
+                        ("AO", &mut slot.ao_path),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(lbl).size(11.0));
+                            ui.add(
+                                egui::TextEdit::singleline(field)
+                                    .hint_text("Procedural fallback")
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+            }
+        });
 }

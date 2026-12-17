@@ -85,8 +85,310 @@ impl PinSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VoronoiMode {
     F1,
+    F2,
     F2MinusF1,
     SmoothF1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum DistanceMetric {
+    #[default]
+    Euclidean,
+    Manhattan,
+    Chebyshev,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum NoiseBasis {
+    #[default]
+    Perlin,
+    Simplex,
+    Value,
+    Worley,
+    Gabor,
+    Curl,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum FractalMode {
+    Single,
+    #[default]
+    Fbm,
+    Ridged,
+    Billow,
+    Hybrid,
+    Swiss,
+    Jordan,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ResampleFilter {
+    Nearest,
+    #[default]
+    Bilinear,
+    Bicubic,
+    Lanczos2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum FalloffShape {
+    Radial,
+    Box,
+    #[default]
+    Superellipse,
+    NoiseWarped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum MaskUtilityOp {
+    #[default]
+    Levels,
+    AutoLevel,
+    HistogramScan,
+    Dilate,
+    Erode,
+    Sharpen,
+    NoiseBreakup,
+    Quantize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum SplatPackMode {
+    #[default]
+    Rgba4,
+    Top2IdWeight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum GeoPrimitiveKind {
+    #[default]
+    MountainRange,
+    Volcano,
+    Canyon,
+    Mesa,
+    Island,
+    SandDunes,
+    FaultEscarpment,
+    FoldedRidges,
+    Badlands,
+    GlacialValley,
+}
+
+impl GeoPrimitiveKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MountainRange => "MountainRange",
+            Self::Volcano => "Volcano",
+            Self::Canyon => "Canyon",
+            Self::Mesa => "Mesa",
+            Self::Island => "Island",
+            Self::SandDunes => "SandDunes",
+            Self::FaultEscarpment => "FaultEscarpment",
+            Self::FoldedRidges => "FoldedRidges",
+            Self::Badlands => "Badlands",
+            Self::GlacialValley => "GlacialValley",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum BuiltinStamp {
+    #[default]
+    AlpinePeak,
+    Caldera,
+    CanyonGorge,
+    MesaButte,
+    CraterRim,
+    DuneField,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum StampBlendMode {
+    #[default]
+    Add,
+    Max,
+    Blend,
+    Subtract,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum SplineCurveMode {
+    #[default]
+    CatmullRom,
+    CubicBezier,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SplinePointAttr {
+    pub width_mul: f32,
+    pub falloff_mul: f32,
+    pub height_offset: f32,
+    pub banking_deg: f32,
+    pub layer_tag: u8,
+}
+
+impl Default for SplinePointAttr {
+    fn default() -> Self {
+        Self {
+            width_mul: 1.0,
+            falloff_mul: 1.0,
+            height_offset: 0.0,
+            banking_deg: 0.0,
+            layer_tag: 0,
+        }
+    }
+}
+
+impl Hash for SplinePointAttr {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.width_mul.to_bits().hash(state);
+        self.falloff_mul.to_bits().hash(state);
+        self.height_offset.to_bits().hash(state);
+        self.banking_deg.to_bits().hash(state);
+        self.layer_tag.hash(state);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ScatterAlgorithm {
+    #[default]
+    PoissonDisk,
+    JitteredGrid,
+    ClusteredPatch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum PoiBlendMode {
+    #[default]
+    FlattenAverage,
+    FlattenMin,
+    FlattenMax,
+    FlattenExplicit,
+    RaisePlateau,
+    LowerPlateau,
+    SmoothInterior,
+}
+
+fn default_spline_max_grade() -> f32 {
+    12.0
+}
+
+fn default_spline_banking() -> f32 {
+    6.0
+}
+
+fn default_spline_bank_slope() -> f32 {
+    1.2
+}
+
+fn default_spline_floodplain() -> f32 {
+    0.02
+}
+
+fn default_spline_shoulder_noise() -> f32 {
+    0.25
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ErosionPreset {
+    #[default]
+    Custom,
+    Alpine,
+    Canyon,
+    Badlands,
+    GentleRolling,
+    Coastal,
+}
+
+impl ErosionPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Custom => "Custom",
+            Self::Alpine => "Alpine",
+            Self::Canyon => "Canyon",
+            Self::Badlands => "Badlands",
+            Self::GentleRolling => "GentleRolling",
+            Self::Coastal => "Coastal",
+        }
+    }
+
+    /// Returns `(iterations, rain_rate, sediment_capacity, erosion_rate, deposition_rate,
+    /// evaporation, min_slope, downcutting, lateral_erosion, rock_softness, suspended_ratio)`.
+    pub fn params(self) -> Option<(u32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32)> {
+        match self {
+            Self::Custom => None,
+            Self::Alpine => Some((64, 0.025, 3.8, 0.55, 0.30, 0.015, 0.015, 1.35, 0.25, 0.55, 0.35)),
+            Self::Canyon => Some((80, 0.020, 4.5, 0.65, 0.22, 0.010, 0.010, 1.85, 0.20, 0.70, 0.40)),
+            Self::Badlands => Some((56, 0.030, 3.2, 0.70, 0.35, 0.020, 0.020, 1.40, 0.65, 0.90, 0.45)),
+            Self::GentleRolling => Some((48, 0.018, 2.6, 0.35, 0.50, 0.025, 0.010, 0.70, 0.80, 0.65, 0.75)),
+            Self::Coastal => Some((52, 0.022, 3.0, 0.45, 0.55, 0.018, 0.008, 0.60, 0.95, 0.75, 0.85)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum FlowRoutingMode {
+    D8,
+    #[default]
+    DInfinity,
+}
+
+fn default_downcutting() -> f32 {
+    1.0
+}
+
+fn default_lateral_erosion() -> f32 {
+    0.35
+}
+
+fn default_rock_softness() -> f32 {
+    0.65
+}
+
+fn default_suspended_ratio() -> f32 {
+    0.55
+}
+
+fn default_strata_freq() -> f32 {
+    12.0
+}
+
+fn default_strata_tilt() -> f32 {
+    8.0
+}
+
+fn default_repose_boost() -> f32 {
+    25.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum BrushSymmetry {
+    #[default]
+    None,
+    MirrorX,
+    MirrorZ,
+    MirrorXZ,
+    Radial4,
+}
+
+fn default_max_h_lock() -> f32 {
+    1.5
+}
+
+fn default_max_slope_lock() -> f32 {
+    90.0
+}
+
+fn default_one_u32() -> u32 {
+    1
+}
+
+fn default_crop_max() -> [f32; 2] {
+    [1.0, 1.0]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -95,6 +397,7 @@ pub enum GradientKind {
     Radial,
     Cone,
     Plateau,
+    Angular,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -102,11 +405,21 @@ pub enum CombineMode {
     Add,
     Subtract,
     Multiply,
+    Divide,
+    Average,
     Max,
     Min,
+    SmoothMin,
+    SmoothMax,
     Screen,
     Overlay,
+    Difference,
     Blend,
+    HeightBlend,
+}
+
+fn default_combine_smoothness() -> f32 {
+    0.15
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -114,6 +427,8 @@ pub enum CurvatureMode {
     All,
     Convex,
     Concave,
+    Profile,
+    Plan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -131,6 +446,12 @@ pub enum BrushKind {
     Flatten,
     Pinch,
     Erase,
+    SetHeight,
+    Ramp,
+    Terrace,
+    Noise,
+    Stamp,
+    LiveErosion,
 }
 
 impl BrushKind {
@@ -142,6 +463,12 @@ impl BrushKind {
             Self::Flatten,
             Self::Pinch,
             Self::Erase,
+            Self::SetHeight,
+            Self::Ramp,
+            Self::Terrace,
+            Self::Noise,
+            Self::Stamp,
+            Self::LiveErosion,
         ]
     }
 
@@ -153,6 +480,12 @@ impl BrushKind {
             Self::Flatten => "Flatten",
             Self::Pinch => "Pinch",
             Self::Erase => "Erase",
+            Self::SetHeight => "Set Height",
+            Self::Ramp => "Ramp (2-Click)",
+            Self::Terrace => "Terrace",
+            Self::Noise => "Noise",
+            Self::Stamp => "Stamp",
+            Self::LiveErosion => "Live Erosion",
         }
     }
 }
@@ -267,7 +600,45 @@ pub enum TerrainNode {
         scale: f32,
         jitter: f32,
         mode: VoronoiMode,
+        #[serde(default)]
+        metric: DistanceMetric,
         invert: bool,
+        seed: u32,
+    },
+    GeoPrimitive {
+        kind: GeoPrimitiveKind,
+        scale_m: f32,
+        height: f32,
+        sharpness: f32,
+        asymmetry: f32,
+        detail: f32,
+        angle_deg: f32,
+        seed: u32,
+    },
+    Noise {
+        basis: NoiseBasis,
+        fractal: FractalMode,
+        scale_m: f32,
+        octaves: u32,
+        persistence: f32,
+        lacunarity: f32,
+        anisotropy: f32,
+        rotation_deg: f32,
+        offset: [f32; 2],
+        seed: u32,
+    },
+    PolygonShape {
+        sides: u32,
+        radius: f32,
+        softness: f32,
+        angle_deg: f32,
+        star_ratio: f32,
+    },
+    TectonicPlates {
+        plates: u32,
+        uplift_height: f32,
+        subduction_depth: f32,
+        ridge_width: f32,
         seed: u32,
     },
     Mountain {
@@ -292,15 +663,35 @@ pub enum TerrainNode {
         invert: bool,
     },
 
-    // Modifiers & Warps (6)
+    // Modifiers & Warps (7)
     Combine {
         mode: CombineMode,
         ratio: f32,
+        #[serde(default = "default_combine_smoothness")]
+        smoothness: f32,
+    },
+    MultiSwitch {
+        index: u32,
+        blend: f32,
     },
     Warp {
         strength: f32,
         frequency: f32,
         octaves: u32,
+        seed: u32,
+        #[serde(default = "default_one_u32")]
+        passes: u32,
+        #[serde(default)]
+        direction_deg: f32,
+        #[serde(default)]
+        directional_bias: f32,
+        #[serde(default)]
+        curl_mode: bool,
+    },
+    EdgeFalloff {
+        shape: FalloffShape,
+        width: f32,
+        power: f32,
         seed: u32,
     },
     Terrace {
@@ -325,9 +716,19 @@ pub enum TerrainNode {
         rotation_deg: f32,
         offset: [f32; 2],
         tile_mode: bool,
+        #[serde(default)]
+        flip_x: bool,
+        #[serde(default)]
+        flip_y: bool,
+        #[serde(default)]
+        crop_min: [f32; 2],
+        #[serde(default = "default_crop_max")]
+        crop_max: [f32; 2],
+        #[serde(default)]
+        filter: ResampleFilter,
     },
 
-    // Erosion Simulations (2)
+    // Erosion Simulations (3)
     HydraulicErosion {
         iterations: u32,
         rain_rate: f32,
@@ -336,14 +737,49 @@ pub enum TerrainNode {
         deposition_rate: f32,
         evaporation: f32,
         min_slope: f32,
+        #[serde(default = "default_downcutting")]
+        downcutting: f32,
+        #[serde(default = "default_lateral_erosion")]
+        lateral_erosion: f32,
+        #[serde(default = "default_rock_softness")]
+        rock_softness: f32,
+        #[serde(default = "default_suspended_ratio")]
+        suspended_ratio: f32,
+        #[serde(default)]
+        strata_strength: f32,
+        #[serde(default = "default_strata_freq")]
+        strata_freq: f32,
+        #[serde(default = "default_strata_tilt")]
+        strata_tilt_deg: f32,
+        #[serde(default)]
+        preset: ErosionPreset,
+    },
+    DropletErosion {
+        droplets: u32,
+        inertia: f32,
+        sediment_capacity: f32,
+        min_slope: f32,
+        erode_speed: f32,
+        deposit_speed: f32,
+        evaporate_speed: f32,
+        gravity: f32,
+        max_steps: u32,
+        radius: u32,
+        seed: u32,
     },
     ThermalErosion {
         iterations: u32,
         talus_angle: f32,
         strength: f32,
+        #[serde(default = "default_repose_boost")]
+        hardness_repose_boost: f32,
+        #[serde(default)]
+        strata_strength: f32,
+        #[serde(default = "default_strata_freq")]
+        strata_freq: f32,
     },
 
-    // Data & Masks (4)
+    // Data & Masks (9)
     SlopeMask {
         min_angle: f32,
         max_angle: f32,
@@ -366,14 +802,46 @@ pub enum TerrainNode {
         strength: f32,
         height_scale: f32,
     },
+    AspectMask {
+        azimuth_deg: f32,
+        spread_deg: f32,
+        min_slope_deg: f32,
+        height_scale: f32,
+    },
+    CavityMask {
+        radius: f32,
+        strength: f32,
+        bias: f32,
+    },
+    RoughnessMask {
+        radius: f32,
+        gain: f32,
+        normalize: bool,
+    },
+    MaskCurves {
+        points: Vec<[f32; 2]>,
+    },
+    MaskUtility {
+        op: MaskUtilityOp,
+        low: f32,
+        high: f32,
+        strength: f32,
+        radius: u32,
+        seed: u32,
+    },
 
-    // Color & Texturing (2)
+    // Color & Texturing (3)
     ColorRamp {
         stops: Vec<ColorStop>,
     },
     ColorBlend {
         opacity: f32,
         mode: ColorBlendMode,
+    },
+    SplatStack {
+        pack_mode: SplatPackMode,
+        layer_count: u32,
+        height_contrast: f32,
     },
 
     // Phase 2: Workflow & External Import (4)
@@ -399,7 +867,7 @@ pub enum TerrainNode {
         r16_size: u32,
     },
 
-    // Phase 3: Interactive Sculpting & Splines (3)
+    // Phase 3: Interactive Sculpting, Stamps & Splines (4)
     Sculpt {
         grid_res: u32,
         delta: Vec<f32>,
@@ -408,6 +876,26 @@ pub enum TerrainNode {
         brush: BrushKind,
         radius: f32,
         falloff: f32,
+        #[serde(default)]
+        symmetry: BrushSymmetry,
+        #[serde(default)]
+        target_height: f32,
+        #[serde(default)]
+        min_height_lock: f32,
+        #[serde(default = "default_max_h_lock")]
+        max_height_lock: f32,
+        #[serde(default = "default_max_slope_lock")]
+        max_slope_lock_deg: f32,
+    },
+    Stamp {
+        builtin: BuiltinStamp,
+        custom_path: String,
+        center: [f32; 2],
+        scale: f32,
+        rotation_deg: f32,
+        height_scale: f32,
+        falloff_edge: f32,
+        blend_mode: StampBlendMode,
     },
     MaskPaint {
         grid_res: u32,
@@ -425,6 +913,50 @@ pub enum TerrainNode {
         falloff: f32,
         depth: f32,
         smoothness: u32,
+        #[serde(default)]
+        curve_mode: SplineCurveMode,
+        #[serde(default)]
+        closed: bool,
+        #[serde(default = "default_spline_max_grade")]
+        max_grade_deg: f32,
+        #[serde(default = "default_spline_banking")]
+        banking_deg: f32,
+        #[serde(default = "default_spline_bank_slope")]
+        bank_slope: f32,
+        #[serde(default = "default_spline_floodplain")]
+        floodplain_width: f32,
+        #[serde(default = "default_spline_shoulder_noise")]
+        shoulder_noise: f32,
+        #[serde(default)]
+        point_attrs: Vec<SplinePointAttr>,
+    },
+    PoiZone {
+        shape_radial: bool,
+        center: [f32; 2],
+        radius: f32,
+        vertices: Vec<[f32; 2]>,
+        blend_mode: PoiBlendMode,
+        target_height: f32,
+        falloff: f32,
+        noise_breakup: f32,
+        seed: u32,
+    },
+    HoleMask {
+        threshold: f32,
+        invert: bool,
+        feather: f32,
+    },
+    DistanceField {
+        threshold: f32,
+        max_distance_m: f32,
+        signed: bool,
+        invert: bool,
+    },
+    SoilWetness {
+        max_slope_deg: f32,
+        flow_weight: f32,
+        curvature_weight: f32,
+        water_level: f32,
     },
 
     // Phase 4: Advanced Natural Simulations & Scatter (5)
@@ -444,6 +976,10 @@ pub enum TerrainNode {
         carve_width: u32,
         lake_min_depth: f32,
         max_lake_depth: f32,
+        #[serde(default)]
+        routing: FlowRoutingMode,
+        #[serde(default = "default_true")]
+        fill_pits: bool,
     },
     Snowfield {
         altitude: f32,
@@ -468,6 +1004,49 @@ pub enum TerrainNode {
         embed_strength: f32,
         seed: u32,
     },
+    AssetScatter {
+        asset_id: String,
+        algorithm: ScatterAlgorithm,
+        min_spacing_m: f32,
+        density: f32,
+        min_elevation: f32,
+        max_elevation: f32,
+        min_slope_deg: f32,
+        max_slope_deg: f32,
+        normal_align: f32,
+        scale_min: f32,
+        scale_max: f32,
+        ground_sink_m: f32,
+        biome_id: u32,
+        seed: u32,
+    },
+    ChannelPacker {
+        default_r: f32,
+        default_g: f32,
+        default_b: f32,
+        default_a: f32,
+        invert_a: bool,
+    },
+    SatelliteColor {
+        ref_image_path: String,
+        contrast: f32,
+        saturation: f32,
+        slope_tint: f32,
+        seed: u32,
+    },
+    PhysMatId {
+        snow_altitude: f32,
+        rock_slope_deg: f32,
+        sand_altitude: f32,
+        water_level: f32,
+    },
+    BiomeComposer {
+        temperature_bias: f32,
+        moisture_bias: f32,
+        transition_softness: f32,
+        snowline: f32,
+        coast_level: f32,
+    },
 
     // Output (1)
     Output,
@@ -487,41 +1066,65 @@ impl TerrainNode {
             Self::Perlin { .. } => "Perlin",
             Self::Ridged { .. } => "Ridged",
             Self::Voronoi { .. } => "Voronoi",
+            Self::Noise { .. } => "Noise",
+            Self::GeoPrimitive { .. } => "GeoPrimitive",
             Self::Mountain { .. } => "Mountain",
             Self::Crater { .. } => "Crater",
             Self::Gradient { .. } => "Gradient",
+            Self::PolygonShape { .. } => "PolygonShape",
+            Self::TectonicPlates { .. } => "TectonicPlates",
             Self::Combine { .. } => "Combine",
+            Self::MultiSwitch { .. } => "MultiSwitch",
             Self::Warp { .. } => "Warp",
+            Self::EdgeFalloff { .. } => "EdgeFalloff",
             Self::Terrace { .. } => "Terrace",
             Self::Clamp { .. } => "Clamp",
             Self::Blur { .. } => "Blur",
             Self::Transform { .. } => "Transform",
             Self::HydraulicErosion { .. } => "HydraulicErosion",
+            Self::DropletErosion { .. } => "DropletErosion",
             Self::ThermalErosion { .. } => "ThermalErosion",
             Self::SlopeMask { .. } => "SlopeMask",
             Self::HeightMask { .. } => "HeightMask",
             Self::CurvatureMask { .. } => "CurvatureMask",
             Self::AmbientOcclusion { .. } => "AmbientOcclusion",
+            Self::AspectMask { .. } => "AspectMask",
+            Self::CavityMask { .. } => "CavityMask",
+            Self::RoughnessMask { .. } => "RoughnessMask",
+            Self::MaskCurves { .. } => "MaskCurves",
+            Self::MaskUtility { .. } => "MaskUtility",
             Self::ColorRamp { .. } => "ColorRamp",
             Self::ColorBlend { .. } => "ColorBlend",
+            Self::SplatStack { .. } => "SplatStack",
             Self::PortalOut { .. } => "PortalOut",
             Self::PortalIn { .. } => "PortalIn",
             Self::Group { .. } => "Group",
             Self::FileInput { .. } => "FileInput",
             Self::Sculpt { .. } => "Sculpt",
+            Self::Stamp { .. } => "Stamp",
             Self::MaskPaint { .. } => "MaskPaint",
             Self::Spline { .. } => "Spline",
+            Self::PoiZone { .. } => "PoiZone",
+            Self::HoleMask { .. } => "HoleMask",
+            Self::DistanceField { .. } => "DistanceField",
+            Self::SoilWetness { .. } => "SoilWetness",
             Self::ColorErosion { .. } => "ColorErosion",
             Self::RiversLakes { .. } => "RiversLakes",
             Self::Snowfield { .. } => "Snowfield",
             Self::Glacier { .. } => "Glacier",
             Self::DebrisScatter { .. } => "DebrisScatter",
+            Self::AssetScatter { .. } => "AssetScatter",
+            Self::ChannelPacker { .. } => "ChannelPacker",
+            Self::SatelliteColor { .. } => "SatelliteColor",
+            Self::PhysMatId { .. } => "PhysMatId",
+            Self::BiomeComposer { .. } => "BiomeComposer",
             Self::Output => "Output",
         }
     }
 
     pub fn display_title(&self) -> String {
         match self {
+            Self::GeoPrimitive { kind, .. } => kind.label().to_string(),
             Self::PortalOut { name, .. } => format!("PortalOut: {name}"),
             Self::PortalIn { name, .. } => format!("PortalIn: {name}"),
             Self::Group { name, .. } => format!("Group: {name}"),
@@ -534,31 +1137,55 @@ impl TerrainNode {
             Self::Perlin { .. }
             | Self::Ridged { .. }
             | Self::Voronoi { .. }
+            | Self::Noise { .. }
+            | Self::GeoPrimitive { .. }
             | Self::Mountain { .. }
             | Self::Crater { .. }
             | Self::Gradient { .. }
+            | Self::PolygonShape { .. }
+            | Self::TectonicPlates { .. }
             | Self::FileInput { .. } => NodeCategory::Primitive,
             Self::Combine { .. }
+            | Self::MultiSwitch { .. }
             | Self::Warp { .. }
+            | Self::EdgeFalloff { .. }
             | Self::Terrace { .. }
             | Self::Clamp { .. }
             | Self::Blur { .. }
             | Self::Transform { .. }
             | Self::Sculpt { .. }
-            | Self::Spline { .. } => NodeCategory::Modifier,
+            | Self::Stamp { .. }
+            | Self::Spline { .. }
+            | Self::PoiZone { .. }
+            | Self::HoleMask { .. } => NodeCategory::Modifier,
             Self::HydraulicErosion { .. }
+            | Self::DropletErosion { .. }
             | Self::ThermalErosion { .. }
             | Self::ColorErosion { .. }
             | Self::RiversLakes { .. }
             | Self::Snowfield { .. }
             | Self::Glacier { .. }
-            | Self::DebrisScatter { .. } => NodeCategory::Erosion,
+            | Self::DebrisScatter { .. }
+            | Self::AssetScatter { .. } => NodeCategory::Erosion,
             Self::SlopeMask { .. }
             | Self::HeightMask { .. }
             | Self::CurvatureMask { .. }
             | Self::AmbientOcclusion { .. }
-            | Self::MaskPaint { .. } => NodeCategory::Mask,
-            Self::ColorRamp { .. } | Self::ColorBlend { .. } => NodeCategory::Color,
+            | Self::AspectMask { .. }
+            | Self::CavityMask { .. }
+            | Self::RoughnessMask { .. }
+            | Self::MaskCurves { .. }
+            | Self::MaskUtility { .. }
+            | Self::MaskPaint { .. }
+            | Self::DistanceField { .. }
+            | Self::SoilWetness { .. }
+            | Self::PhysMatId { .. }
+            | Self::BiomeComposer { .. } => NodeCategory::Mask,
+            Self::ColorRamp { .. }
+            | Self::ColorBlend { .. }
+            | Self::SplatStack { .. }
+            | Self::ChannelPacker { .. }
+            | Self::SatelliteColor { .. } => NodeCategory::Color,
             Self::PortalOut { .. } | Self::PortalIn { .. } | Self::Group { .. } => {
                 NodeCategory::Workflow
             }
@@ -572,9 +1199,13 @@ impl TerrainNode {
             Self::Perlin { .. }
             | Self::Ridged { .. }
             | Self::Voronoi { .. }
+            | Self::Noise { .. }
+            | Self::GeoPrimitive { .. }
             | Self::Mountain { .. }
             | Self::Crater { .. }
             | Self::Gradient { .. }
+            | Self::PolygonShape { .. }
+            | Self::TectonicPlates { .. }
             | Self::FileInput { .. }
             | Self::PortalIn { .. } => Vec::new(),
             Self::Combine { .. } => vec![
@@ -582,27 +1213,52 @@ impl TerrainNode {
                 p("B", SocketType::Heightfield, false),
                 p("Mask", SocketType::Mask, true),
             ],
+            Self::MultiSwitch { .. } => vec![
+                p("In0", SocketType::Heightfield, false),
+                p("In1", SocketType::Heightfield, true),
+                p("In2", SocketType::Heightfield, true),
+                p("In3", SocketType::Heightfield, true),
+                p("Selector", SocketType::Mask, true),
+            ],
             Self::Warp { .. } => vec![
                 p("In", SocketType::Heightfield, false),
                 p("WarpField", SocketType::Heightfield, true),
+                p("Mask", SocketType::Mask, true),
             ],
             Self::Terrace { .. } => vec![
                 p("In", SocketType::Heightfield, false),
                 p("Mask", SocketType::Mask, true),
             ],
-            Self::Clamp { .. } | Self::Blur { .. } | Self::Transform { .. } => {
+            Self::EdgeFalloff { .. }
+            | Self::Clamp { .. }
+            | Self::Blur { .. }
+            | Self::Transform { .. } => {
                 vec![p("In", SocketType::Heightfield, false)]
             }
             Self::Sculpt { .. } => vec![p("In", SocketType::Heightfield, true)],
+            Self::Stamp { .. } => vec![p("In", SocketType::Heightfield, true)],
             Self::MaskPaint { .. } => vec![p("BaseMask", SocketType::Mask, true)],
             Self::Spline { .. } => vec![p("Height", SocketType::Heightfield, true)],
-            Self::HydraulicErosion { .. } => vec![
+            Self::PoiZone { .. } => vec![p("Height", SocketType::Heightfield, true)],
+            Self::HoleMask { .. } => vec![
+                p("Height", SocketType::Heightfield, true),
+                p("CutoutMask", SocketType::Mask, false),
+            ],
+            Self::DistanceField { .. } => vec![p("Mask", SocketType::Mask, false)],
+            Self::SoilWetness { .. } => vec![
+                p("Height", SocketType::Heightfield, false),
+                p("Flow", SocketType::Mask, true),
+                p("Deposition", SocketType::Mask, true),
+            ],
+            Self::HydraulicErosion { .. } | Self::DropletErosion { .. } => vec![
                 p("Height", SocketType::Heightfield, false),
                 p("RainMask", SocketType::Mask, true),
+                p("Hardness", SocketType::Mask, true),
             ],
             Self::ThermalErosion { .. } => vec![
                 p("Height", SocketType::Heightfield, false),
                 p("Mask", SocketType::Mask, true),
+                p("Hardness", SocketType::Mask, true),
             ],
             Self::ColorErosion { .. } => vec![
                 p("Height", SocketType::Heightfield, false),
@@ -614,15 +1270,69 @@ impl TerrainNode {
                 p("Height", SocketType::Heightfield, false),
                 p("Mask", SocketType::Mask, true),
             ],
+            Self::AssetScatter { .. } => vec![
+                p("Height", SocketType::Heightfield, false),
+                p("DensityMask", SocketType::Mask, true),
+                p("Exclusion", SocketType::Mask, true),
+                p("WaterDepth", SocketType::Mask, true),
+            ],
+            Self::ChannelPacker { .. } => vec![
+                p("R", SocketType::Mask, true),
+                p("G", SocketType::Mask, true),
+                p("B", SocketType::Mask, true),
+                p("A", SocketType::Mask, true),
+            ],
+            Self::SatelliteColor { .. } => vec![
+                p("Height", SocketType::Heightfield, false),
+                p("Slope", SocketType::Mask, true),
+                p("Flow", SocketType::Mask, true),
+            ],
+            Self::PhysMatId { .. } => vec![
+                p("Height", SocketType::Heightfield, false),
+                p("Wetness", SocketType::Mask, true),
+                p("Snow", SocketType::Mask, true),
+                p("RoadMask", SocketType::Mask, true),
+            ],
+            Self::BiomeComposer { .. } => vec![
+                p("Height", SocketType::Heightfield, false),
+                p("Temperature", SocketType::Mask, true),
+                p("Moisture", SocketType::Mask, true),
+                p("CustomMask", SocketType::Mask, true),
+            ],
             Self::SlopeMask { .. }
             | Self::HeightMask { .. }
             | Self::CurvatureMask { .. }
-            | Self::AmbientOcclusion { .. } => vec![p("Height", SocketType::Heightfield, false)],
+            | Self::AmbientOcclusion { .. }
+            | Self::AspectMask { .. }
+            | Self::CavityMask { .. }
+            | Self::RoughnessMask { .. } => vec![p("Height", SocketType::Heightfield, false)],
+            Self::MaskCurves { .. } | Self::MaskUtility { .. } => {
+                vec![p("In", SocketType::Mask, false)]
+            }
             Self::ColorRamp { .. } => vec![p("In", SocketType::Heightfield, false)],
             Self::ColorBlend { .. } => vec![
                 p("BaseColor", SocketType::Color, false),
                 p("OverlayColor", SocketType::Color, false),
                 p("Mask", SocketType::Mask, true),
+            ],
+            Self::SplatStack { .. } => vec![
+                p("L0", SocketType::Mask, false),
+                p("L1", SocketType::Mask, true),
+                p("L2", SocketType::Mask, true),
+                p("L3", SocketType::Mask, true),
+                p("L4", SocketType::Mask, true),
+                p("L5", SocketType::Mask, true),
+                p("L6", SocketType::Mask, true),
+                p("L7", SocketType::Mask, true),
+                p("L8", SocketType::Mask, true),
+                p("L9", SocketType::Mask, true),
+                p("L10", SocketType::Mask, true),
+                p("L11", SocketType::Mask, true),
+                p("L12", SocketType::Mask, true),
+                p("L13", SocketType::Mask, true),
+                p("L14", SocketType::Mask, true),
+                p("L15", SocketType::Mask, true),
+                p("Height", SocketType::Heightfield, true),
             ],
             Self::PortalOut { socket, .. } => vec![p("In", *socket, false)],
             Self::Group { inputs, .. } => inputs
@@ -636,6 +1346,7 @@ impl TerrainNode {
                 p("MaskG", SocketType::Mask, true),
                 p("MaskB", SocketType::Mask, true),
                 p("MaskA", SocketType::Mask, true),
+                p("HoleMask", SocketType::Mask, true),
             ],
         }
     }
@@ -646,22 +1357,44 @@ impl TerrainNode {
             Self::Perlin { .. }
             | Self::Ridged { .. }
             | Self::Voronoi { .. }
+            | Self::Noise { .. }
+            | Self::GeoPrimitive { .. }
             | Self::Mountain { .. }
             | Self::Crater { .. }
             | Self::Gradient { .. }
+            | Self::PolygonShape { .. }
+            | Self::TectonicPlates { .. }
             | Self::Combine { .. }
+            | Self::MultiSwitch { .. }
             | Self::Warp { .. }
+            | Self::EdgeFalloff { .. }
             | Self::Terrace { .. }
             | Self::Clamp { .. }
             | Self::Blur { .. }
             | Self::Transform { .. }
             | Self::Sculpt { .. } => vec![p("Height", SocketType::Heightfield, false)],
+            Self::Stamp { .. } => vec![
+                p("Height", SocketType::Heightfield, false),
+                p("Mask", SocketType::Mask, false),
+            ],
             Self::Spline { .. } => vec![
                 p("Height", SocketType::Heightfield, false),
                 p("Mask", SocketType::Mask, false),
                 p("Distance", SocketType::Mask, false),
+                p("Shoulder", SocketType::Mask, false),
+                p("Exclusion", SocketType::Mask, false),
+                p("FlowMap", SocketType::Color, false),
             ],
-            Self::HydraulicErosion { .. } => vec![
+            Self::PoiZone { .. } => vec![
+                p("Height", SocketType::Heightfield, false),
+                p("PadMask", SocketType::Mask, false),
+                p("Distance", SocketType::Mask, false),
+            ],
+            Self::HoleMask { .. } => vec![
+                p("Height", SocketType::Heightfield, false),
+                p("HoleMask", SocketType::Mask, false),
+            ],
+            Self::HydraulicErosion { .. } | Self::DropletErosion { .. } => vec![
                 p("Height", SocketType::Heightfield, false),
                 p("Flow", SocketType::Mask, false),
                 p("Wear", SocketType::Mask, false),
@@ -670,6 +1403,7 @@ impl TerrainNode {
             Self::ThermalErosion { .. } => vec![
                 p("Height", SocketType::Heightfield, false),
                 p("Talus", SocketType::Mask, false),
+                p("ExposedBedrock", SocketType::Mask, false),
             ],
             Self::ColorErosion { .. } => vec![
                 p("Height", SocketType::Heightfield, false),
@@ -680,6 +1414,9 @@ impl TerrainNode {
                 p("Height", SocketType::Heightfield, false),
                 p("RiverMask", SocketType::Mask, false),
                 p("LakeDepth", SocketType::Mask, false),
+                p("WaterSurface", SocketType::Heightfield, false),
+                p("Shoreline", SocketType::Mask, false),
+                p("FlowMap", SocketType::Color, false),
             ],
             Self::Snowfield { .. } => vec![
                 p("Height", SocketType::Heightfield, false),
@@ -693,14 +1430,43 @@ impl TerrainNode {
                 p("Height", SocketType::Heightfield, false),
                 p("DensityMask", SocketType::Mask, false),
             ],
+            Self::AssetScatter { .. } => vec![p("DensityPreview", SocketType::Mask, false)],
+            Self::PhysMatId { .. } => vec![p("PhysMatID", SocketType::Mask, false)],
+            Self::BiomeComposer { .. } => vec![
+                p("BiomeID", SocketType::Mask, false),
+                p("Alpine", SocketType::Mask, false),
+                p("Forest", SocketType::Mask, false),
+                p("Meadow", SocketType::Mask, false),
+                p("Desert", SocketType::Mask, false),
+                p("Wetland", SocketType::Mask, false),
+                p("Coastal", SocketType::Mask, false),
+                p("BiomeColor", SocketType::Color, false),
+            ],
+            Self::ChannelPacker { .. } | Self::SatelliteColor { .. } => {
+                vec![p("Color", SocketType::Color, false)]
+            }
             Self::SlopeMask { .. }
             | Self::HeightMask { .. }
             | Self::CurvatureMask { .. }
             | Self::AmbientOcclusion { .. }
-            | Self::MaskPaint { .. } => vec![p("Mask", SocketType::Mask, false)],
+            | Self::AspectMask { .. }
+            | Self::CavityMask { .. }
+            | Self::RoughnessMask { .. }
+            | Self::MaskCurves { .. }
+            | Self::MaskUtility { .. }
+            | Self::MaskPaint { .. }
+            | Self::DistanceField { .. } => vec![p("Mask", SocketType::Mask, false)],
+            Self::SoilWetness { .. } => vec![
+                p("SoilDepth", SocketType::Mask, false),
+                p("Wetness", SocketType::Mask, false),
+            ],
             Self::ColorRamp { .. } | Self::ColorBlend { .. } => {
                 vec![p("Color", SocketType::Color, false)]
             }
+            Self::SplatStack { .. } => vec![
+                p("SplatRGBA", SocketType::Color, false),
+                p("IdWeight", SocketType::Color, false),
+            ],
             Self::PortalOut { .. } | Self::Output => Vec::new(),
             Self::PortalIn { socket, .. } => vec![p("Out", *socket, false)],
             Self::Group { outputs, .. } => outputs
@@ -755,13 +1521,65 @@ impl TerrainNode {
                 scale,
                 jitter,
                 mode,
+                metric,
                 invert,
                 seed,
             } => {
                 scale.to_bits().hash(state);
                 jitter.to_bits().hash(state);
                 mode.hash(state);
+                metric.hash(state);
                 invert.hash(state);
+                seed.hash(state);
+            }
+            Self::Noise {
+                basis,
+                fractal,
+                scale_m,
+                octaves,
+                persistence,
+                lacunarity,
+                anisotropy,
+                rotation_deg,
+                offset,
+                seed,
+            } => {
+                basis.hash(state);
+                fractal.hash(state);
+                scale_m.to_bits().hash(state);
+                octaves.hash(state);
+                persistence.to_bits().hash(state);
+                lacunarity.to_bits().hash(state);
+                anisotropy.to_bits().hash(state);
+                rotation_deg.to_bits().hash(state);
+                offset[0].to_bits().hash(state);
+                offset[1].to_bits().hash(state);
+                seed.hash(state);
+            }
+            Self::PolygonShape {
+                sides,
+                radius,
+                softness,
+                angle_deg,
+                star_ratio,
+            } => {
+                sides.hash(state);
+                radius.to_bits().hash(state);
+                softness.to_bits().hash(state);
+                angle_deg.to_bits().hash(state);
+                star_ratio.to_bits().hash(state);
+            }
+            Self::TectonicPlates {
+                plates,
+                uplift_height,
+                subduction_depth,
+                ridge_width,
+                seed,
+            } => {
+                plates.hash(state);
+                uplift_height.to_bits().hash(state);
+                subduction_depth.to_bits().hash(state);
+                ridge_width.to_bits().hash(state);
                 seed.hash(state);
             }
             Self::Mountain {
@@ -803,19 +1621,47 @@ impl TerrainNode {
                 falloff.to_bits().hash(state);
                 invert.hash(state);
             }
-            Self::Combine { mode, ratio } => {
+            Self::Combine {
+                mode,
+                ratio,
+                smoothness,
+            } => {
                 mode.hash(state);
                 ratio.to_bits().hash(state);
+                smoothness.to_bits().hash(state);
+            }
+            Self::MultiSwitch { index, blend } => {
+                index.hash(state);
+                blend.to_bits().hash(state);
             }
             Self::Warp {
                 strength,
                 frequency,
                 octaves,
                 seed,
+                passes,
+                direction_deg,
+                directional_bias,
+                curl_mode,
             } => {
                 strength.to_bits().hash(state);
                 frequency.to_bits().hash(state);
                 octaves.hash(state);
+                seed.hash(state);
+                passes.hash(state);
+                direction_deg.to_bits().hash(state);
+                directional_bias.to_bits().hash(state);
+                curl_mode.hash(state);
+            }
+            Self::EdgeFalloff {
+                shape,
+                width,
+                power,
+                seed,
+            } => {
+                shape.hash(state);
+                width.to_bits().hash(state);
+                power.to_bits().hash(state);
                 seed.hash(state);
             }
             Self::Terrace {
@@ -851,12 +1697,24 @@ impl TerrainNode {
                 rotation_deg,
                 offset,
                 tile_mode,
+                flip_x,
+                flip_y,
+                crop_min,
+                crop_max,
+                filter,
             } => {
                 scale.to_bits().hash(state);
                 rotation_deg.to_bits().hash(state);
                 offset[0].to_bits().hash(state);
                 offset[1].to_bits().hash(state);
                 tile_mode.hash(state);
+                flip_x.hash(state);
+                flip_y.hash(state);
+                crop_min[0].to_bits().hash(state);
+                crop_min[1].to_bits().hash(state);
+                crop_max[0].to_bits().hash(state);
+                crop_max[1].to_bits().hash(state);
+                filter.hash(state);
             }
             Self::HydraulicErosion {
                 iterations,
@@ -866,6 +1724,14 @@ impl TerrainNode {
                 deposition_rate,
                 evaporation,
                 min_slope,
+                downcutting,
+                lateral_erosion,
+                rock_softness,
+                suspended_ratio,
+                strata_strength,
+                strata_freq,
+                strata_tilt_deg,
+                preset,
             } => {
                 iterations.hash(state);
                 rain_rate.to_bits().hash(state);
@@ -874,15 +1740,54 @@ impl TerrainNode {
                 deposition_rate.to_bits().hash(state);
                 evaporation.to_bits().hash(state);
                 min_slope.to_bits().hash(state);
+                downcutting.to_bits().hash(state);
+                lateral_erosion.to_bits().hash(state);
+                rock_softness.to_bits().hash(state);
+                suspended_ratio.to_bits().hash(state);
+                strata_strength.to_bits().hash(state);
+                strata_freq.to_bits().hash(state);
+                strata_tilt_deg.to_bits().hash(state);
+                preset.hash(state);
+            }
+            Self::DropletErosion {
+                droplets,
+                inertia,
+                sediment_capacity,
+                min_slope,
+                erode_speed,
+                deposit_speed,
+                evaporate_speed,
+                gravity,
+                max_steps,
+                radius,
+                seed,
+            } => {
+                droplets.hash(state);
+                inertia.to_bits().hash(state);
+                sediment_capacity.to_bits().hash(state);
+                min_slope.to_bits().hash(state);
+                erode_speed.to_bits().hash(state);
+                deposit_speed.to_bits().hash(state);
+                evaporate_speed.to_bits().hash(state);
+                gravity.to_bits().hash(state);
+                max_steps.hash(state);
+                radius.hash(state);
+                seed.hash(state);
             }
             Self::ThermalErosion {
                 iterations,
                 talus_angle,
                 strength,
+                hardness_repose_boost,
+                strata_strength,
+                strata_freq,
             } => {
                 iterations.hash(state);
                 talus_angle.to_bits().hash(state);
                 strength.to_bits().hash(state);
+                hardness_repose_boost.to_bits().hash(state);
+                strata_strength.to_bits().hash(state);
+                strata_freq.to_bits().hash(state);
             }
             Self::SlopeMask {
                 min_angle,
@@ -924,6 +1829,57 @@ impl TerrainNode {
                 strength.to_bits().hash(state);
                 height_scale.to_bits().hash(state);
             }
+            Self::AspectMask {
+                azimuth_deg,
+                spread_deg,
+                min_slope_deg,
+                height_scale,
+            } => {
+                azimuth_deg.to_bits().hash(state);
+                spread_deg.to_bits().hash(state);
+                min_slope_deg.to_bits().hash(state);
+                height_scale.to_bits().hash(state);
+            }
+            Self::CavityMask {
+                radius,
+                strength,
+                bias,
+            } => {
+                radius.to_bits().hash(state);
+                strength.to_bits().hash(state);
+                bias.to_bits().hash(state);
+            }
+            Self::RoughnessMask {
+                radius,
+                gain,
+                normalize,
+            } => {
+                radius.to_bits().hash(state);
+                gain.to_bits().hash(state);
+                normalize.hash(state);
+            }
+            Self::MaskCurves { points } => {
+                points.len().hash(state);
+                for pt in points {
+                    pt[0].to_bits().hash(state);
+                    pt[1].to_bits().hash(state);
+                }
+            }
+            Self::MaskUtility {
+                op,
+                low,
+                high,
+                strength,
+                radius,
+                seed,
+            } => {
+                op.hash(state);
+                low.to_bits().hash(state);
+                high.to_bits().hash(state);
+                strength.to_bits().hash(state);
+                radius.hash(state);
+                seed.hash(state);
+            }
             Self::ColorRamp { stops } => {
                 stops.len().hash(state);
                 for stop in stops {
@@ -937,9 +1893,99 @@ impl TerrainNode {
                 opacity.to_bits().hash(state);
                 mode.hash(state);
             }
+            Self::SplatStack {
+                pack_mode,
+                layer_count,
+                height_contrast,
+            } => {
+                pack_mode.hash(state);
+                layer_count.hash(state);
+                height_contrast.to_bits().hash(state);
+            }
             Self::PortalOut { name, socket } | Self::PortalIn { name, socket } => {
                 name.hash(state);
                 socket.hash(state);
+            }
+            Self::AssetScatter {
+                asset_id,
+                algorithm,
+                min_spacing_m,
+                density,
+                min_elevation,
+                max_elevation,
+                min_slope_deg,
+                max_slope_deg,
+                normal_align,
+                scale_min,
+                scale_max,
+                ground_sink_m,
+                biome_id,
+                seed,
+            } => {
+                asset_id.hash(state);
+                algorithm.hash(state);
+                min_spacing_m.to_bits().hash(state);
+                density.to_bits().hash(state);
+                min_elevation.to_bits().hash(state);
+                max_elevation.to_bits().hash(state);
+                min_slope_deg.to_bits().hash(state);
+                max_slope_deg.to_bits().hash(state);
+                normal_align.to_bits().hash(state);
+                scale_min.to_bits().hash(state);
+                scale_max.to_bits().hash(state);
+                ground_sink_m.to_bits().hash(state);
+                biome_id.hash(state);
+                seed.hash(state);
+            }
+            Self::ChannelPacker {
+                default_r,
+                default_g,
+                default_b,
+                default_a,
+                invert_a,
+            } => {
+                default_r.to_bits().hash(state);
+                default_g.to_bits().hash(state);
+                default_b.to_bits().hash(state);
+                default_a.to_bits().hash(state);
+                invert_a.hash(state);
+            }
+            Self::SatelliteColor {
+                ref_image_path,
+                contrast,
+                saturation,
+                slope_tint,
+                seed,
+            } => {
+                ref_image_path.hash(state);
+                contrast.to_bits().hash(state);
+                saturation.to_bits().hash(state);
+                slope_tint.to_bits().hash(state);
+                seed.hash(state);
+            }
+            Self::PhysMatId {
+                snow_altitude,
+                rock_slope_deg,
+                sand_altitude,
+                water_level,
+            } => {
+                snow_altitude.to_bits().hash(state);
+                rock_slope_deg.to_bits().hash(state);
+                sand_altitude.to_bits().hash(state);
+                water_level.to_bits().hash(state);
+            }
+            Self::BiomeComposer {
+                temperature_bias,
+                moisture_bias,
+                transition_softness,
+                snowline,
+                coast_level,
+            } => {
+                temperature_bias.to_bits().hash(state);
+                moisture_bias.to_bits().hash(state);
+                transition_softness.to_bits().hash(state);
+                snowline.to_bits().hash(state);
+                coast_level.to_bits().hash(state);
             }
             Self::Group {
                 name,
@@ -969,11 +2015,60 @@ impl TerrainNode {
                 grid_res,
                 revision,
                 strength,
+                symmetry,
+                target_height,
+                min_height_lock,
+                max_height_lock,
+                max_slope_lock_deg,
                 ..
             } => {
                 grid_res.hash(state);
                 revision.hash(state);
                 strength.to_bits().hash(state);
+                symmetry.hash(state);
+                target_height.to_bits().hash(state);
+                min_height_lock.to_bits().hash(state);
+                max_height_lock.to_bits().hash(state);
+                max_slope_lock_deg.to_bits().hash(state);
+            }
+            Self::Stamp {
+                builtin,
+                custom_path,
+                center,
+                scale,
+                rotation_deg,
+                height_scale,
+                falloff_edge,
+                blend_mode,
+            } => {
+                builtin.hash(state);
+                custom_path.hash(state);
+                center[0].to_bits().hash(state);
+                center[1].to_bits().hash(state);
+                scale.to_bits().hash(state);
+                rotation_deg.to_bits().hash(state);
+                height_scale.to_bits().hash(state);
+                falloff_edge.to_bits().hash(state);
+                blend_mode.hash(state);
+            }
+            Self::GeoPrimitive {
+                kind,
+                scale_m,
+                height,
+                sharpness,
+                asymmetry,
+                detail,
+                angle_deg,
+                seed,
+            } => {
+                kind.hash(state);
+                scale_m.to_bits().hash(state);
+                height.to_bits().hash(state);
+                sharpness.to_bits().hash(state);
+                asymmetry.to_bits().hash(state);
+                detail.to_bits().hash(state);
+                angle_deg.to_bits().hash(state);
+                seed.hash(state);
             }
             Self::MaskPaint {
                 grid_res,
@@ -992,6 +2087,14 @@ impl TerrainNode {
                 falloff,
                 depth,
                 smoothness,
+                curve_mode,
+                closed,
+                max_grade_deg,
+                banking_deg,
+                bank_slope,
+                floodplain_width,
+                shoulder_noise,
+                point_attrs,
             } => {
                 kind.hash(state);
                 points.len().hash(state);
@@ -1003,6 +2106,71 @@ impl TerrainNode {
                 falloff.to_bits().hash(state);
                 depth.to_bits().hash(state);
                 smoothness.hash(state);
+                curve_mode.hash(state);
+                closed.hash(state);
+                max_grade_deg.to_bits().hash(state);
+                banking_deg.to_bits().hash(state);
+                bank_slope.to_bits().hash(state);
+                floodplain_width.to_bits().hash(state);
+                shoulder_noise.to_bits().hash(state);
+                point_attrs.hash(state);
+            }
+            Self::PoiZone {
+                shape_radial,
+                center,
+                radius,
+                vertices,
+                blend_mode,
+                target_height,
+                falloff,
+                noise_breakup,
+                seed,
+            } => {
+                shape_radial.hash(state);
+                center[0].to_bits().hash(state);
+                center[1].to_bits().hash(state);
+                radius.to_bits().hash(state);
+                vertices.len().hash(state);
+                for v in vertices {
+                    v[0].to_bits().hash(state);
+                    v[1].to_bits().hash(state);
+                }
+                blend_mode.hash(state);
+                target_height.to_bits().hash(state);
+                falloff.to_bits().hash(state);
+                noise_breakup.to_bits().hash(state);
+                seed.hash(state);
+            }
+            Self::HoleMask {
+                threshold,
+                invert,
+                feather,
+            } => {
+                threshold.to_bits().hash(state);
+                invert.hash(state);
+                feather.to_bits().hash(state);
+            }
+            Self::DistanceField {
+                threshold,
+                max_distance_m,
+                signed,
+                invert,
+            } => {
+                threshold.to_bits().hash(state);
+                max_distance_m.to_bits().hash(state);
+                signed.hash(state);
+                invert.hash(state);
+            }
+            Self::SoilWetness {
+                max_slope_deg,
+                flow_weight,
+                curvature_weight,
+                water_level,
+            } => {
+                max_slope_deg.to_bits().hash(state);
+                flow_weight.to_bits().hash(state);
+                curvature_weight.to_bits().hash(state);
+                water_level.to_bits().hash(state);
             }
             Self::ColorErosion {
                 iterations,
@@ -1031,12 +2199,16 @@ impl TerrainNode {
                 carve_width,
                 lake_min_depth,
                 max_lake_depth,
+                routing,
+                fill_pits,
             } => {
                 river_threshold.to_bits().hash(state);
                 carve_depth.to_bits().hash(state);
                 carve_width.hash(state);
                 lake_min_depth.to_bits().hash(state);
                 max_lake_depth.to_bits().hash(state);
+                routing.hash(state);
+                fill_pits.hash(state);
             }
             Self::Snowfield {
                 altitude,
@@ -1112,8 +2284,44 @@ impl TerrainNode {
             scale: 4.5,
             jitter: 0.85,
             mode: VoronoiMode::F1,
+            metric: DistanceMetric::Euclidean,
             invert: true,
             seed: 19,
+        }
+    }
+
+    pub fn default_noise() -> Self {
+        Self::Noise {
+            basis: NoiseBasis::Simplex,
+            fractal: FractalMode::Fbm,
+            scale_m: 1200.0,
+            octaves: 6,
+            persistence: 0.5,
+            lacunarity: 2.05,
+            anisotropy: 1.0,
+            rotation_deg: 0.0,
+            offset: [0.0, 0.0],
+            seed: 55,
+        }
+    }
+
+    pub fn default_polygon_shape() -> Self {
+        Self::PolygonShape {
+            sides: 6,
+            radius: 0.34,
+            softness: 0.08,
+            angle_deg: 0.0,
+            star_ratio: 1.0,
+        }
+    }
+
+    pub fn default_tectonic_plates() -> Self {
+        Self::TectonicPlates {
+            plates: 10,
+            uplift_height: 0.72,
+            subduction_depth: 0.18,
+            ridge_width: 0.07,
+            seed: 77,
         }
     }
 
@@ -1151,6 +2359,14 @@ impl TerrainNode {
         Self::Combine {
             mode: CombineMode::Add,
             ratio: 0.38,
+            smoothness: 0.15,
+        }
+    }
+
+    pub fn default_multi_switch() -> Self {
+        Self::MultiSwitch {
+            index: 0,
+            blend: 0.1,
         }
     }
 
@@ -1160,6 +2376,19 @@ impl TerrainNode {
             frequency: 2.8,
             octaves: 3,
             seed: 101,
+            passes: 1,
+            direction_deg: 0.0,
+            directional_bias: 0.0,
+            curl_mode: false,
+        }
+    }
+
+    pub fn default_edge_falloff() -> Self {
+        Self::EdgeFalloff {
+            shape: FalloffShape::Superellipse,
+            width: 0.22,
+            power: 1.6,
+            seed: 31,
         }
     }
 
@@ -1195,6 +2424,27 @@ impl TerrainNode {
             rotation_deg: 0.0,
             offset: [0.0, 0.0],
             tile_mode: false,
+            flip_x: false,
+            flip_y: false,
+            crop_min: [0.0, 0.0],
+            crop_max: [1.0, 1.0],
+            filter: ResampleFilter::Bilinear,
+        }
+    }
+
+    pub fn default_droplet_erosion() -> Self {
+        Self::DropletErosion {
+            droplets: 30_000,
+            inertia: 0.3,
+            sediment_capacity: 4.0,
+            min_slope: 0.01,
+            erode_speed: 0.3,
+            deposit_speed: 0.3,
+            evaporate_speed: 0.02,
+            gravity: 4.0,
+            max_steps: 48,
+            radius: 3,
+            seed: 42,
         }
     }
 
@@ -1207,6 +2457,14 @@ impl TerrainNode {
             deposition_rate: 0.25,
             evaporation: 0.025,
             min_slope: 0.01,
+            downcutting: 1.0,
+            lateral_erosion: 0.35,
+            rock_softness: 0.65,
+            suspended_ratio: 0.55,
+            strata_strength: 0.0,
+            strata_freq: 12.0,
+            strata_tilt_deg: 8.0,
+            preset: ErosionPreset::Custom,
         }
     }
 
@@ -1215,6 +2473,9 @@ impl TerrainNode {
             iterations: 24,
             talus_angle: 34.0,
             strength: 0.45,
+            hardness_repose_boost: 25.0,
+            strata_strength: 0.0,
+            strata_freq: 12.0,
         }
     }
 
@@ -1249,6 +2510,56 @@ impl TerrainNode {
             samples: 12,
             strength: 1.0,
             height_scale: 0.65,
+        }
+    }
+
+    pub fn default_aspect_mask() -> Self {
+        Self::AspectMask {
+            azimuth_deg: 0.0,
+            spread_deg: 90.0,
+            min_slope_deg: 6.0,
+            height_scale: 0.65,
+        }
+    }
+
+    pub fn default_cavity_mask() -> Self {
+        Self::CavityMask {
+            radius: 2.0,
+            strength: 2.2,
+            bias: 0.5,
+        }
+    }
+
+    pub fn default_roughness_mask() -> Self {
+        Self::RoughnessMask {
+            radius: 3.0,
+            gain: 6.0,
+            normalize: true,
+        }
+    }
+
+    pub fn default_mask_curves() -> Self {
+        Self::MaskCurves {
+            points: vec![[0.0, 0.0], [0.5, 0.65], [1.0, 1.0]],
+        }
+    }
+
+    pub fn default_mask_utility() -> Self {
+        Self::MaskUtility {
+            op: MaskUtilityOp::Levels,
+            low: 0.15,
+            high: 0.85,
+            strength: 1.0,
+            radius: 2,
+            seed: 17,
+        }
+    }
+
+    pub fn default_splat_stack() -> Self {
+        Self::SplatStack {
+            pack_mode: SplatPackMode::Rgba4,
+            layer_count: 4,
+            height_contrast: 0.25,
         }
     }
 
@@ -1289,6 +2600,32 @@ impl TerrainNode {
         }
     }
 
+    pub fn default_geo_primitive(kind: GeoPrimitiveKind) -> Self {
+        Self::GeoPrimitive {
+            kind,
+            scale_m: 1400.0,
+            height: 0.9,
+            sharpness: 0.65,
+            asymmetry: 0.35,
+            detail: 0.6,
+            angle_deg: 25.0,
+            seed: 42,
+        }
+    }
+
+    pub fn default_stamp() -> Self {
+        Self::Stamp {
+            builtin: BuiltinStamp::AlpinePeak,
+            custom_path: String::new(),
+            center: [0.5, 0.5],
+            scale: 0.38,
+            rotation_deg: 0.0,
+            height_scale: 0.55,
+            falloff_edge: 0.25,
+            blend_mode: StampBlendMode::Add,
+        }
+    }
+
     pub fn default_sculpt() -> Self {
         let grid_res = 128;
         Self::Sculpt {
@@ -1299,6 +2636,11 @@ impl TerrainNode {
             brush: BrushKind::Raise,
             radius: 0.08,
             falloff: 0.6,
+            symmetry: BrushSymmetry::None,
+            target_height: 0.4,
+            min_height_lock: -0.5,
+            max_height_lock: 1.5,
+            max_slope_lock_deg: 90.0,
         }
     }
 
@@ -1323,6 +2665,54 @@ impl TerrainNode {
             falloff: 0.06,
             depth: 0.14,
             smoothness: 10,
+            curve_mode: SplineCurveMode::CatmullRom,
+            closed: false,
+            max_grade_deg: 12.0,
+            banking_deg: 6.0,
+            bank_slope: 1.2,
+            floodplain_width: 0.02,
+            shoulder_noise: 0.25,
+            point_attrs: Vec::new(),
+        }
+    }
+
+    pub fn default_poi_zone() -> Self {
+        Self::PoiZone {
+            shape_radial: true,
+            center: [0.5, 0.5],
+            radius: 0.16,
+            vertices: vec![[0.35, 0.35], [0.65, 0.35], [0.68, 0.65], [0.32, 0.62]],
+            blend_mode: PoiBlendMode::FlattenAverage,
+            target_height: 0.35,
+            falloff: 0.08,
+            noise_breakup: 0.2,
+            seed: 42,
+        }
+    }
+
+    pub fn default_hole_mask() -> Self {
+        Self::HoleMask {
+            threshold: 0.5,
+            invert: false,
+            feather: 0.02,
+        }
+    }
+
+    pub fn default_distance_field() -> Self {
+        Self::DistanceField {
+            threshold: 0.5,
+            max_distance_m: 120.0,
+            signed: false,
+            invert: true,
+        }
+    }
+
+    pub fn default_soil_wetness() -> Self {
+        Self::SoilWetness {
+            max_slope_deg: 36.0,
+            flow_weight: 0.65,
+            curvature_weight: 0.5,
+            water_level: 0.18,
         }
     }
 
@@ -1346,6 +2736,8 @@ impl TerrainNode {
             carve_width: 2,
             lake_min_depth: 0.004,
             max_lake_depth: 0.35,
+            routing: FlowRoutingMode::DInfinity,
+            fill_pits: true,
         }
     }
 
@@ -1381,37 +2773,127 @@ impl TerrainNode {
         }
     }
 
+    pub fn default_asset_scatter() -> Self {
+        Self::AssetScatter {
+            asset_id: "SM_Pine_01".to_string(),
+            algorithm: ScatterAlgorithm::PoissonDisk,
+            min_spacing_m: 18.0,
+            density: 0.75,
+            min_elevation: 0.05,
+            max_elevation: 0.85,
+            min_slope_deg: 0.0,
+            max_slope_deg: 36.0,
+            normal_align: 0.15,
+            scale_min: 0.75,
+            scale_max: 1.35,
+            ground_sink_m: 0.15,
+            biome_id: 1,
+            seed: 303,
+        }
+    }
+
+    pub fn default_channel_packer() -> Self {
+        Self::ChannelPacker {
+            default_r: 0.0,
+            default_g: 0.0,
+            default_b: 0.0,
+            default_a: 1.0,
+            invert_a: false,
+        }
+    }
+
+    pub fn default_satellite_color() -> Self {
+        Self::SatelliteColor {
+            ref_image_path: String::new(),
+            contrast: 1.15,
+            saturation: 1.0,
+            slope_tint: 0.45,
+            seed: 77,
+        }
+    }
+
+    pub fn default_physmat_id() -> Self {
+        Self::PhysMatId {
+            snow_altitude: 0.72,
+            rock_slope_deg: 34.0,
+            sand_altitude: 0.18,
+            water_level: 0.10,
+        }
+    }
+
+    pub fn default_biome_composer() -> Self {
+        Self::BiomeComposer {
+            temperature_bias: 0.0,
+            moisture_bias: 0.0,
+            transition_softness: 0.35,
+            snowline: 0.72,
+            coast_level: 0.14,
+        }
+    }
+
     pub fn catalog() -> &'static [NodeCatalogEntry] {
         &[
             NodeCatalogEntry { name: "Mountain", shortcode: "m", category: NodeCategory::Primitive, make: Self::default_mountain },
+            NodeCatalogEntry { name: "GeoPrimitive", shortcode: "geo", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::MountainRange) },
+            NodeCatalogEntry { name: "Volcano", shortcode: "vol", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::Volcano) },
+            NodeCatalogEntry { name: "Canyon", shortcode: "can", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::Canyon) },
+            NodeCatalogEntry { name: "Mesa", shortcode: "mesa", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::Mesa) },
+            NodeCatalogEntry { name: "Island", shortcode: "isl", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::Island) },
+            NodeCatalogEntry { name: "SandDunes", shortcode: "dune", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::SandDunes) },
+            NodeCatalogEntry { name: "FaultEscarpment", shortcode: "fault", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::FaultEscarpment) },
+            NodeCatalogEntry { name: "FoldedRidges", shortcode: "fold", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::FoldedRidges) },
+            NodeCatalogEntry { name: "Badlands", shortcode: "bad", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::Badlands) },
+            NodeCatalogEntry { name: "GlacialValley", shortcode: "gv", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::GlacialValley) },
             NodeCatalogEntry { name: "Perlin", shortcode: "p", category: NodeCategory::Primitive, make: Self::default_perlin },
             NodeCatalogEntry { name: "Ridged", shortcode: "r", category: NodeCategory::Primitive, make: Self::default_ridged },
             NodeCatalogEntry { name: "Voronoi", shortcode: "v", category: NodeCategory::Primitive, make: Self::default_voronoi },
+            NodeCatalogEntry { name: "Noise", shortcode: "n", category: NodeCategory::Primitive, make: Self::default_noise },
             NodeCatalogEntry { name: "Crater", shortcode: "crater", category: NodeCategory::Primitive, make: Self::default_crater },
             NodeCatalogEntry { name: "Gradient", shortcode: "g", category: NodeCategory::Primitive, make: Self::default_gradient },
+            NodeCatalogEntry { name: "PolygonShape", shortcode: "poly", category: NodeCategory::Primitive, make: Self::default_polygon_shape },
+            NodeCatalogEntry { name: "TectonicPlates", shortcode: "tec", category: NodeCategory::Primitive, make: Self::default_tectonic_plates },
             NodeCatalogEntry { name: "FileInput", shortcode: "fi", category: NodeCategory::Primitive, make: Self::default_file_input },
             NodeCatalogEntry { name: "Combine", shortcode: "c", category: NodeCategory::Modifier, make: Self::default_combine },
+            NodeCatalogEntry { name: "MultiSwitch", shortcode: "ms", category: NodeCategory::Modifier, make: Self::default_multi_switch },
             NodeCatalogEntry { name: "Warp", shortcode: "w", category: NodeCategory::Modifier, make: Self::default_warp },
+            NodeCatalogEntry { name: "EdgeFalloff", shortcode: "ef", category: NodeCategory::Modifier, make: Self::default_edge_falloff },
             NodeCatalogEntry { name: "Terrace", shortcode: "tr", category: NodeCategory::Modifier, make: Self::default_terrace },
             NodeCatalogEntry { name: "Clamp", shortcode: "cl", category: NodeCategory::Modifier, make: Self::default_clamp },
             NodeCatalogEntry { name: "Blur", shortcode: "b", category: NodeCategory::Modifier, make: Self::default_blur },
             NodeCatalogEntry { name: "Transform", shortcode: "xf", category: NodeCategory::Modifier, make: Self::default_transform },
             NodeCatalogEntry { name: "Sculpt", shortcode: "sc", category: NodeCategory::Modifier, make: Self::default_sculpt },
+            NodeCatalogEntry { name: "Stamp", shortcode: "st", category: NodeCategory::Modifier, make: Self::default_stamp },
             NodeCatalogEntry { name: "Spline", shortcode: "sp", category: NodeCategory::Modifier, make: Self::default_spline },
+            NodeCatalogEntry { name: "PoiZone", shortcode: "poi", category: NodeCategory::Modifier, make: Self::default_poi_zone },
+            NodeCatalogEntry { name: "HoleMask", shortcode: "hole", category: NodeCategory::Modifier, make: Self::default_hole_mask },
             NodeCatalogEntry { name: "HydraulicErosion", shortcode: "e", category: NodeCategory::Erosion, make: Self::default_hydraulic },
+            NodeCatalogEntry { name: "DropletErosion", shortcode: "de", category: NodeCategory::Erosion, make: Self::default_droplet_erosion },
             NodeCatalogEntry { name: "ThermalErosion", shortcode: "t", category: NodeCategory::Erosion, make: Self::default_thermal },
             NodeCatalogEntry { name: "ColorErosion", shortcode: "ce", category: NodeCategory::Erosion, make: Self::default_color_erosion },
             NodeCatalogEntry { name: "RiversLakes", shortcode: "rl", category: NodeCategory::Erosion, make: Self::default_rivers_lakes },
             NodeCatalogEntry { name: "Snowfield", shortcode: "sn", category: NodeCategory::Erosion, make: Self::default_snowfield },
             NodeCatalogEntry { name: "Glacier", shortcode: "gl", category: NodeCategory::Erosion, make: Self::default_glacier },
             NodeCatalogEntry { name: "DebrisScatter", shortcode: "db", category: NodeCategory::Erosion, make: Self::default_debris_scatter },
+            NodeCatalogEntry { name: "AssetScatter", shortcode: "scx", category: NodeCategory::Erosion, make: Self::default_asset_scatter },
             NodeCatalogEntry { name: "SlopeMask", shortcode: "s", category: NodeCategory::Mask, make: Self::default_slope_mask },
             NodeCatalogEntry { name: "HeightMask", shortcode: "h", category: NodeCategory::Mask, make: Self::default_height_mask },
             NodeCatalogEntry { name: "CurvatureMask", shortcode: "cv", category: NodeCategory::Mask, make: Self::default_curvature_mask },
             NodeCatalogEntry { name: "AmbientOcclusion", shortcode: "ao", category: NodeCategory::Mask, make: Self::default_ao },
+            NodeCatalogEntry { name: "AspectMask", shortcode: "am", category: NodeCategory::Mask, make: Self::default_aspect_mask },
+            NodeCatalogEntry { name: "CavityMask", shortcode: "cm", category: NodeCategory::Mask, make: Self::default_cavity_mask },
+            NodeCatalogEntry { name: "RoughnessMask", shortcode: "rm", category: NodeCategory::Mask, make: Self::default_roughness_mask },
+            NodeCatalogEntry { name: "MaskCurves", shortcode: "mc", category: NodeCategory::Mask, make: Self::default_mask_curves },
+            NodeCatalogEntry { name: "MaskUtility", shortcode: "mu", category: NodeCategory::Mask, make: Self::default_mask_utility },
             NodeCatalogEntry { name: "MaskPaint", shortcode: "mp", category: NodeCategory::Mask, make: Self::default_mask_paint },
+            NodeCatalogEntry { name: "DistanceField", shortcode: "sdf", category: NodeCategory::Mask, make: Self::default_distance_field },
+            NodeCatalogEntry { name: "SoilWetness", shortcode: "sw", category: NodeCategory::Mask, make: Self::default_soil_wetness },
+            NodeCatalogEntry { name: "PhysMatId", shortcode: "pm", category: NodeCategory::Mask, make: Self::default_physmat_id },
+            NodeCatalogEntry { name: "BiomeComposer", shortcode: "bio", category: NodeCategory::Mask, make: Self::default_biome_composer },
             NodeCatalogEntry { name: "ColorRamp", shortcode: "cr", category: NodeCategory::Color, make: Self::default_color_ramp },
             NodeCatalogEntry { name: "ColorBlend", shortcode: "cb", category: NodeCategory::Color, make: Self::default_color_blend },
+            NodeCatalogEntry { name: "SplatStack", shortcode: "ss", category: NodeCategory::Color, make: Self::default_splat_stack },
+            NodeCatalogEntry { name: "ChannelPacker", shortcode: "cp", category: NodeCategory::Color, make: Self::default_channel_packer },
+            NodeCatalogEntry { name: "SatelliteColor", shortcode: "sat", category: NodeCategory::Color, make: Self::default_satellite_color },
             NodeCatalogEntry { name: "PortalOut", shortcode: "po", category: NodeCategory::Workflow, make: Self::default_portal_out },
             NodeCatalogEntry { name: "PortalIn", shortcode: "pi", category: NodeCategory::Workflow, make: Self::default_portal_in },
             NodeCatalogEntry { name: "Output", shortcode: "o", category: NodeCategory::Output, make: || Self::Output },

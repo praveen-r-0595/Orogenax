@@ -3,7 +3,7 @@ use eframe::egui::{
     ViewportCommand,
 };
 
-use crate::app::StudioTab;
+use crate::app::{LayoutPreset, StudioTab};
 use crate::graph::presets::PresetKind;
 use crate::ui::theme::{self, ThemeMode};
 
@@ -19,16 +19,20 @@ pub enum ChromeAction {
     GroupSelected,
     DeleteSelected,
     QuickAddNode,
+    OpenCommandPalette,
     NewSheet,
     PinOutput,
     ClearCache,
     LoadPreset(PresetKind),
+    OpenTemplates,
     SetTheme(ThemeMode),
     ToggleTab(StudioTab),
+    SetLayoutPreset(LayoutPreset),
     ResetLayout,
     ResetCamera,
     SetPreviewRes(u32),
     SetBuildRes(u32),
+    CancelEval,
 }
 
 pub struct ChromeState<'a> {
@@ -46,8 +50,10 @@ pub struct ChromeState<'a> {
     pub preview_res: u32,
     pub build_res: u32,
     pub eval_ms: f32,
+    pub cache_bytes: u64,
+    pub eval_progress: Option<(&'a str, f32)>,
     pub status_msg: Option<&'a str>,
-    pub open_tabs: [bool; 5],
+    pub open_tabs: [bool; 7],
 }
 
 fn draw_mountain_mark(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
@@ -308,6 +314,11 @@ pub fn show_menu_bar(
                         actions.push(ChromeAction::DeleteSelected);
                         ui.close();
                     }
+                    ui.separator();
+                    if ui.button("Command Palette...  (Ctrl+K)").clicked() {
+                        actions.push(ChromeAction::OpenCommandPalette);
+                        ui.close();
+                    }
                 });
 
                 ui.menu_button("Graph", |ui| {
@@ -331,6 +342,11 @@ pub fn show_menu_bar(
                 });
 
                 ui.menu_button("Presets", |ui| {
+                    if ui.button("Template Gallery...").clicked() {
+                        actions.push(ChromeAction::OpenTemplates);
+                        ui.close();
+                    }
+                    ui.separator();
                     for preset in PresetKind::all() {
                         let active = state.active_preset == Some(*preset);
                         if ui.selectable_label(active, preset.label()).clicked() {
@@ -360,6 +376,18 @@ pub fn show_menu_bar(
                         }
                     }
                     ui.separator();
+                    ui.menu_button("Layout Presets", |ui| {
+                        for preset in [
+                            LayoutPreset::SplitGraph3D,
+                            LayoutPreset::FullGraph,
+                            LayoutPreset::ViewportFocus,
+                        ] {
+                            if ui.button(preset.label()).clicked() {
+                                actions.push(ChromeAction::SetLayoutPreset(preset));
+                                ui.close();
+                            }
+                        }
+                    });
                     if ui.button("Reset Studio Layout").clicked() {
                         actions.push(ChromeAction::ResetLayout);
                         ui.close();
@@ -411,7 +439,7 @@ pub fn show_menu_bar(
                         .width(64.0)
                         .selected_text(format!("{build_res}"))
                         .show_ui(ui, |ui| {
-                            for res in [512u32, 1024, 2048, 4096] {
+                            for res in [512u32, 1024, 2048, 4096, 8192, 16384] {
                                 if ui.selectable_value(&mut build_res, res, format!("{res}")).changed() {
                                     actions.push(ChromeAction::SetBuildRes(res));
                                 }
@@ -487,6 +515,20 @@ pub fn show_status_bar(
                         .size(11.5)
                         .color(p.text_primary),
                 );
+                if let Some((node_name, pct)) = state.eval_progress {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Computing {node_name} ({:.0}%)",
+                            (pct * 100.0).clamp(0.0, 100.0)
+                        ))
+                        .size(11.0)
+                        .color(p.text_primary),
+                    );
+                    if ui.small_button("Cancel").clicked() {
+                        actions.push(ChromeAction::CancelEval);
+                    }
+                }
                 ui.separator();
                 ui.label(
                     egui::RichText::new(format!("Sheet: {}", state.sheet_name))
@@ -513,6 +555,16 @@ pub fn show_status_bar(
                         actions.push(ChromeAction::SetTheme(state.theme_mode.toggle()));
                     }
 
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Cache {:.1} MB",
+                            state.cache_bytes as f64 / (1024.0 * 1024.0)
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(p.text_muted),
+                    );
                     ui.separator();
                     ui.label(
                         egui::RichText::new(format!("GPU {:.1} ms", state.eval_ms))

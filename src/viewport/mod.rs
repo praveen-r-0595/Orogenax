@@ -11,7 +11,7 @@ use glam::Vec3;
 
 use crate::engine::buffers::GpuField;
 use crate::viewport::camera::OrbitCamera;
-use crate::viewport::mesh::{create_grid_mesh, create_water_quad, GridMesh, TerrainVertex};
+use crate::viewport::mesh::{create_clipmap_mesh, create_water_quad, GridMesh, TerrainVertex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShadingMode {
@@ -19,15 +19,31 @@ pub enum ShadingMode {
     Clay,
     MaskHeatmap,
     Normals,
+    MacroAlbedo,
+    Wireframe,
+    TopDown2D,
 }
 
 impl ShadingMode {
+    pub const ALL: [Self; 7] = [
+        Self::LitPbr,
+        Self::MacroAlbedo,
+        Self::Clay,
+        Self::Wireframe,
+        Self::MaskHeatmap,
+        Self::Normals,
+        Self::TopDown2D,
+    ];
+
     pub fn as_u32(self) -> u32 {
         match self {
             Self::LitPbr => 0,
             Self::Clay => 1,
             Self::MaskHeatmap => 2,
             Self::Normals => 3,
+            Self::MacroAlbedo => 4,
+            Self::Wireframe => 5,
+            Self::TopDown2D => 6,
         }
     }
 
@@ -37,7 +53,76 @@ impl ShadingMode {
             Self::Clay => "Clay",
             Self::MaskHeatmap => "Mask",
             Self::Normals => "Normals",
+            Self::MacroAlbedo => "Albedo",
+            Self::Wireframe => "Wireframe",
+            Self::TopDown2D => "2D Map",
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ScaleRefPropKind {
+    #[default]
+    None,
+    Mannequin18m,
+    Vehicle45m,
+    Building10m,
+}
+
+impl ScaleRefPropKind {
+    pub const ALL: [Self; 4] = [
+        Self::None,
+        Self::Mannequin18m,
+        Self::Vehicle45m,
+        Self::Building10m,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "No Prop",
+            Self::Mannequin18m => "1.8m Human",
+            Self::Vehicle45m => "4.5m Vehicle",
+            Self::Building10m => "10m Building",
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PbrMaterialSlot {
+    pub name: String,
+    pub albedo_path: String,
+    pub normal_path: String,
+    pub roughness_path: String,
+    pub height_path: String,
+    pub ao_path: String,
+    pub albedo_tint: [f32; 3],
+    pub roughness: f32,
+    pub tiling_scale: f32,
+    pub triplanar_angle_deg: f32,
+    pub height_lerp_contrast: f32,
+}
+
+impl PbrMaterialSlot {
+    pub fn default_slots() -> [Self; 4] {
+        let mk = |name: &str, tint: [f32; 3], rough: f32| Self {
+            name: name.to_string(),
+            albedo_path: String::new(),
+            normal_path: String::new(),
+            roughness_path: String::new(),
+            height_path: String::new(),
+            ao_path: String::new(),
+            albedo_tint: tint,
+            roughness: rough,
+            tiling_scale: 1.0,
+            triplanar_angle_deg: 38.0,
+            height_lerp_contrast: 0.5,
+        };
+        [
+            mk("Grass", [0.32, 0.50, 0.24], 0.78),
+            mk("Dirt", [0.46, 0.35, 0.25], 0.88),
+            mk("Cliff Rock", [0.44, 0.42, 0.40], 0.82),
+            mk("Alpine Snow", [0.92, 0.94, 0.97], 0.42),
+        ]
     }
 }
 
@@ -49,9 +134,27 @@ pub struct ViewportSettings {
     pub water_enabled: bool,
     pub water_level: f32,
     pub contours: bool,
+    pub walkability_overlay: bool,
+    pub walkable_max_deg: f32,
+    pub sightline_active: bool,
+    pub sightline_a: [f32; 2],
+    pub sightline_b: [f32; 2],
+    pub scale_prop: ScaleRefPropKind,
+    pub scale_prop_uv: [f32; 2],
+    pub pbr_materials: [PbrMaterialSlot; 4],
+    pub pbr_tiling_scale: f32,
+    pub pbr_triplanar_angle_deg: f32,
+    pub pbr_height_contrast: f32,
+    pub show_scatter_proxies: bool,
+    pub flow_overlay: bool,
+    pub seam_grid_overlay: bool,
+    pub seam_tiles: u32,
+    pub shadows_enabled: bool,
     pub lock_preview: bool,
     pub brush_paint_mode: bool,
     pub light_mode: bool,
+    pub compare_active: bool,
+    pub compare_split: f32,
     /// [u, v, radius, active (1.0 = show ring)]
     pub brush_cursor: [f32; 4],
 }
@@ -66,9 +169,27 @@ impl Default for ViewportSettings {
             water_enabled: false,
             water_level: 0.22,
             contours: false,
+            walkability_overlay: false,
+            walkable_max_deg: 32.0,
+            sightline_active: false,
+            sightline_a: [0.28, 0.45],
+            sightline_b: [0.72, 0.55],
+            scale_prop: ScaleRefPropKind::None,
+            scale_prop_uv: [0.5, 0.5],
+            pbr_materials: PbrMaterialSlot::default_slots(),
+            pbr_tiling_scale: 1.0,
+            pbr_triplanar_angle_deg: 38.0,
+            pbr_height_contrast: 0.5,
+            show_scatter_proxies: true,
+            flow_overlay: false,
+            seam_grid_overlay: false,
+            seam_tiles: 4,
+            shadows_enabled: true,
             lock_preview: false,
             brush_paint_mode: true,
             light_mode: false,
+            compare_active: false,
+            compare_split: 0.5,
             brush_cursor: [0.5, 0.5, 0.08, 0.0],
         }
     }
@@ -83,6 +204,8 @@ struct RenderUniforms {
     params0: [f32; 4],
     params1: [f32; 4],
     brush: [f32; 4],
+    compare: [f32; 4],
+    pbr: [f32; 4],
 }
 
 pub struct ViewportRenderer {
@@ -143,6 +266,16 @@ impl ViewportRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -250,7 +383,7 @@ impl ViewportRenderer {
             cache: None,
         });
 
-        let grid = create_grid_mesh(&device, 256);
+        let grid = create_clipmap_mesh(&device, 4, 48);
         let water_quad = create_water_quad(&device);
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewport-uniform"),
@@ -417,17 +550,83 @@ impl ViewportRenderer {
         dummy_scalar: &GpuField,
         dummy_color: &GpuField,
     ) {
+        self.render_with_compare(
+            camera,
+            settings,
+            height_field,
+            color_field,
+            mask_field,
+            None,
+            dummy_scalar,
+            dummy_color,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_compare(
+        &self,
+        camera: &OrbitCamera,
+        settings: &ViewportSettings,
+        height_field: &GpuField,
+        color_field: Option<&GpuField>,
+        mask_field: Option<&GpuField>,
+        compare_field: Option<&GpuField>,
+        dummy_scalar: &GpuField,
+        dummy_color: &GpuField,
+    ) {
+        self.render_with_compare_and_hole(
+            camera,
+            settings,
+            height_field,
+            color_field,
+            mask_field,
+            compare_field,
+            None,
+            dummy_scalar,
+            dummy_color,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_compare_and_hole(
+        &self,
+        camera: &OrbitCamera,
+        settings: &ViewportSettings,
+        height_field: &GpuField,
+        color_field: Option<&GpuField>,
+        mask_field: Option<&GpuField>,
+        compare_field: Option<&GpuField>,
+        hole_field: Option<&GpuField>,
+        dummy_scalar: &GpuField,
+        dummy_color: &GpuField,
+    ) {
         let aspect = self.size[0] as f32 / self.size[1].max(1) as f32;
-        let vp = camera.view_proj(aspect);
+        let vp = if settings.shading == ShadingMode::TopDown2D {
+            camera.view_proj_top_down(aspect)
+        } else {
+            camera.view_proj(aspect)
+        };
         let eye = camera.eye_pos();
         let az = settings.sun_azimuth_deg.to_radians();
         let el = settings.sun_elevation_deg.to_radians();
         let sun = Vec3::new(el.cos() * az.cos(), el.sin(), el.cos() * az.sin()).normalize();
+        let hole_active = hole_field.is_some()
+            && mask_field.is_none()
+            && settings.shading != ShadingMode::MaskHeatmap;
 
         let uniforms = RenderUniforms {
             view_proj: vp.to_cols_array_2d(),
-            cam_pos: [eye.x, eye.y, eye.z, 1.0],
-            sun_dir: [sun.x, sun.y, sun.z, 0.0],
+            cam_pos: [eye.x, eye.y, eye.z, if hole_active { 1.0 } else { 0.0 }],
+            sun_dir: [
+                sun.x,
+                sun.y,
+                sun.z,
+                if settings.walkability_overlay {
+                    settings.walkable_max_deg.clamp(5.0, 75.0)
+                } else {
+                    0.0
+                },
+            ],
             params0: [
                 settings.height_scale,
                 settings.water_level,
@@ -441,11 +640,30 @@ impl ViewportRenderer {
                 if settings.light_mode { 1.0 } else { 0.0 },
             ],
             brush: settings.brush_cursor,
+            compare: [
+                settings.compare_split.clamp(0.05, 0.95),
+                if compare_field.is_some() { 1.0 } else { 0.0 },
+                self.size[0] as f32,
+                if settings.shadows_enabled { 1.0 } else { 0.0 },
+            ],
+            pbr: [
+                settings.pbr_tiling_scale.clamp(0.2, 8.0),
+                settings.pbr_triplanar_angle_deg.clamp(5.0, 80.0),
+                settings.pbr_height_contrast.clamp(0.05, 1.0),
+                if settings.seam_grid_overlay {
+                    settings.seam_tiles.clamp(2, 16) as f32
+                } else {
+                    0.0
+                },
+            ],
         };
         self.queue.write_buffer(&self.uniform_buf, 0, bytes_of(&uniforms));
 
         let col_buf = color_field.unwrap_or(dummy_color);
-        let msk_buf = mask_field.unwrap_or(dummy_scalar);
+        let msk_buf = mask_field
+            .or(if hole_active { hole_field } else { None })
+            .unwrap_or(dummy_scalar);
+        let cmp_buf = compare_field.unwrap_or(height_field);
 
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("viewport-bg"),
@@ -455,6 +673,7 @@ impl ViewportRenderer {
                 wgpu::BindGroupEntry { binding: 1, resource: height_field.buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: col_buf.buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: msk_buf.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: cmp_buf.buffer.as_entire_binding() },
             ],
         });
 

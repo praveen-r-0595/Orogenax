@@ -1,19 +1,64 @@
+pub mod diagnostics;
+pub mod expr;
 pub mod history;
 pub mod macro_def;
+pub mod modifiers;
 pub mod node;
+pub mod ops;
 pub mod presets;
+pub mod schema;
 pub mod viewer;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
 
 use egui_snarl::{InPinId, NodeId, OutPinId, Snarl};
 use serde::{Deserialize, Serialize};
 
+use crate::core::{WorldBounds, DEFAULT_WORLD_SEED};
 pub use history::HistoryStack;
 pub use macro_def::{collapse_to_group, expand_group, instantiate_macro, MacroDef};
+pub use modifiers::{apply_inline_modifiers, InlineModifier};
 pub use node::*;
 pub use presets::PresetKind;
+
+fn default_world_seed() -> u64 {
+    DEFAULT_WORLD_SEED
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphBookmark {
+    pub name: String,
+    pub sheet: usize,
+    pub focus_node: Option<NodeId>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GraphMeta {
+    pub variables: BTreeMap<String, f32>,
+    pub param_exprs: BTreeMap<String, String>,
+    pub graph_bookmarks: [Option<GraphBookmark>; 9],
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeFlags {
+    pub bypassed: bool,
+    pub frozen: bool,
+    pub mark_export: bool,
+    pub custom_color: Option<[u8; 3]>,
+    pub modifiers: Vec<InlineModifier>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GraphBackdrop {
+    pub title: String,
+    pub sheet: usize,
+    pub min: [f32; 2],
+    pub max: [f32; 2],
+    pub color: [u8; 3],
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct GraphSheet {
@@ -35,6 +80,18 @@ pub struct GraphDoc {
     pub active_sheet: usize,
     #[serde(default)]
     pub inspected_sheet: usize,
+    #[serde(default)]
+    pub world_bounds: WorldBounds,
+    #[serde(default = "default_world_seed")]
+    pub world_seed: u64,
+    #[serde(default)]
+    pub node_flags: BTreeMap<String, NodeFlags>,
+    #[serde(default)]
+    pub compare_node: Option<(usize, NodeId, usize)>,
+    #[serde(default)]
+    pub backdrops: Vec<GraphBackdrop>,
+    #[serde(default)]
+    pub meta: GraphMeta,
 }
 
 impl Default for GraphDoc {
@@ -46,6 +103,23 @@ impl Default for GraphDoc {
 impl GraphDoc {
     pub fn sheet_count(&self) -> usize {
         1 + self.extra_sheets.len()
+    }
+
+    pub fn node_flag_key(sheet: usize, id: NodeId) -> String {
+        format!("{sheet}:{}", id.0)
+    }
+
+    pub fn node_flags(&self, sheet: usize, id: NodeId) -> NodeFlags {
+        self.node_flags
+            .get(&Self::node_flag_key(sheet, id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn node_flags_mut(&mut self, sheet: usize, id: NodeId) -> &mut NodeFlags {
+        self.node_flags
+            .entry(Self::node_flag_key(sheet, id))
+            .or_default()
     }
 
     pub fn sheet_name(&self, idx: usize) -> &str {
@@ -162,32 +236,33 @@ impl GraphDoc {
     }
 
     pub fn global_topo_order(&self) -> Vec<(usize, NodeId)> {
-        let mut in_degree: HashMap<(usize, NodeId), usize> = HashMap::new();
-        let mut adj: HashMap<(usize, NodeId), Vec<(usize, NodeId)>> = HashMap::new();
-        let mut portal_outs: HashMap<String, Vec<(usize, NodeId)>> = HashMap::new();
-        let mut portal_ins: Vec<(String, usize, NodeId)> = Vec::new();
+        let mut in_degree: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut adj: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
+        let mut portal_outs: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+        let mut portal_ins: Vec<(String, usize, usize)> = Vec::new();
 
         for s_idx in 0..self.sheet_count() {
             let Some(snarl) = self.snarl_at(s_idx) else {
                 continue;
             };
             for (id, node) in snarl.node_ids() {
-                in_degree.insert((s_idx, id), 0);
-                adj.insert((s_idx, id), Vec::new());
+                let key = (s_idx, id.0);
+                in_degree.insert(key, 0);
+                adj.insert(key, Vec::new());
                 match node {
                     TerrainNode::PortalOut { name, .. } => {
-                        portal_outs.entry(name.clone()).or_default().push((s_idx, id));
+                        portal_outs.entry(name.clone()).or_default().push(key);
                     }
                     TerrainNode::PortalIn { name, .. } => {
-                        portal_ins.push((name.clone(), s_idx, id));
+                        portal_ins.push((name.clone(), s_idx, id.0));
                     }
                     _ => {}
                 }
             }
         }
 
-        let mut seen_edges: HashSet<((usize, NodeId), (usize, NodeId))> = HashSet::new();
-        let mut add_edge = |from: (usize, NodeId), to: (usize, NodeId)| {
+        let mut seen_edges: HashSet<((usize, usize), (usize, usize))> = HashSet::new();
+        let mut add_edge = |from: (usize, usize), to: (usize, usize)| {
             if seen_edges.insert((from, to)) {
                 if let Some(list) = adj.get_mut(&from) {
                     list.push(to);
@@ -201,27 +276,31 @@ impl GraphDoc {
         for s_idx in 0..self.sheet_count() {
             if let Some(snarl) = self.snarl_at(s_idx) {
                 for (out_pin, in_pin) in snarl.wires() {
-                    add_edge((s_idx, out_pin.node), (s_idx, in_pin.node));
+                    add_edge((s_idx, out_pin.node.0), (s_idx, in_pin.node.0));
                 }
             }
         }
 
         for (name, in_sheet, in_id) in portal_ins {
             if let Some(outs) = portal_outs.get(&name) {
-                for &(out_sheet, out_id) in outs {
-                    add_edge((out_sheet, out_id), (in_sheet, in_id));
+                for &out_key in outs {
+                    add_edge(out_key, (in_sheet, in_id));
                 }
             }
         }
 
-        let mut queue: VecDeque<(usize, NodeId)> = in_degree
+        for list in adj.values_mut() {
+            list.sort_unstable();
+        }
+
+        let mut queue: VecDeque<(usize, usize)> = in_degree
             .iter()
             .filter_map(|(&k, &deg)| if deg == 0 { Some(k) } else { None })
             .collect();
 
         let mut order = Vec::with_capacity(in_degree.len());
         while let Some(curr) = queue.pop_front() {
-            order.push(curr);
+            order.push((curr.0, NodeId(curr.1)));
             if let Some(neighbors) = adj.get(&curr) {
                 for &next in neighbors {
                     if let Some(deg) = in_degree.get_mut(&next) {
@@ -245,8 +324,14 @@ impl GraphDoc {
     pub fn load_from_file(path: &Path) -> Result<Self, String> {
         let data = std::fs::read_to_string(path)
             .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-        serde_json::from_str(&data)
-            .map_err(|e| format!("Failed to parse {}: {e}", path.display()))
+        let val: serde_json::Value = serde_json::from_str(&data)
+            .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
+        if val.get("schema_version").is_some() {
+            crate::core::migrate_project_value(val).map(|p| p.graph)
+        } else {
+            serde_json::from_value(val)
+                .map_err(|e| format!("Failed to parse {}: {e}", path.display()))
+        }
     }
 }
 
@@ -313,36 +398,40 @@ pub fn can_connect(snarl: &Snarl<TerrainNode>, from: OutPinId, to: InPinId) -> b
     !would_create_cycle(snarl, from.node, to.node)
 }
 
-/// Topological evaluation order for all nodes in a single snarl using Kahn's algorithm.
+/// Deterministic topological evaluation order for all nodes in a single snarl using Kahn's algorithm.
 pub fn topo_order(snarl: &Snarl<TerrainNode>) -> Vec<NodeId> {
-    let mut in_degree: HashMap<NodeId, usize> = HashMap::new();
-    let mut adj: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    let mut in_degree: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut adj: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
 
     for (id, _) in snarl.node_ids() {
-        in_degree.insert(id, 0);
-        adj.insert(id, Vec::new());
+        in_degree.insert(id.0, 0);
+        adj.insert(id.0, Vec::new());
     }
 
-    let mut seen_edges: HashSet<(NodeId, NodeId)> = HashSet::new();
+    let mut seen_edges: HashSet<(usize, usize)> = HashSet::new();
     for (out_pin, in_pin) in snarl.wires() {
-        if seen_edges.insert((out_pin.node, in_pin.node)) {
-            if let Some(list) = adj.get_mut(&out_pin.node) {
-                list.push(in_pin.node);
+        if seen_edges.insert((out_pin.node.0, in_pin.node.0)) {
+            if let Some(list) = adj.get_mut(&out_pin.node.0) {
+                list.push(in_pin.node.0);
             }
-            if let Some(deg) = in_degree.get_mut(&in_pin.node) {
+            if let Some(deg) = in_degree.get_mut(&in_pin.node.0) {
                 *deg += 1;
             }
         }
     }
 
-    let mut queue: VecDeque<NodeId> = in_degree
+    for list in adj.values_mut() {
+        list.sort_unstable();
+    }
+
+    let mut queue: VecDeque<usize> = in_degree
         .iter()
         .filter_map(|(&id, &deg)| if deg == 0 { Some(id) } else { None })
         .collect();
 
     let mut order = Vec::with_capacity(in_degree.len());
     while let Some(node) = queue.pop_front() {
-        order.push(node);
+        order.push(NodeId(node));
         if let Some(neighbors) = adj.get(&node) {
             for &next in neighbors {
                 if let Some(deg) = in_degree.get_mut(&next) {

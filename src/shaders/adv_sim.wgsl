@@ -3,7 +3,7 @@
 // 1) ColorErosion advection pass
 @group(0) @binding(1) var<storage, read> advc_in_col: array<u32>;
 @group(0) @binding(2) var<storage, read> advc_vel: array<vec2<f32>>;
-@group(0) @binding(3) var<storage, read> advc_dep: array<f32>;
+@group(0) @binding(3) var<storage, read> advc_dep: array<vec2<f32>>;
 @group(0) @binding(4) var<storage, read_write> advc_out_col: array<u32>;
 
 @compute @workgroup_size(16, 16, 1)
@@ -33,7 +33,7 @@ fn cs_color_advect(@builtin(global_invocation_id) gid: vec3<u32>) {
     let speed = clamp(length(advc_vel[idx]) * 0.6 * adv_str, 0.0, 0.85);
     var rgb = mix(cur_c.rgb, adv_c.rgb, speed);
 
-    let dep_mix = clamp(advc_dep[idx] * 0.55 * adv_str, 0.0, 0.75);
+    let dep_mix = clamp(advc_dep[idx].y * 0.55 * adv_str, 0.0, 0.75);
     rgb = mix(rgb, tint, dep_mix);
 
     advc_out_col[idx] = pack4x8unorm(vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
