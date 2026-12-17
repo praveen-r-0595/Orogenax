@@ -1,0 +1,1447 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MatGen — Procedural 3D Terrain Studio Preview</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    .snarl-grid {
+      background-image: radial-gradient(circle, var(--border) 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+    .pin-dot {
+      width: 11px;
+      height: 11px;
+      border-radius: 9999px;
+      border: 2px solid var(--card);
+      flex-shrink: 0;
+    }
+    .node-card {
+      user-select: none;
+      touch-action: none;
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0 text-xs">
+  <div id="app" class="min-h-screen flex flex-col min-w-0">
+
+    <!-- Top Studio Toolbar -->
+    <header class="bg-[var(--sidebar)] border-b border-[var(--border)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0">
+      <div class="flex flex-wrap items-center gap-2 min-w-0">
+        <div class="flex items-center gap-2 pr-2 border-r border-[var(--border)]">
+          <span class="font-semibold text-sm tracking-tight text-[var(--foreground)]">MatGen</span>
+          <span class="px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--muted-foreground)] font-mono text-xs">Rust · wgpu · egui-snarl</span>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-1" role="group" aria-label="Presets">
+          <span class="text-[var(--muted-foreground)] mr-1">Preset:</span>
+          <button data-preset="alpine" class="preset-btn px-2.5 py-1 rounded border border-[var(--border)] transition-colors cursor-pointer">Alpine Peaks</button>
+          <button data-preset="canyon" class="preset-btn px-2.5 py-1 rounded border border-[var(--border)] transition-colors cursor-pointer">Eroded Canyon</button>
+          <button data-preset="volcano" class="preset-btn px-2.5 py-1 rounded border border-[var(--border)] transition-colors cursor-pointer">Volcanic Crater</button>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <label class="flex items-center gap-1.5 text-[var(--muted-foreground)]">
+          Preview
+          <select id="previewRes" class="bg-[var(--card)] text-[var(--foreground)] border border-[var(--border)] rounded px-1.5 py-1 text-xs">
+            <option value="256">256</option>
+            <option value="512" selected>512</option>
+            <option value="1024">1024</option>
+          </select>
+        </label>
+        <label class="flex items-center gap-1.5 text-[var(--muted-foreground)]">
+          Build
+          <select id="buildRes" class="bg-[var(--card)] text-[var(--foreground)] border border-[var(--border)] rounded px-1.5 py-1 text-xs">
+            <option value="512">512</option>
+            <option value="1024">1024</option>
+            <option value="2048" selected>2048</option>
+            <option value="4096">4096</option>
+          </select>
+        </label>
+        <span id="gpuTiming" class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono tabular-nums text-[var(--muted-foreground)]">GPU 12.4 ms</span>
+        <button id="openExportBtn" class="px-3 py-1 rounded bg-[var(--primary)] text-[var(--primary-foreground)] font-medium hover:opacity-90 cursor-pointer">
+          Export Game Pack
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Studio Body -->
+    <main class="flex-1 grid grid-cols-1 md:grid-cols-12 min-h-0 min-w-0">
+
+      <!-- Left Workspace: 3D Viewport (top) + Node Graph (bottom) -->
+      <div class="md:col-span-8 lg:col-span-9 flex flex-col min-w-0 min-h-0 border-r border-[var(--border)]">
+
+        <!-- 3D Terrain Viewport Panel -->
+        <section class="flex flex-col border-b border-[var(--border)] bg-[var(--card)] min-w-0">
+          <!-- Viewport Toolbar -->
+          <div class="px-3 py-1.5 border-b border-[var(--card-border)] bg-[var(--sidebar)] flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <div class="inline-flex rounded border border-[var(--border)] overflow-hidden" role="group" aria-label="Shading mode">
+                <button data-shade="pbr" class="shade-btn px-2 py-1 cursor-pointer">Lit PBR</button>
+                <button data-shade="clay" class="shade-btn px-2 py-1 cursor-pointer border-l border-[var(--border)]">Clay</button>
+                <button data-shade="mask" class="shade-btn px-2 py-1 cursor-pointer border-l border-[var(--border)]">Mask</button>
+                <button data-shade="normals" class="shade-btn px-2 py-1 cursor-pointer border-l border-[var(--border)]">Normals</button>
+              </div>
+
+              <label class="flex items-center gap-1.5 text-[var(--muted-foreground)] ml-1">
+                Sun
+                <input id="sunAzimuth" type="range" min="0" max="360" value="42" class="w-16 accent-[var(--primary)]" />
+              </label>
+
+              <label class="flex items-center gap-1.5 text-[var(--muted-foreground)]">
+                Height
+                <input id="heightScale" type="range" min="0.3" max="2.0" step="0.05" value="1.05" class="w-16 accent-[var(--primary)]" />
+              </label>
+
+              <label class="flex items-center gap-1 text-[var(--muted-foreground)] cursor-pointer">
+                <input id="waterToggle" type="checkbox" class="accent-[var(--primary)]" />
+                Water
+              </label>
+              <input id="waterLevel" type="range" min="0" max="0.6" step="0.02" value="0.22" class="w-14 accent-[var(--primary)]" title="Water level" />
+
+              <label class="flex items-center gap-1 text-[var(--muted-foreground)] cursor-pointer">
+                <input id="contoursToggle" type="checkbox" class="accent-[var(--primary)]" />
+                Contours
+              </label>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <span id="inspectingBadge" class="px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--foreground)] font-mono">Inspecting: Output</span>
+              <button id="resetCamBtn" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--secondary)] cursor-pointer">Reset Cam (F)</button>
+            </div>
+          </div>
+
+          <!-- 3D Viewport Canvas -->
+          <div class="relative w-full h-[320px] sm:h-[360px] overflow-hidden">
+            <canvas id="viewport3d" class="w-full h-full block cursor-grab active:cursor-grabbing"></canvas>
+            <div class="pointer-events-none absolute bottom-2 left-3 px-2 py-1 rounded bg-[var(--sidebar)]/85 border border-[var(--card-border)] text-[var(--muted-foreground)]">
+              Drag: Orbit · Scroll: Zoom · F: Reset
+            </div>
+          </div>
+        </section>
+
+        <!-- Interactive Node Graph Canvas -->
+        <section class="flex-1 flex flex-col min-h-[340px] bg-[var(--background)] min-w-0 relative">
+          <!-- Graph Bar -->
+          <div class="px-3 py-1.5 border-b border-[var(--border)] bg-[var(--sidebar)] flex flex-wrap items-center justify-between gap-2 z-10">
+            <div class="flex items-center gap-2">
+              <span class="font-medium text-[var(--foreground)]">Node Graph</span>
+              <span class="text-[var(--muted-foreground)] hidden sm:inline">Click node to edit · Drag header to move · Eye pins 3D preview</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <button id="addNodeBtn" class="px-2.5 py-1 rounded bg-[var(--primary)] text-[var(--primary-foreground)] font-medium cursor-pointer">+ Add Node (Space)</button>
+              <button id="pinOutputBtn" class="px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--secondary)] cursor-pointer">Pin Output</button>
+            </div>
+          </div>
+
+          <!-- Snarl Canvas -->
+          <div id="graphViewport" class="relative flex-1 snarl-grid overflow-auto min-h-[300px]">
+            <div id="graphStage" class="relative min-w-[960px] min-h-[320px] w-full h-full">
+              <svg id="wireLayer" class="absolute inset-0 w-full h-full pointer-events-none" width="1200" height="500"></svg>
+              <div id="nodeLayer" class="absolute inset-0"></div>
+            </div>
+
+            <!-- Quick-Add Search Popup -->
+            <div id="quickAddPopup" class="hidden absolute top-4 left-4 w-72 rounded-lg bg-[var(--card)] border border-[var(--border)] shadow-xl z-30 overflow-hidden">
+              <div class="p-2 border-b border-[var(--card-border)]">
+                <input id="quickAddInput" type="text" placeholder="Search node or shortcode (m, e, t, w, c)..." class="w-full px-2 py-1.5 rounded bg-[var(--background)] border border-[var(--border)] text-[var(--foreground)] text-xs outline-none" />
+              </div>
+              <div id="quickAddList" class="max-h-56 overflow-y-auto divide-y divide-[var(--card-border)]"></div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Right Inspector Panel -->
+      <aside class="md:col-span-4 lg:col-span-3 bg-[var(--sidebar)] flex flex-col min-w-0 min-h-0">
+        <div class="px-3 py-2 border-b border-[var(--border)] flex items-center justify-between gap-2">
+          <div class="min-w-0">
+            <div class="text-[var(--muted-foreground)]">Inspector</div>
+            <div id="inspectorTitle" class="font-semibold text-sm truncate">Mountain</div>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <span id="inspectorCategory" class="px-2 py-0.5 rounded text-xs font-medium border border-[var(--card-border)] bg-[var(--card)]">Primitive</span>
+          </div>
+        </div>
+
+        <div class="p-3 space-y-4 overflow-y-auto flex-1">
+          <!-- Inspect in 3D button -->
+          <div class="flex items-center justify-between gap-2">
+            <button id="inspectSelectedBtn" class="flex-1 px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--secondary)] font-medium cursor-pointer">
+              Inspect in 3D
+            </button>
+            <button id="randomizeSeedBtn" class="px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--secondary)] cursor-pointer hidden">
+              New Seed
+            </button>
+          </div>
+
+          <!-- Dynamic Parameter Controls -->
+          <div id="inspectorParams" class="space-y-3"></div>
+
+          <!-- ColorRamp Editor (only for ColorRamp node) -->
+          <div id="colorRampEditor" class="hidden space-y-2 pt-2 border-t border-[var(--card-border)]">
+            <div class="font-medium text-[var(--foreground)]">SatMap Gradient</div>
+            <div id="rampBar" class="h-5 w-full rounded border border-[var(--border)]"></div>
+            <div class="text-[var(--muted-foreground)]">Biome Presets</div>
+            <div class="grid grid-cols-2 gap-1.5">
+              <button data-biome="alpine" class="biome-btn px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--secondary)] cursor-pointer">Alpine</button>
+              <button data-biome="desert" class="biome-btn px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--secondary)] cursor-pointer">Desert Canyon</button>
+              <button data-biome="volcanic" class="biome-btn px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--secondary)] cursor-pointer">Volcanic</button>
+              <button data-biome="tundra" class="biome-btn px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--secondary)] cursor-pointer">Tundra</button>
+              <button data-biome="coastal" class="biome-btn px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--secondary)] cursor-pointer col-span-2">Coastal</button>
+            </div>
+          </div>
+
+          <!-- Live 2D Preview Thumbnail -->
+          <div class="pt-3 border-t border-[var(--card-border)] space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="font-medium text-[var(--foreground)]">2D Field Preview</span>
+              <span id="previewSourceLabel" class="text-[var(--muted-foreground)] font-mono">128×128</span>
+            </div>
+            <div class="flex justify-center bg-[var(--card)] border border-[var(--card-border)] rounded p-2">
+              <canvas id="preview2d" width="128" height="128" class="w-40 h-40 rounded border border-[var(--border)]"></canvas>
+            </div>
+            <div class="grid grid-cols-2 gap-2 font-mono tabular-nums text-[var(--muted-foreground)]">
+              <div class="bg-[var(--card)] border border-[var(--card-border)] rounded px-2 py-1">Min: <span id="statMin" class="text-[var(--foreground)]">0.000</span></div>
+              <div class="bg-[var(--card)] border border-[var(--card-border)] rounded px-2 py-1">Max: <span id="statMax" class="text-[var(--foreground)]">1.000</span></div>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Export Universal Game Pack Modal -->
+    <div id="exportModal" class="hidden fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg w-full max-w-lg shadow-2xl overflow-hidden">
+        <div class="px-4 py-3 border-b border-[var(--card-border)] flex items-center justify-between bg-[var(--sidebar)]">
+          <h2 class="font-semibold text-sm text-[var(--foreground)]">Export Universal Game Pack</h2>
+          <button id="closeExportBtn" class="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] cursor-pointer">Close</button>
+        </div>
+
+        <div class="p-4 space-y-4 max-h-[75vh] overflow-y-auto">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label class="space-y-1 block">
+              <span class="text-[var(--muted-foreground)] block">Build Resolution</span>
+              <select id="expRes" class="w-full bg-[var(--background)] border border-[var(--border)] rounded px-2 py-1.5 text-xs">
+                <option value="512">512 × 512</option>
+                <option value="1024">1024 × 1024</option>
+                <option value="2048" selected>2048 × 2048</option>
+                <option value="4096">4096 × 4096</option>
+              </select>
+            </label>
+            <label class="space-y-1 block">
+              <span class="text-[var(--muted-foreground)] block">Normal Convention</span>
+              <select id="expNormalConv" class="w-full bg-[var(--background)] border border-[var(--border)] rounded px-2 py-1.5 text-xs">
+                <option value="opengl">OpenGL (Y+) — Godot / Blender / Unity</option>
+                <option value="directx">DirectX (Y-) — Unreal Engine</option>
+              </select>
+            </label>
+            <label class="space-y-1 block">
+              <span class="text-[var(--muted-foreground)] block">World Size (meters)</span>
+              <input id="expWorldSize" type="number" value="2048" class="w-full bg-[var(--background)] border border-[var(--border)] rounded px-2 py-1.5 text-xs font-mono" />
+            </label>
+            <label class="space-y-1 block">
+              <span class="text-[var(--muted-foreground)] block">Height Scale (meters)</span>
+              <input id="expHeightScale" type="number" value="420" class="w-full bg-[var(--background)] border border-[var(--border)] rounded px-2 py-1.5 text-xs font-mono" />
+            </label>
+          </div>
+
+          <div class="space-y-2 pt-2 border-t border-[var(--card-border)]">
+            <div class="font-medium text-[var(--foreground)]">Maps &amp; Meshes</div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" class="exp-file accent-[var(--primary)]" value="heightmap.png (16-bit Luma<u16>)" checked /> heightmap.png (16-bit)</label>
+              <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" class="exp-file accent-[var(--primary)]" value="heightmap.r16 (16-bit RAW)" checked /> heightmap.r16 (RAW)</label>
+              <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" class="exp-file accent-[var(--primary)]" value="normal.png" checked /> normal.png</label>
+              <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" class="exp-file accent-[var(--primary)]" value="albedo.png" checked /> albedo.png</label>
+              <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" class="exp-file accent-[var(--primary)]" value="splatmap.png (RGBA)" checked /> splatmap.png (RGBA)</label>
+              <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" class="exp-file accent-[var(--primary)]" value="masks/ (flow, wear, deposition, ao)" checked /> extra masks (flow/wear/ao)</label>
+              <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" class="exp-file accent-[var(--primary)]" value="terrain.obj" checked /> terrain.obj</label>
+              <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" class="exp-file accent-[var(--primary)]" value="terrain.glb (glTF 2.0)" checked /> terrain.glb (glTF 2.0)</label>
+            </div>
+            <label class="flex items-center justify-between pt-2">
+              <span class="text-[var(--muted-foreground)]">Mesh LOD Resolution</span>
+              <select id="expMeshLod" class="bg-[var(--background)] border border-[var(--border)] rounded px-2 py-1 text-xs">
+                <option value="128">128 × 128</option>
+                <option value="256" selected>256 × 256</option>
+                <option value="512">512 × 512</option>
+              </select>
+            </label>
+          </div>
+
+          <div id="exportToast" class="hidden p-2.5 rounded border border-[var(--success)] bg-[var(--background)] text-[var(--foreground)] space-y-1"></div>
+        </div>
+
+        <div class="px-4 py-3 border-t border-[var(--card-border)] bg-[var(--sidebar)] flex items-center justify-end gap-2">
+          <button id="cancelExportBtn" class="px-3 py-1.5 rounded border border-[var(--border)] bg-[var(--card)] cursor-pointer">Cancel</button>
+          <button id="runExportBtn" class="px-3 py-1.5 rounded bg-[var(--primary)] text-[var(--primary-foreground)] font-medium cursor-pointer">Simulate Export</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ---- Constants & Node Catalog ----
+    const SOCKET_COLORS = {
+      height: "#22d3ee",
+      mask: "#f59e0b",
+      color: "#fb7185"
+    };
+
+    const CATEGORY_COLORS = {
+      Primitive: "#2563eb",
+      Modifier: "#0d9488",
+      Erosion: "#ea580c",
+      Mask: "#d97706",
+      Color: "#e11d48",
+      Output: "#059669"
+    };
+
+    const BIOMES = {
+      alpine: [
+        [0.0, [42, 68, 44]],
+        [0.25, [76, 102, 62]],
+        [0.52, [118, 114, 105]],
+        [0.75, [150, 148, 146]],
+        [0.88, [238, 243, 248]]
+      ],
+      desert: [
+        [0.0, [118, 74, 48]],
+        [0.3, [176, 112, 66]],
+        [0.58, [209, 148, 92]],
+        [0.82, [186, 122, 82]],
+        [1.0, [224, 184, 134]]
+      ],
+      volcanic: [
+        [0.0, [28, 26, 28]],
+        [0.35, [54, 48, 46]],
+        [0.65, [94, 72, 62]],
+        [0.85, [172, 68, 32]],
+        [1.0, [235, 118, 44]]
+      ],
+      tundra: [
+        [0.0, [58, 74, 68]],
+        [0.32, [96, 106, 94]],
+        [0.62, [142, 146, 140]],
+        [0.82, [215, 224, 232]],
+        [1.0, [242, 246, 250]]
+      ],
+      coastal: [
+        [0.0, [196, 182, 138]],
+        [0.18, [112, 142, 78]],
+        [0.48, [74, 114, 64]],
+        [0.78, [126, 122, 114]],
+        [1.0, [216, 220, 222]]
+      ]
+    };
+
+    const QUICK_ADD_CATALOG = [
+      { type: "Mountain", code: "m", category: "Primitive", inputs: [], outputs: [{ name: "Height", type: "height" }], params: { scale: 2.2, height: 1.0, ridge: 0.65, seed: 42 } },
+      { type: "Perlin", code: "p", category: "Primitive", inputs: [], outputs: [{ name: "Height", type: "height" }], params: { scale: 3.0, octaves: 5, persistence: 0.5, seed: 11 } },
+      { type: "Ridged", code: "r", category: "Primitive", inputs: [], outputs: [{ name: "Height", type: "height" }], params: { scale: 2.8, sharpness: 1.4, seed: 73 } },
+      { type: "Voronoi", code: "v", category: "Primitive", inputs: [], outputs: [{ name: "Height", type: "height" }], params: { scale: 4.0, jitter: 0.85, seed: 19 } },
+      { type: "Crater", code: "crater", category: "Primitive", inputs: [], outputs: [{ name: "Height", type: "height" }], params: { radius: 0.36, rimHeight: 0.72, floorDepth: 0.35, breakup: 0.45 } },
+      { type: "Combine", code: "c", category: "Modifier", inputs: [{ name: "A", type: "height" }, { name: "B", type: "height" }], outputs: [{ name: "Out", type: "height" }], params: { mode: "Add", ratio: 0.38 } },
+      { type: "Warp", code: "w", category: "Modifier", inputs: [{ name: "In", type: "height" }], outputs: [{ name: "Out", type: "height" }], params: { strength: 0.14, frequency: 3.2 } },
+      { type: "Terrace", code: "tr", category: "Modifier", inputs: [{ name: "In", type: "height" }], outputs: [{ name: "Out", type: "height" }], params: { steps: 9, sharpness: 0.72 } },
+      { type: "HydraulicErosion", code: "e", category: "Erosion", inputs: [{ name: "Height", type: "height" }], outputs: [{ name: "Height", type: "height" }, { name: "Flow", type: "mask" }], params: { iterations: 48, downcut: 0.62, sediment: 0.45 } },
+      { type: "ThermalErosion", code: "t", category: "Erosion", inputs: [{ name: "Height", type: "height" }], outputs: [{ name: "Height", type: "height" }, { name: "Talus", type: "mask" }], params: { talusAngle: 34, strength: 0.45 } },
+      { type: "SlopeMask", code: "s", category: "Mask", inputs: [{ name: "Height", type: "height" }], outputs: [{ name: "Mask", type: "mask" }], params: { minAngle: 24, maxAngle: 68 } },
+      { type: "ColorRamp", code: "cr", category: "Color", inputs: [{ name: "Height", type: "height" }], outputs: [{ name: "Color", type: "color" }], params: { biome: "alpine" } }
+    ];
+
+    // ---- App State ----
+    const state = {
+      preset: "alpine",
+      shading: "pbr",
+      sunAzimuth: 42,
+      heightScale: 1.05,
+      waterEnabled: false,
+      waterLevel: 0.22,
+      contours: false,
+      previewRes: 512,
+      buildRes: 2048,
+      cam: { yaw: 0.68, pitch: 0.52, zoom: 1.25 },
+      nodes: [],
+      wires: [],
+      selectedNodeId: null,
+      inspectedNodeId: null,
+      inspectedPinIndex: 0,
+      nextId: 100
+    };
+
+    const GRID_N = 56;
+    let terrainCache = {
+      heights: new Float32Array(GRID_N * GRID_N),
+      flow: new Float32Array(GRID_N * GRID_N),
+      slope: new Float32Array(GRID_N * GRID_N),
+      inspectField: new Float32Array(GRID_N * GRID_N),
+      inspectIsColor: false,
+      biome: "alpine",
+      minVal: 0,
+      maxVal: 1
+    };
+
+    // ---- Presets ----
+    function loadPreset(name) {
+      state.preset = name;
+      state.nextId = 100;
+
+      if (name === "alpine") {
+        state.waterEnabled = false;
+        state.heightScale = 1.05;
+        state.nodes = [
+          { id: 1, type: "Mountain", category: "Primitive", x: 24, y: 24, inputs: [], outputs: [{ name: "Height", type: "height" }], params: { scale: 2.2, height: 1.0, ridge: 0.68, seed: 42 } },
+          { id: 2, type: "Ridged", category: "Primitive", x: 24, y: 155, inputs: [], outputs: [{ name: "Height", type: "height" }], params: { scale: 3.1, sharpness: 1.5, seed: 73 } },
+          { id: 3, type: "Combine", category: "Modifier", x: 215, y: 68, inputs: [{ name: "A", type: "height" }, { name: "B", type: "height" }], outputs: [{ name: "Out", type: "height" }], params: { mode: "Add", ratio: 0.42 } },
+          { id: 4, type: "Warp", category: "Modifier", x: 390, y: 68, inputs: [{ name: "In", type: "height" }], outputs: [{ name: "Out", type: "height" }], params: { strength: 0.14, frequency: 2.8 } },
+          { id: 5, type: "HydraulicErosion", category: "Erosion", x: 565, y: 45, inputs: [{ name: "Height", type: "height" }], outputs: [{ name: "Height", type: "height" }, { name: "Flow", type: "mask" }], params: { iterations: 56, downcut: 0.65, sediment: 0.45 } },
+          { id: 6, type: "SlopeMask", category: "Mask", x: 565, y: 185, inputs: [{ name: "Height", type: "height" }], outputs: [{ name: "Mask", type: "mask" }], params: { minAngle: 26, maxAngle: 70 } },
+          { id: 7, type: "ColorRamp", category: "Color", x: 765, y: 115, inputs: [{ name: "Height", type: "height" }], outputs: [{ name: "Color", type: "color" }], params: { biome: "alpine" } },
+          { id: 8, type: "Output", category: "Output", x: 955, y: 65, inputs: [{ name: "Height", type: "height" }, { name: "Color", type: "color" }, { name: "MaskR", type: "mask" }], outputs: [], params: {} }
+        ];
+        state.wires = [
+          { from: 1, fromPin: 0, to: 3, toPin: 0, type: "height" },
+          { from: 2, fromPin: 0, to: 3, toPin: 1, type: "height" },
+          { from: 3, fromPin: 0, to: 4, toPin: 0, type: "height" },
+          { from: 4, fromPin: 0, to: 5, toPin: 0, type: "height" },
+          { from: 5, fromPin: 0, to: 6, toPin: 0, type: "height" },
+          { from: 5, fromPin: 0, to: 7, toPin: 0, type: "height" },
+          { from: 5, fromPin: 0, to: 8, toPin: 0, type: "height" },
+          { from: 7, fromPin: 0, to: 8, toPin: 1, type: "color" },
+          { from: 6, fromPin: 0, to: 8, toPin: 2, type: "mask" }
+        ];
+        state.selectedNodeId = 5;
+        state.inspectedNodeId = 8;
+        state.inspectedPinIndex = 0;
+      } else if (name === "canyon") {
+        state.waterEnabled = true;
+        state.waterLevel = 0.16;
+        state.heightScale = 0.95;
+        state.nodes = [
+          { id: 1, type: "Perlin", category: "Primitive", x: 30, y: 75, inputs: [], outputs: [{ name: "Height", type: "height" }], params: { scale: 2.5, octaves: 5, persistence: 0.52, seed: 14 } },
+          { id: 2, type: "Terrace", category: "Modifier", x: 225, y: 75, inputs: [{ name: "In", type: "height" }], outputs: [{ name: "Out", type: "height" }], params: { steps: 10, sharpness: 0.78 } },
+          { id: 3, type: "Warp", category: "Modifier", x: 410, y: 75, inputs: [{ name: "In", type: "height" }], outputs: [{ name: "Out", type: "height" }], params: { strength: 0.22, frequency: 3.1 } },
+          { id: 4, type: "HydraulicErosion", category: "Erosion", x: 590, y: 55, inputs: [{ name: "Height", type: "height" }], outputs: [{ name: "Height", type: "height" }, { name: "Flow", type: "mask" }], params: { iterations: 64, downcut: 0.8, sediment: 0.5 } },
+          { id: 5, type: "ColorRamp", category: "Color", x: 775, y: 140, inputs: [{ name: "Height", type: "height" }], outputs: [{ name: "Color", type: "color" }], params: { biome: "desert" } },
+          { id: 6, type: "Output", category: "Output", x: 960, y: 65, inputs: [{ name: "Height", type: "height" }, { name: "Color", type: "color" }], outputs: [], params: {} }
+        ];
+        state.wires = [
+          { from: 1, fromPin: 0, to: 2, toPin: 0, type: "height" },
+          { from: 2, fromPin: 0, to: 3, toPin: 0, type: "height" },
+          { from: 3, fromPin: 0, to: 4, toPin: 0, type: "height" },
+          { from: 4, fromPin: 0, to: 5, toPin: 0, type: "height" },
+          { from: 4, fromPin: 0, to: 6, toPin: 0, type: "height" },
+          { from: 5, fromPin: 0, to: 6, toPin: 1, type: "color" }
+        ];
+        state.selectedNodeId = 2;
+        state.inspectedNodeId = 6;
+        state.inspectedPinIndex = 0;
+      } else {
+        state.waterEnabled = false;
+        state.heightScale = 1.0;
+        state.nodes = [
+          { id: 1, type: "Crater", category: "Primitive", x: 24, y: 28, inputs: [], outputs: [{ name: "Height", type: "height" }], params: { radius: 0.35, rimHeight: 0.78, floorDepth: 0.38, breakup: 0.5 } },
+          { id: 2, type: "Voronoi", category: "Primitive", x: 24, y: 168, inputs: [], outputs: [{ name: "Height", type: "height" }], params: { scale: 4.5, jitter: 0.88, seed: 29 } },
+          { id: 3, type: "Combine", category: "Modifier", x: 225, y: 78, inputs: [{ name: "A", type: "height" }, { name: "B", type: "height" }], outputs: [{ name: "Out", type: "height" }], params: { mode: "Add", ratio: 0.25 } },
+          { id: 4, type: "ThermalErosion", category: "Erosion", x: 420, y: 60, inputs: [{ name: "Height", type: "height" }], outputs: [{ name: "Height", type: "height" }, { name: "Talus", type: "mask" }], params: { talusAngle: 32, strength: 0.55 } },
+          { id: 5, type: "ColorRamp", category: "Color", x: 640, y: 145, inputs: [{ name: "Height", type: "height" }], outputs: [{ name: "Color", type: "color" }], params: { biome: "volcanic" } },
+          { id: 6, type: "Output", category: "Output", x: 855, y: 68, inputs: [{ name: "Height", type: "height" }, { name: "Color", type: "color" }, { name: "MaskR", type: "mask" }], outputs: [], params: {} }
+        ];
+        state.wires = [
+          { from: 1, fromPin: 0, to: 3, toPin: 0, type: "height" },
+          { from: 2, fromPin: 0, to: 3, toPin: 1, type: "height" },
+          { from: 3, fromPin: 0, to: 4, toPin: 0, type: "height" },
+          { from: 4, fromPin: 0, to: 5, toPin: 0, type: "height" },
+          { from: 4, fromPin: 0, to: 6, toPin: 0, type: "height" },
+          { from: 5, fromPin: 0, to: 6, toPin: 1, type: "color" },
+          { from: 4, fromPin: 1, to: 6, toPin: 2, type: "mask" }
+        ];
+        state.selectedNodeId = 1;
+        state.inspectedNodeId = 6;
+        state.inspectedPinIndex = 0;
+      }
+
+      document.getElementById("waterToggle").checked = state.waterEnabled;
+      document.getElementById("waterLevel").value = state.waterLevel;
+      document.getElementById("heightScale").value = state.heightScale;
+
+      updateToolbarHighlight();
+      renderGraph();
+      renderInspector();
+      recomputeAndRender();
+    }
+
+    // ---- Deterministic Procedural Math ----
+    function hash2(ix, iy, seed) {
+      let n = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(seed | 0, 1442695041);
+      n = (n ^ (n >>> 13)) * 1274126177;
+      return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+    }
+
+    function valueNoise(x, y, seed) {
+      const ix = Math.floor(x);
+      const iy = Math.floor(y);
+      const fx = x - ix;
+      const fy = y - iy;
+      const ux = fx * fx * (3 - 2 * fx);
+      const uy = fy * fy * (3 - 2 * fy);
+      const a = hash2(ix, iy, seed);
+      const b = hash2(ix + 1, iy, seed);
+      const c = hash2(ix, iy + 1, seed);
+      const d = hash2(ix + 1, iy + 1, seed);
+      return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+    }
+
+    function fbm(x, y, octaves, persistence, seed) {
+      let sum = 0;
+      let amp = 0.5;
+      let freq = 1;
+      let norm = 0;
+      for (let i = 0; i < octaves; i++) {
+        sum += valueNoise(x * freq, y * freq, seed + i * 17) * amp;
+        norm += amp;
+        amp *= persistence;
+        freq *= 2.03;
+      }
+      return sum / (norm || 1);
+    }
+
+    function ridgedNoise(x, y, octaves, sharpness, seed) {
+      let sum = 0;
+      let amp = 0.55;
+      let freq = 1;
+      let norm = 0;
+      for (let i = 0; i < octaves; i++) {
+        let v = valueNoise(x * freq, y * freq, seed + i * 31);
+        v = 1.0 - Math.abs(v * 2.0 - 1.0);
+        v = Math.pow(Math.max(0, v), sharpness);
+        sum += v * amp;
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.1;
+      }
+      return sum / (norm || 1);
+    }
+
+    function voronoi(x, y, jitter, seed) {
+      const ix = Math.floor(x);
+      const iy = Math.floor(y);
+      let d1 = 999;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const cx = ix + dx;
+          const cy = iy + dy;
+          const px = cx + 0.5 + (hash2(cx, cy, seed) - 0.5) * jitter;
+          const py = cy + 0.5 + (hash2(cx, cy, seed + 97) - 0.5) * jitter;
+          const dist = Math.hypot(x - px, y - py);
+          if (dist < d1) d1 = dist;
+        }
+      }
+      return Math.max(0, 1 - d1 * 1.1);
+    }
+
+    function evaluateTerrain() {
+      const t0 = performance.now();
+      const findNode = (t) => state.nodes.find((n) => n.type === t);
+
+      const mNode = findNode("Mountain");
+      const rNode = findNode("Ridged");
+      const pNode = findNode("Perlin");
+      const vNode = findNode("Voronoi");
+      const crNode = findNode("Crater");
+      const cNode = findNode("Combine");
+      const wNode = findNode("Warp");
+      const trNode = findNode("Terrace");
+      const hydNode = findNode("HydraulicErosion");
+      const thmNode = findNode("ThermalErosion");
+      const slNode = findNode("SlopeMask");
+      const colNode = findNode("ColorRamp");
+
+      terrainCache.biome = colNode ? colNode.params.biome : (state.preset === "canyon" ? "desert" : state.preset === "volcano" ? "volcanic" : "alpine");
+
+      const hArr = terrainCache.heights;
+      const flowArr = terrainCache.flow;
+      const slopeArr = terrainCache.slope;
+
+      for (let j = 0; j < GRID_N; j++) {
+        const ny = j / (GRID_N - 1);
+        for (let i = 0; i < GRID_N; i++) {
+          const nx = i / (GRID_N - 1);
+          const idx = j * GRID_N + i;
+
+          let wx = nx;
+          let wy = ny;
+          if (wNode) {
+            const wf = wNode.params.frequency;
+            const ws = wNode.params.strength;
+            wx += (fbm(nx * wf, ny * wf, 3, 0.5, 101) - 0.5) * ws;
+            wy += (fbm(nx * wf + 5.2, ny * wf + 1.7, 3, 0.5, 202) - 0.5) * ws;
+          }
+
+          let h = 0;
+          if (state.preset === "alpine") {
+            const mScale = mNode ? mNode.params.scale : 2.2;
+            const mRidge = mNode ? mNode.params.ridge : 0.68;
+            const mHeight = mNode ? mNode.params.height : 1.0;
+            const mSeed = mNode ? mNode.params.seed : 42;
+            const distCenter = Math.hypot(wx - 0.5, wy - 0.5);
+            const falloff = Math.max(0, 1 - distCenter * 1.45);
+            const baseM = (fbm(wx * mScale, wy * mScale, 4, 0.52, mSeed) * (1 - mRidge * 0.5) + ridgedNoise(wx * mScale, wy * mScale, 4, 1.5, mSeed + 9) * mRidge) * falloff * mHeight;
+
+            const rScale = rNode ? rNode.params.scale : 3.1;
+            const rSharp = rNode ? rNode.params.sharpness : 1.5;
+            const rSeed = rNode ? rNode.params.seed : 73;
+            const rVal = ridgedNoise(wx * rScale, wy * rScale, 4, rSharp, rSeed);
+
+            const ratio = cNode ? cNode.params.ratio : 0.42;
+            h = baseM * (1 - ratio * 0.4) + rVal * ratio * 0.65;
+          } else if (state.preset === "canyon") {
+            const pScale = pNode ? pNode.params.scale : 2.5;
+            const pOct = pNode ? pNode.params.octaves : 5;
+            const pPers = pNode ? pNode.params.persistence : 0.52;
+            const pSeed = pNode ? pNode.params.seed : 14;
+            let raw = fbm(wx * pScale, wy * pScale, pOct, pPers, pSeed);
+            // Carve diagonal canyon trough
+            const riverDist = Math.abs((wx - 0.5) * 0.8 + (wy - 0.5) * 0.6 + (fbm(wx * 2.4, wy * 2.4, 3, 0.5, 9) - 0.5) * 0.25);
+            const carve = Math.min(1, riverDist * 2.8);
+            h = raw * (0.25 + 0.75 * Math.pow(carve, 0.75));
+          } else {
+            const rad = crNode ? crNode.params.radius : 0.35;
+            const rimH = crNode ? crNode.params.rimHeight : 0.78;
+            const floorD = crNode ? crNode.params.floorDepth : 0.38;
+            const brk = crNode ? crNode.params.breakup : 0.5;
+            const d = Math.hypot(wx - 0.5, wy - 0.5);
+            const rim = Math.exp(-Math.pow((d - rad * 0.62) / 0.13, 2)) * rimH;
+            const bowl = d < rad * 0.62 ? (1 - d / (rad * 0.62)) * -floorD : 0;
+            const skirt = Math.max(0, 1 - d * 1.45) * 0.45;
+            const vScale = vNode ? vNode.params.scale : 4.5;
+            const vJitter = vNode ? vNode.params.jitter : 0.88;
+            const vSeed = vNode ? vNode.params.seed : 29;
+            const vVal = voronoi(wx * vScale, wy * vScale, vJitter, vSeed);
+            const ratio = cNode ? cNode.params.ratio : 0.25;
+            h = Math.max(0.02, skirt + rim + bowl + (fbm(wx * 5, wy * 5, 3, 0.5, 51) - 0.4) * brk * 0.28 + vVal * ratio * 0.22);
+          }
+
+          if (trNode) {
+            const steps = Math.max(2, trNode.params.steps);
+            const sharp = trNode.params.sharpness;
+            const scaled = h * steps;
+            const stepped = (Math.floor(scaled) + Math.pow(scaled - Math.floor(scaled), 1 + sharp * 3)) / steps;
+            h = h * (1 - sharp * 0.85) + stepped * (sharp * 0.85);
+          }
+
+          if (hydNode) {
+            const down = hydNode.params.downcut;
+            const itFactor = hydNode.params.iterations / 80;
+            const gully = Math.abs(fbm(wx * 9.5, wy * 9.5, 3, 0.55, 333) - 0.5) * 2.0;
+            const channel = Math.pow(Math.max(0, 1 - gully * 2.2), 2.0);
+            flowArr[idx] = Math.min(1, channel * (0.5 + down * 0.8) * (0.4 + h * 0.6));
+            h -= flowArr[idx] * down * 0.14 * itFactor;
+          } else {
+            flowArr[idx] = 0;
+          }
+
+          if (thmNode) {
+            const str = thmNode.params.strength;
+            h = h * (1 - str * 0.15) + 0.08 * str;
+          }
+
+          hArr[idx] = Math.max(0, Math.min(1.2, h));
+        }
+      }
+
+      // Compute slope mask
+      const minAng = slNode ? slNode.params.minAngle : 24;
+      const maxAng = slNode ? slNode.params.maxAngle : 68;
+      for (let j = 0; j < GRID_N; j++) {
+        for (let i = 0; i < GRID_N; i++) {
+          const iL = Math.max(0, i - 1);
+          const iR = Math.min(GRID_N - 1, i + 1);
+          const jD = Math.max(0, j - 1);
+          const jU = Math.min(GRID_N - 1, j + 1);
+          const dx = (hArr[j * GRID_N + iR] - hArr[j * GRID_N + iL]) * GRID_N * 0.5;
+          const dy = (hArr[jU * GRID_N + i] - hArr[jD * GRID_N + i]) * GRID_N * 0.5;
+          const deg = Math.atan(Math.hypot(dx, dy) * 0.22) * (180 / Math.PI);
+          const m = Math.max(0, Math.min(1, (deg - minAng) / Math.max(1, maxAng - minAng)));
+          slopeArr[j * GRID_N + i] = m;
+        }
+      }
+
+      // Determine what field is currently inspected
+      const inspNode = state.nodes.find((n) => n.id === state.inspectedNodeId);
+      let minV = Infinity;
+      let maxV = -Infinity;
+      terrainCache.inspectIsColor = false;
+
+      if (inspNode && inspNode.type === "ColorRamp") {
+        terrainCache.inspectIsColor = true;
+      }
+
+      for (let idx = 0; idx < GRID_N * GRID_N; idx++) {
+        let val = hArr[idx];
+        if (inspNode) {
+          if (inspNode.type === "SlopeMask") val = slopeArr[idx];
+          else if (inspNode.type === "HydraulicErosion" && state.inspectedPinIndex === 1) val = flowArr[idx];
+          else if (inspNode.type === "ThermalErosion" && state.inspectedPinIndex === 1) val = Math.min(1, slopeArr[idx] * 0.8);
+        }
+        terrainCache.inspectField[idx] = val;
+        if (val < minV) minV = val;
+        if (val > maxV) maxV = val;
+      }
+      terrainCache.minVal = minV;
+      terrainCache.maxVal = maxV;
+
+      const dt = (performance.now() - t0).toFixed(1);
+      const scaleSim = state.previewRes === 1024 ? 14.2 : state.previewRes === 512 ? 6.4 : 2.8;
+      document.getElementById("gpuTiming").textContent = `GPU ${(Number(dt) + scaleSim).toFixed(1)} ms`;
+    }
+
+    function sampleBiomeColor(t, biomeName) {
+      const stops = BIOMES[biomeName] || BIOMES.alpine;
+      const clamped = Math.max(0, Math.min(1, t));
+      for (let i = 0; i < stops.length - 1; i++) {
+        const [p0, c0] = stops[i];
+        const [p1, c1] = stops[i + 1];
+        if (clamped >= p0 && clamped <= p1) {
+          const u = (clamped - p0) / (p1 - p0 || 1);
+          return [
+            c0[0] + (c1[0] - c0[0]) * u,
+            c0[1] + (c1[1] - c0[1]) * u,
+            c0[2] + (c1[2] - c0[2]) * u
+          ];
+        }
+      }
+      return stops[stops.length - 1][1];
+    }
+
+    function heatmapColor(t) {
+      const v = Math.max(0, Math.min(1, t));
+      if (v < 0.35) {
+        const u = v / 0.35;
+        return [18 + u * 16, 26 + u * 145, 58 + u * 165];
+      } else if (v < 0.7) {
+        const u = (v - 0.35) / 0.35;
+        return [34 + u * 210, 171 + u * 15, 223 - u * 175];
+      } else {
+        const u = (v - 0.7) / 0.3;
+        return [244 + u * 11, 186 - u * 110, 48 + u * 90];
+      }
+    }
+
+    // ---- 3D Canvas Renderer ----
+    function render3D() {
+      const canvas = document.getElementById("viewport3d");
+      const rect = canvas.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(200, Math.floor(rect.width * dpr));
+      const h = Math.max(200, Math.floor(rect.height * dpr));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+
+      const ctx = canvas.getContext("2d");
+      const cs = getComputedStyle(document.documentElement);
+      const bgVar = cs.getPropertyValue("--background").trim() || "#11161d";
+      const isLight = document.documentElement.classList.contains("light");
+
+      // Sky gradient
+      const skyGrad = ctx.createLinearGradient(0, 0, 0, h);
+      if (isLight) {
+        skyGrad.addColorStop(0, "#cbd5e1");
+        skyGrad.addColorStop(1, "#e2e8f0");
+      } else {
+        skyGrad.addColorStop(0, "#0b111a");
+        skyGrad.addColorStop(0.65, "#17202e");
+        skyGrad.addColorStop(1, bgVar);
+      }
+      ctx.fillStyle = skyGrad;
+      ctx.fillRect(0, 0, w, h);
+
+      const cosY = Math.cos(state.cam.yaw);
+      const sinY = Math.sin(state.cam.yaw);
+      const cosP = Math.cos(state.cam.pitch);
+      const sinP = Math.sin(state.cam.pitch);
+      const fov = Math.min(w, h) * 0.78 * state.cam.zoom;
+
+      // Sun direction
+      const az = (state.sunAzimuth * Math.PI) / 180;
+      const sunEl = 0.58;
+      const sx = Math.cos(az) * Math.cos(sunEl);
+      const sy = Math.sin(sunEl);
+      const sz = Math.sin(az) * Math.cos(sunEl);
+
+      // Project vertices
+      const projX = new Float32Array(GRID_N * GRID_N);
+      const projY = new Float32Array(GRID_N * GRID_N);
+      const projZ = new Float32Array(GRID_N * GRID_N);
+
+      const inspNode = state.nodes.find((n) => n.id === state.inspectedNodeId);
+      const isMaskInspect = inspNode && (inspNode.type === "SlopeMask" || (inspNode.type === "HydraulicErosion" && state.inspectedPinIndex === 1) || (inspNode.type === "ThermalErosion" && state.inspectedPinIndex === 1));
+      const useMaskShader = state.shading === "mask" || isMaskInspect;
+
+      for (let j = 0; j < GRID_N; j++) {
+        const wz = (j / (GRID_N - 1) - 0.5) * 2.0;
+        for (let i = 0; i < GRID_N; i++) {
+          const wx = (i / (GRID_N - 1) - 0.5) * 2.0;
+          const idx = j * GRID_N + i;
+          const elev = terrainCache.heights[idx] * state.heightScale * 0.65 - 0.16;
+
+          const rx = wx * cosY - wz * sinY;
+          const rz = wx * sinY + wz * cosY;
+          const ry = elev * cosP - rz * sinP;
+          const dz = elev * sinP + rz * cosP + 3.1;
+
+          projX[idx] = w * 0.5 + (rx / dz) * fov;
+          projY[idx] = h * 0.54 - (ry / dz) * fov;
+          projZ[idx] = dz;
+        }
+      }
+
+      // Build quads & painter-sort back-to-front
+      const quads = [];
+      for (let j = 0; j < GRID_N - 1; j++) {
+        for (let i = 0; i < GRID_N - 1; i++) {
+          const i0 = j * GRID_N + i;
+          const i1 = i0 + 1;
+          const i2 = i0 + GRID_N + 1;
+          const i3 = i0 + GRID_N;
+          const depth = (projZ[i0] + projZ[i1] + projZ[i2] + projZ[i3]) * 0.25;
+          quads.push({ i0, i1, i2, i3, i, j, depth });
+        }
+      }
+      quads.sort((a, b) => b.depth - a.depth);
+
+      for (let q = 0; q < quads.length; q++) {
+        const { i0, i1, i2, i3, i, j, depth } = quads[q];
+        const h0 = terrainCache.heights[i0];
+        const hL = terrainCache.heights[j * GRID_N + Math.max(0, i - 1)];
+        const hR = terrainCache.heights[j * GRID_N + Math.min(GRID_N - 1, i + 1)];
+        const hD = terrainCache.heights[Math.max(0, j - 1) * GRID_N + i];
+        const hU = terrainCache.heights[Math.min(GRID_N - 1, j + 1) * GRID_N + i];
+
+        let nx = (hL - hR) * state.heightScale * 14.0;
+        let ny = 1.0;
+        let nz = (hD - hU) * state.heightScale * 14.0;
+        const nLen = Math.hypot(nx, ny, nz) || 1;
+        nx /= nLen; ny /= nLen; nz /= nLen;
+
+        const ndotl = Math.max(0.08, nx * sx + ny * sy + nz * sz);
+        const skyAmb = 0.22 + 0.16 * ny;
+
+        let r = 180, g = 180, b = 180;
+        if (state.shading === "normals") {
+          r = (nx * 0.5 + 0.5) * 255;
+          g = (nz * 0.5 + 0.5) * 255;
+          b = (ny * 0.5 + 0.5) * 255;
+        } else if (useMaskShader) {
+          const val = isMaskInspect ? terrainCache.inspectField[i0] : terrainCache.slope[i0];
+          const c = heatmapColor(val);
+          const lit = 0.45 + 0.65 * ndotl;
+          r = c[0] * lit;
+          g = c[1] * lit;
+          b = c[2] * lit;
+        } else if (state.shading === "clay") {
+          const lit = skyAmb + ndotl * 0.85;
+          r = 196 * lit;
+          g = 190 * lit;
+          b = 182 * lit;
+        } else {
+          // Lit PBR
+          const base = sampleBiomeColor(h0, terrainCache.biome);
+          const slopeSteep = Math.max(0, 1 - ny) * 2.2;
+          // Blend steep slopes toward rock tone
+          const rock = [115, 110, 104];
+          const mix = Math.min(0.75, slopeSteep);
+          const ar = base[0] * (1 - mix) + rock[0] * mix;
+          const ag = base[1] * (1 - mix) + rock[1] * mix;
+          const ab = base[2] * (1 - mix) + rock[2] * mix;
+          const lit = skyAmb + ndotl * 0.92;
+          const fog = Math.max(0, Math.min(0.32, (depth - 3.3) * 0.25));
+          const fogCol = isLight ? [218, 226, 236] : [23, 32, 46];
+          r = ar * lit * (1 - fog) + fogCol[0] * fog;
+          g = ag * lit * (1 - fog) + fogCol[1] * fog;
+          b = ab * lit * (1 - fog) + fogCol[2] * fog;
+        }
+
+        if (state.contours) {
+          const band = (h0 * 18) % 1;
+          if (band < 0.09) {
+            r *= 0.45;
+            g *= 0.45;
+            b *= 0.45;
+          }
+        }
+
+        ctx.fillStyle = `rgb(${Math.min(255, Math.max(0, r | 0))},${Math.min(255, Math.max(0, g | 0))},${Math.min(255, Math.max(0, b | 0))})`;
+        ctx.beginPath();
+        ctx.moveTo(projX[i0], projY[i0]);
+        ctx.lineTo(projX[i1], projY[i1]);
+        ctx.lineTo(projX[i2], projY[i2]);
+        ctx.lineTo(projX[i3], projY[i3]);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // Optional translucent water plane
+      if (state.waterEnabled) {
+        const wyPlane = state.waterLevel * state.heightScale * 0.65 - 0.16;
+        const corners = [
+          [-1, -1], [1, -1], [1, 1], [-1, 1]
+        ].map(([wx, wz]) => {
+          const rx = wx * cosY - wz * sinY;
+          const rz = wx * sinY + wz * cosY;
+          const ry = wyPlane * cosP - rz * sinP;
+          const dz = wyPlane * sinP + rz * cosP + 3.1;
+          return [w * 0.5 + (rx / dz) * fov, h * 0.54 - (ry / dz) * fov];
+        });
+        ctx.fillStyle = "rgba(32, 138, 196, 0.36)";
+        ctx.strokeStyle = "rgba(103, 210, 245, 0.7)";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(corners[0][0], corners[0][1]);
+        for (let k = 1; k < 4; k++) ctx.lineTo(corners[k][0], corners[k][1]);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
+    // ---- 2D Preview Thumbnail ----
+    function render2DPreview() {
+      const canvas = document.getElementById("preview2d");
+      const ctx = canvas.getContext("2d");
+      const img = ctx.createImageData(128, 128);
+      const data = img.data;
+
+      for (let y = 0; y < 128; y++) {
+        const gy = Math.min(GRID_N - 1, Math.floor((y / 128) * GRID_N));
+        for (let x = 0; x < 128; x++) {
+          const gx = Math.min(GRID_N - 1, Math.floor((x / 128) * GRID_N));
+          const val = terrainCache.inspectField[gy * GRID_N + gx];
+          const p = (y * 128 + x) * 4;
+          if (terrainCache.inspectIsColor) {
+            const c = sampleBiomeColor(val, terrainCache.biome);
+            data[p] = c[0] | 0;
+            data[p + 1] = c[1] | 0;
+            data[p + 2] = c[2] | 0;
+          } else {
+            const g = Math.min(255, Math.max(0, (val * 255) | 0));
+            data[p] = g;
+            data[p + 1] = g;
+            data[p + 2] = g;
+          }
+          data[p + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+
+      document.getElementById("statMin").textContent = terrainCache.minVal.toFixed(3);
+      document.getElementById("statMax").textContent = terrainCache.maxVal.toFixed(3);
+    }
+
+    // ---- Node Graph Rendering & Dragging ----
+    function renderGraph() {
+      const nodeLayer = document.getElementById("nodeLayer");
+      nodeLayer.innerHTML = "";
+
+      state.nodes.forEach((node) => {
+        const isSelected = node.id === state.selectedNodeId;
+        const isInspected = node.id === state.inspectedNodeId;
+        const headerColor = CATEGORY_COLORS[node.category] || "#475569";
+
+        const card = document.createElement("div");
+        card.dataset.nodeId = node.id;
+        card.style.left = `${node.x}px`;
+        card.style.top = `${node.y}px`;
+        card.className = `node-card absolute w-40 rounded-md bg-[var(--card)] border ${isSelected ? "border-[var(--primary)] ring-2 ring-[var(--primary)]/35" : "border-[var(--border)]"} shadow-md overflow-hidden`;
+
+        // Header
+        const header = document.createElement("div");
+        header.style.backgroundColor = headerColor;
+        header.className = "px-2.5 py-1 flex items-center justify-between text-white font-medium cursor-move";
+        header.innerHTML = `
+          <span class="truncate text-xs">${node.type}</span>
+          <button class="eye-btn px-1 rounded text-xs ${isInspected ? "bg-black/45 text-white" : "bg-black/20 text-white/80 hover:text-white"} cursor-pointer" title="Pin 3D preview to this node">${isInspected ? "Eye*" : "Eye"}</button>
+        `;
+
+        header.querySelector(".eye-btn").addEventListener("click", (e) => {
+          e.stopPropagation();
+          state.inspectedNodeId = node.id;
+          state.inspectedPinIndex = 0;
+          updateInspectBadge();
+          renderGraph();
+          recomputeAndRender();
+        });
+
+        // Dragging on header
+        header.addEventListener("pointerdown", (e) => {
+          if (e.target.closest(".eye-btn")) return;
+          e.stopPropagation();
+          state.selectedNodeId = node.id;
+          renderInspector();
+          highlightSelectedNode();
+
+          const startX = e.clientX;
+          const startY = e.clientY;
+          const origX = node.x;
+          const origY = node.y;
+          header.setPointerCapture(e.pointerId);
+
+          const onMove = (ev) => {
+            node.x = Math.max(8, origX + (ev.clientX - startX));
+            node.y = Math.max(8, origY + (ev.clientY - startY));
+            card.style.left = `${node.x}px`;
+            card.style.top = `${node.y}px`;
+            renderWires();
+          };
+          const onUp = () => {
+            header.removeEventListener("pointermove", onMove);
+            header.removeEventListener("pointerup", onUp);
+          };
+          header.addEventListener("pointermove", onMove);
+          header.addEventListener("pointerup", onUp);
+        });
+
+        card.addEventListener("click", () => {
+          state.selectedNodeId = node.id;
+          renderInspector();
+          highlightSelectedNode();
+        });
+
+        // Pins Body
+        const body = document.createElement("div");
+        body.className = "px-2 py-2 flex justify-between gap-2 text-xs";
+
+        const inCol = document.createElement("div");
+        inCol.className = "space-y-1.5";
+        node.inputs.forEach((pin, idx) => {
+          const row = document.createElement("div");
+          row.className = "flex items-center gap-1.5 text-[var(--muted-foreground)]";
+          row.innerHTML = `<span data-pin-in="${node.id}-${idx}" class="pin-dot" style="background:${SOCKET_COLORS[pin.type]}"></span><span>${pin.name}</span>`;
+          inCol.appendChild(row);
+        });
+
+        const outCol = document.createElement("div");
+        outCol.className = "space-y-1.5 ml-auto text-right";
+        node.outputs.forEach((pin, idx) => {
+          const row = document.createElement("div");
+          const activePin = isInspected && state.inspectedPinIndex === idx;
+          row.className = `flex items-center justify-end gap-1.5 cursor-pointer ${activePin ? "text-[var(--foreground)] font-medium" : "text-[var(--muted-foreground)]"}`;
+          row.innerHTML = `<span>${pin.name}</span><span data-pin-out="${node.id}-${idx}" class="pin-dot" style="background:${SOCKET_COLORS[pin.type]}"></span>`;
+          row.addEventListener("click", (e) => {
+            e.stopPropagation();
+            state.selectedNodeId = node.id;
+            state.inspectedNodeId = node.id;
+            state.inspectedPinIndex = idx;
+            updateInspectBadge();
+            renderGraph();
+            renderInspector();
+            recomputeAndRender();
+          });
+          outCol.appendChild(row);
+        });
+
+        body.appendChild(inCol);
+        body.appendChild(outCol);
+        card.appendChild(header);
+        card.appendChild(body);
+        nodeLayer.appendChild(card);
+      });
+
+      requestAnimationFrame(renderWires);
+    }
+
+    function highlightSelectedNode() {
+      document.querySelectorAll(".node-card").forEach((el) => {
+        const id = Number(el.dataset.nodeId);
+        if (id === state.selectedNodeId) {
+          el.classList.remove("border-[var(--border)]");
+          el.classList.add("border-[var(--primary)]", "ring-2", "ring-[var(--primary)]/35");
+        } else {
+          el.classList.remove("border-[var(--primary)]", "ring-2", "ring-[var(--primary)]/35");
+          el.classList.add("border-[var(--border)]");
+        }
+      });
+    }
+
+    function renderWires() {
+      const svg = document.getElementById("wireLayer");
+      const stageRect = document.getElementById("graphStage").getBoundingClientRect();
+      svg.setAttribute("width", Math.max(1000, stageRect.width));
+      svg.setAttribute("height", Math.max(320, stageRect.height));
+      svg.innerHTML = "";
+
+      state.wires.forEach((wire) => {
+        const fromEl = document.querySelector(`[data-pin-out="${wire.from}-${wire.fromPin}"]`);
+        const toEl = document.querySelector(`[data-pin-in="${wire.to}-${wire.toPin}"]`);
+        if (!fromEl || !toEl) return;
+
+        const fr = fromEl.getBoundingClientRect();
+        const tr = toEl.getBoundingClientRect();
+        const x1 = fr.left - stageRect.left + fr.width * 0.5;
+        const y1 = fr.top - stageRect.top + fr.height * 0.5;
+        const x2 = tr.left - stageRect.left + tr.width * 0.5;
+        const y2 = tr.top - stageRect.top + tr.height * 0.5;
+        const dx = Math.max(36, Math.abs(x2 - x1) * 0.5);
+
+        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        path.setAttribute("d", `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`);
+        path.setAttribute("fill", "none");
+        path.setAttribute("stroke", SOCKET_COLORS[wire.type] || "#94a3b8");
+        path.setAttribute("stroke-width", "2.2");
+        path.setAttribute("opacity", "0.88");
+        svg.appendChild(path);
+      });
+    }
+
+    // ---- Inspector ----
+    function renderInspector() {
+      const node = state.nodes.find((n) => n.id === state.selectedNodeId);
+      const titleEl = document.getElementById("inspectorTitle");
+      const catEl = document.getElementById("inspectorCategory");
+      const paramsEl = document.getElementById("inspectorParams");
+      const rampEl = document.getElementById("colorRampEditor");
+      const seedBtn = document.getElementById("randomizeSeedBtn");
+
+      if (!node) return;
+      titleEl.textContent = node.type;
+      catEl.textContent = node.category;
+      paramsEl.innerHTML = "";
+      rampEl.classList.add("hidden");
+      seedBtn.classList.toggle("hidden", node.params.seed === undefined);
+
+      const entries = Object.entries(node.params);
+      if (entries.length === 0) {
+        paramsEl.innerHTML = `<div class="text-[var(--muted-foreground)]">Final graph output node. Connects Height, Color, and optional RGBA Splat masks for game export.</div>`;
+      }
+
+      entries.forEach(([key, val]) => {
+        if (key === "biome") {
+          rampEl.classList.remove("hidden");
+          updateRampBar(val);
+          return;
+        }
+        if (key === "mode") {
+          const wrap = document.createElement("label");
+          wrap.className = "block space-y-1";
+          wrap.innerHTML = `<span class="text-[var(--muted-foreground)] block capitalize">${key}</span>`;
+          const sel = document.createElement("select");
+          sel.className = "w-full bg-[var(--card)] border border-[var(--border)] rounded px-2 py-1 text-xs";
+          ["Add", "Subtract", "Multiply", "Max", "Blend"].forEach((opt) => {
+            const o = document.createElement("option");
+            o.value = opt;
+            o.textContent = opt;
+            if (opt === val) o.selected = true;
+            sel.appendChild(o);
+          });
+          sel.addEventListener("change", () => {
+            node.params[key] = sel.value;
+            recomputeAndRender();
+          });
+          wrap.appendChild(sel);
+          paramsEl.appendChild(wrap);
+          return;
+        }
+
+        const ranges = {
+          scale: [1.0, 8.0, 0.1],
+          height: [0.3, 1.5, 0.05],
+          ridge: [0.0, 1.0, 0.02],
+          octaves: [1, 8, 1],
+          persistence: [0.2, 0.85, 0.02],
+          sharpness: [0.1, 2.5, 0.05],
+          jitter: [0.0, 1.0, 0.02],
+          radius: [0.15, 0.6, 0.02],
+          rimHeight: [0.2, 1.2, 0.02],
+          floorDepth: [0.05, 0.7, 0.02],
+          breakup: [0.0, 1.0, 0.02],
+          ratio: [0.0, 1.0, 0.02],
+          strength: [0.0, 0.6, 0.02],
+          frequency: [1.0, 6.0, 0.1],
+          steps: [3, 20, 1],
+          iterations: [8, 96, 4],
+          downcut: [0.1, 1.0, 0.02],
+          sediment: [0.1, 1.0, 0.02],
+          talusAngle: [15, 60, 1],
+          minAngle: [0, 55, 1],
+          maxAngle: [25, 89, 1],
+          seed: [1, 999, 1]
+        };
+        const [min, max, step] = ranges[key] || [0, 1, 0.05];
+
+        const row = document.createElement("div");
+        row.className = "space-y-1";
+        row.innerHTML = `
+          <div class="flex justify-between">
+            <span class="text-[var(--muted-foreground)]">${key}</span>
+            <span class="font-mono tabular-nums text-[var(--foreground)]">${val}</span>
+          </div>
+          <input type="range" min="${min}" max="${max}" step="${step}" value="${val}" class="w-full accent-[var(--primary)]" />
+        `;
+        const input = row.querySelector("input");
+        const readout = row.querySelector("span.font-mono");
+        input.addEventListener("input", () => {
+          node.params[key] = Number(input.value);
+          readout.textContent = input.value;
+          recomputeAndRender();
+        });
+        paramsEl.appendChild(row);
+      });
+    }
+
+    function updateRampBar(biomeName) {
+      const stops = BIOMES[biomeName] || BIOMES.alpine;
+      const cssStops = stops.map(([pos, rgb]) => `rgb(${rgb[0]},${rgb[1]},${rgb[2]}) ${(pos * 100).toFixed(0)}%`).join(", ");
+      document.getElementById("rampBar").style.background = `linear-gradient(90deg, ${cssStops})`;
+    }
+
+    function updateInspectBadge() {
+      const node = state.nodes.find((n) => n.id === state.inspectedNodeId);
+      if (!node) return;
+      const pinName = node.outputs[state.inspectedPinIndex]?.name;
+      const suffix = pinName && node.outputs.length > 1 ? `.${pinName}` : "";
+      document.getElementById("inspectingBadge").textContent = `Inspecting: ${node.type}${suffix}`;
+      document.getElementById("previewSourceLabel").textContent = `${node.type}${suffix}`;
+    }
+
+    function updateToolbarHighlight() {
+      document.querySelectorAll(".preset-btn").forEach((btn) => {
+        const active = btn.dataset.preset === state.preset;
+        btn.className = `preset-btn px-2.5 py-1 rounded border cursor-pointer ${active ? "bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-medium" : "bg-[var(--card)] text-[var(--foreground)] border-[var(--border)] hover:bg-[var(--secondary)]"}`;
+      });
+      document.querySelectorAll(".shade-btn").forEach((btn) => {
+        const active = btn.dataset.shade === state.shading;
+        btn.className = `shade-btn px-2 py-1 cursor-pointer ${btn.dataset.shade !== "pbr" ? "border-l border-[var(--border)]" : ""} ${active ? "bg-[var(--primary)] text-[var(--primary-foreground)] font-medium" : "bg-[var(--card)] text-[var(--foreground)] hover:bg-[var(--secondary)]"}`;
+      });
+    }
+
+    function recomputeAndRender() {
+      evaluateTerrain();
+      render3D();
+      render2DPreview();
+      updateInspectBadge();
+    }
+
+    // ---- Quick-Add Search Palette ----
+    function toggleQuickAdd(show) {
+      const popup = document.getElementById("quickAddPopup");
+      const input = document.getElementById("quickAddInput");
+      if (show === undefined) show = popup.classList.contains("hidden");
+      popup.classList.toggle("hidden", !show);
+      if (show) {
+        input.value = "";
+        renderQuickAddList("");
+        input.focus();
+      }
+    }
+
+    function renderQuickAddList(query) {
+      const q = query.trim().toLowerCase();
+      const list = document.getElementById("quickAddList");
+      list.innerHTML = "";
+      const matches = QUICK_ADD_CATALOG.filter((item) =>
+        !q || item.type.toLowerCase().includes(q) || item.code === q || item.category.toLowerCase().includes(q)
+      );
+
+      matches.forEach((item) => {
+        const btn = document.createElement("button");
+        btn.className = "w-full px-3 py-2 flex items-center justify-between text-left hover:bg-[var(--secondary)] cursor-pointer";
+        btn.innerHTML = `
+          <div>
+            <div class="font-medium text-[var(--foreground)]">${item.type}</div>
+            <div class="text-[var(--muted-foreground)]">${item.category}</div>
+          </div>
+          <span class="px-1.5 py-0.5 rounded bg-[var(--background)] border border-[var(--border)] font-mono text-[var(--muted-foreground)]">${item.code}</span>
+        `;
+        btn.addEventListener("click", () => {
+          const id = state.nextId++;
+          state.nodes.push({
+            id,
+            type: item.type,
+            category: item.category,
+            x: 180 + ((state.nodes.length * 37) % 420),
+            y: 50 + ((state.nodes.length * 29) % 150),
+            inputs: JSON.parse(JSON.stringify(item.inputs)),
+            outputs: JSON.parse(JSON.stringify(item.outputs)),
+            params: JSON.parse(JSON.stringify(item.params))
+          });
+          state.selectedNodeId = id;
+          toggleQuickAdd(false);
+          renderGraph();
+          renderInspector();
+        });
+        list.appendChild(btn);
+      });
+    }
+
+    // ---- Event Wiring ----
+    function initEvents() {
+      document.querySelectorAll(".preset-btn").forEach((btn) => {
+        btn.addEventListener("click", () => loadPreset(btn.dataset.preset));
+      });
+
+      document.querySelectorAll(".shade-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.shading = btn.dataset.shade;
+          updateToolbarHighlight();
+          render3D();
+        });
+      });
+
+      document.getElementById("sunAzimuth").addEventListener("input", (e) => {
+        state.sunAzimuth = Number(e.target.value);
+        render3D();
+      });
+      document.getElementById("heightScale").addEventListener("input", (e) => {
+        state.heightScale = Number(e.target.value);
+        render3D();
+      });
+      document.getElementById("waterToggle").addEventListener("change", (e) => {
+        state.waterEnabled = e.target.checked;
+        render3D();
+      });
+      document.getElementById("waterLevel").addEventListener("input", (e) => {
+        state.waterLevel = Number(e.target.value);
+        if (!state.waterEnabled) {
+          state.waterEnabled = true;
+          document.getElementById("waterToggle").checked = true;
+        }
+        render3D();
+      });
+      document.getElementById("contoursToggle").addEventListener("change", (e) => {
+        state.contours = e.target.checked;
+        render3D();
+      });
+
+      document.getElementById("previewRes").addEventListener("change", (e) => {
+        state.previewRes = Number(e.target.value);
+        recomputeAndRender();
+      });
+      document.getElementById("buildRes").addEventListener("change", (e) => {
+        state.buildRes = Number(e.target.value);
+        document.getElementById("expRes").value = String(state.buildRes);
+      });
+
+      const resetCam = () => {
+        state.cam = { yaw: 0.68, pitch: 0.52, zoom: 1.25 };
+        render3D();
+      };
+      document.getElementById("resetCamBtn").addEventListener("click", resetCam);
+
+      // 3D Orbit + Wheel Zoom
+      const vp = document.getElementById("viewport3d");
+      let dragging = false;
+      let lastX = 0, lastY = 0;
+      vp.addEventListener("pointerdown", (e) => {
+        dragging = true;
+        lastX = e.clientX;
+        lastY = e.clientY;
+        vp.setPointerCapture(e.pointerId);
+      });
+      vp.addEventListener("pointermove", (e) => {
+        if (!dragging) return;
+        state.cam.yaw += (e.clientX - lastX) * 0.008;
+        state.cam.pitch = Math.max(0.15, Math.min(1.25, state.cam.pitch + (e.clientY - lastY) * 0.007));
+        lastX = e.clientX;
+        lastY = e.clientY;
+        render3D();
+      });
+      vp.addEventListener("pointerup", () => { dragging = false; });
+      vp.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        state.cam.zoom = Math.max(0.65, Math.min(2.4, state.cam.zoom - e.deltaY * 0.001));
+        render3D();
+      }, { passive: false });
+
+      // Inspector controls
+      document.getElementById("inspectSelectedBtn").addEventListener("click", () => {
+        state.inspectedNodeId = state.selectedNodeId;
+        state.inspectedPinIndex = 0;
+        renderGraph();
+        recomputeAndRender();
+      });
+      document.getElementById("randomizeSeedBtn").addEventListener("click", () => {
+        const node = state.nodes.find((n) => n.id === state.selectedNodeId);
+        if (node && node.params.seed !== undefined) {
+          node.params.seed = Math.floor(Math.random() * 990) + 1;
+          renderInspector();
+          recomputeAndRender();
+        }
+      });
+      document.querySelectorAll(".biome-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const node = state.nodes.find((n) => n.id === state.selectedNodeId);
+          if (node && node.type === "ColorRamp") {
+            node.params.biome = btn.dataset.biome;
+            updateRampBar(node.params.biome);
+            recomputeAndRender();
+          }
+        });
+      });
+
+      // Graph actions & keyboard shortcuts
+      document.getElementById("pinOutputBtn").addEventListener("click", () => {
+        const out = state.nodes.find((n) => n.type === "Output");
+        if (out) {
+          state.inspectedNodeId = out.id;
+          state.inspectedPinIndex = 0;
+          renderGraph();
+          recomputeAndRender();
+        }
+      });
+      document.getElementById("addNodeBtn").addEventListener("click", () => toggleQuickAdd());
+      document.getElementById("quickAddInput").addEventListener("input", (e) => renderQuickAddList(e.target.value));
+
+      window.addEventListener("keydown", (e) => {
+        if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") {
+          if (e.key === "Escape") toggleQuickAdd(false);
+          return;
+        }
+        if (e.code === "Space") {
+          e.preventDefault();
+          toggleQuickAdd(true);
+        } else if (e.key === "f" || e.key === "F") {
+          resetCam();
+        } else if (e.key === "Escape") {
+          toggleQuickAdd(false);
+          document.getElementById("exportModal").classList.add("hidden");
+        }
+      });
+
+      // Export dialog
+      const modal = document.getElementById("exportModal");
+      document.getElementById("openExportBtn").addEventListener("click", () => {
+        document.getElementById("exportToast").classList.add("hidden");
+        modal.classList.remove("hidden");
+      });
+      document.getElementById("closeExportBtn").addEventListener("click", () => modal.classList.add("hidden"));
+      document.getElementById("cancelExportBtn").addEventListener("click", () => modal.classList.add("hidden"));
+      document.getElementById("runExportBtn").addEventListener("click", () => {
+        const files = [...document.querySelectorAll(".exp-file:checked")].map((el) => el.value);
+        const res = document.getElementById("expRes").value;
+        const conv = document.getElementById("expNormalConv").value;
+        const lod = document.getElementById("expMeshLod").value;
+        const toast = document.getElementById("exportToast");
+        toast.innerHTML = `<div class="font-medium">Ready to export ${files.length} asset group(s) at ${res}×${res} (${conv}, mesh LOD ${lod}×${lod}):</div><div class="font-mono text-xs text-[var(--muted-foreground)]">${files.join(" · ")} · metadata.json</div>`;
+        toast.classList.remove("hidden");
+      });
+
+      window.addEventListener("resize", () => {
+        render3D();
+        renderWires();
+      });
+      window.addEventListener("themechange", () => {
+        render3D();
+        renderWires();
+      });
+    }
+
+    initEvents();
+    loadPreset("alpine");
+  </script>
+</body>
+</html>

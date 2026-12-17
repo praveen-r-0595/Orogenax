@@ -1,0 +1,15 @@
+# Rust build output
+/target/
+
+# Local editor and IDE state
+.idea/
+.vscode/
+*.code-workspace
+
+# Operating-system metadata
+.DS_Store
+Thumbs.db
+
+# Local logs and crash dumps
+*.log
+*.dmp

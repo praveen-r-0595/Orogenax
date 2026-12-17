@@ -1,0 +1,18 @@
+[package]
+name = "matgen"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "clipboard"] }
+egui_dock = { version = "0.22.0", features = ["serde"] }
+egui_flex = "0.9.0"
+egui-snarl = { version = "0.13.0", features = ["serde"] }
+wgpu = "30.0"
+glam = "0.34"
+bytemuck = { version = "1.25", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
+rfd = "0.18"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+pollster = "1.0"

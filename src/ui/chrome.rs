@@ -1,0 +1,602 @@
+use eframe::egui::{
+    self, pos2, Align, Color32, CornerRadius, Margin, ResizeDirection, Sense, Stroke, Vec2,
+    ViewportCommand,
+};
+
+use crate::app::StudioTab;
+use crate::graph::presets::PresetKind;
+use crate::ui::theme::{self, ThemeMode};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChromeAction {
+    OpenGraph,
+    SaveGraph,
+    LoadMacro,
+    OpenExport,
+    Exit,
+    Undo,
+    Redo,
+    GroupSelected,
+    DeleteSelected,
+    QuickAddNode,
+    NewSheet,
+    PinOutput,
+    ClearCache,
+    LoadPreset(PresetKind),
+    SetTheme(ThemeMode),
+    ToggleTab(StudioTab),
+    ResetLayout,
+    ResetCamera,
+    SetPreviewRes(u32),
+    SetBuildRes(u32),
+}
+
+pub struct ChromeState<'a> {
+    pub doc_title: &'a str,
+    pub theme_mode: ThemeMode,
+    pub active_preset: Option<PresetKind>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub can_group: bool,
+    pub node_count: usize,
+    pub wire_count: usize,
+    pub selected_count: usize,
+    pub sheet_name: &'a str,
+    pub inspected_label: &'a str,
+    pub preview_res: u32,
+    pub build_res: u32,
+    pub eval_ms: f32,
+    pub status_msg: Option<&'a str>,
+    pub open_tabs: [bool; 5],
+}
+
+fn draw_mountain_mark(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let w = rect.width();
+    let h = rect.height();
+    let left = pos2(rect.left() + w * 0.08, rect.bottom() - h * 0.14);
+    let peak_main = pos2(rect.left() + w * 0.42, rect.top() + h * 0.14);
+    let mid_valley = pos2(rect.left() + w * 0.60, rect.bottom() - h * 0.42);
+    let peak_sub = pos2(rect.left() + w * 0.74, rect.top() + h * 0.34);
+    let right = pos2(rect.right() - w * 0.08, rect.bottom() - h * 0.14);
+
+    let stroke = Stroke::new(1.6, color);
+    painter.line_segment([left, peak_main], stroke);
+    painter.line_segment([peak_main, mid_valley], stroke);
+    painter.line_segment([mid_valley, peak_sub], stroke);
+    painter.line_segment([peak_sub, right], stroke);
+    painter.line_segment([left, right], Stroke::new(1.1, color.gamma_multiply(0.7)));
+}
+
+#[derive(Clone, Copy)]
+enum CaptionKind {
+    Minimize,
+    Maximize(bool),
+    Close,
+}
+
+fn draw_caption_button(
+    ui: &mut egui::Ui,
+    kind: CaptionKind,
+    p: &theme::StudioPalette,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(38.0, 32.0), Sense::click());
+    let hovered = resp.hovered();
+
+    let (bg, fg) = match kind {
+        CaptionKind::Close if hovered => (p.danger_hover, Color32::WHITE),
+        _ if hovered => (p.bg_hover, p.text_primary),
+        _ => (Color32::TRANSPARENT, p.text_muted),
+    };
+
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
+    }
+
+    let c = rect.center();
+    let stroke = Stroke::new(1.3, fg);
+    match kind {
+        CaptionKind::Minimize => {
+            ui.painter()
+                .line_segment([pos2(c.x - 5.0, c.y + 0.5), pos2(c.x + 5.0, c.y + 0.5)], stroke);
+        }
+        CaptionKind::Maximize(true) => {
+            let back = egui::Rect::from_center_size(pos2(c.x + 1.5, c.y - 1.5), Vec2::splat(7.5));
+            let front = egui::Rect::from_center_size(pos2(c.x - 1.5, c.y + 1.5), Vec2::splat(7.5));
+            ui.painter()
+                .rect_stroke(back, CornerRadius::ZERO, stroke, egui::StrokeKind::Middle);
+            ui.painter().rect_filled(front, CornerRadius::ZERO, if hovered { bg } else { p.bg_chrome });
+            ui.painter()
+                .rect_stroke(front, CornerRadius::ZERO, stroke, egui::StrokeKind::Middle);
+        }
+        CaptionKind::Maximize(false) => {
+            let box_rect = egui::Rect::from_center_size(c, Vec2::splat(9.0));
+            ui.painter()
+                .rect_stroke(box_rect, CornerRadius::ZERO, stroke, egui::StrokeKind::Middle);
+        }
+        CaptionKind::Close => {
+            ui.painter()
+                .line_segment([pos2(c.x - 4.5, c.y - 4.5), pos2(c.x + 4.5, c.y + 4.5)], stroke);
+            ui.painter()
+                .line_segment([pos2(c.x + 4.5, c.y - 4.5), pos2(c.x - 4.5, c.y + 4.5)], stroke);
+        }
+    }
+
+    resp
+}
+
+pub fn show_title_bar(
+    ui: &mut egui::Ui,
+    state: &ChromeState<'_>,
+    actions: &mut Vec<ChromeAction>,
+) -> egui::Response {
+    let p = theme::palette(state.theme_mode);
+    let is_max = ui
+        .ctx()
+        .input(|i| i.viewport().maximized.unwrap_or(false));
+
+    let panel_resp = egui::Panel::top("matgen-title-bar")
+        .exact_size(32.0)
+        .frame(egui::Frame::NONE.fill(p.bg_chrome).inner_margin(Margin::ZERO))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let bar_rect = ui.max_rect();
+
+            ui.horizontal_centered(|ui| {
+                ui.add_space(10.0);
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                draw_mountain_mark(ui.painter(), icon_rect, p.text_primary);
+                ui.add_space(7.0);
+                ui.label(
+                    egui::RichText::new("MatGen")
+                        .strong()
+                        .size(13.0)
+                        .color(p.text_primary),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(format!("— {}", state.doc_title))
+                        .size(12.0)
+                        .color(p.text_muted),
+                );
+
+                // Reserve exact right controls first by drawing right-to-left in remaining space
+                let rem_w = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    Vec2::new(rem_w.max(0.0), 32.0),
+                    egui::Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        if draw_caption_button(ui, CaptionKind::Close, &p)
+                            .on_hover_text("Close")
+                            .clicked()
+                        {
+                            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                        }
+                        if draw_caption_button(ui, CaptionKind::Maximize(is_max), &p)
+                            .on_hover_text(if is_max { "Restore" } else { "Maximize" })
+                            .clicked()
+                        {
+                            ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+                        }
+                        if draw_caption_button(ui, CaptionKind::Minimize, &p)
+                            .on_hover_text("Minimize")
+                            .clicked()
+                        {
+                            ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+                        }
+
+                        ui.add_space(8.0);
+                        let toggle_label = match state.theme_mode {
+                            ThemeMode::Dark => "Theme: Dark",
+                            ThemeMode::Light => "Theme: Light",
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(toggle_label)
+                                        .size(11.0)
+                                        .color(p.text_primary),
+                                )
+                                .fill(p.bg_elevated)
+                                .stroke(Stroke::new(1.0, p.border_subtle))
+                                .corner_radius(CornerRadius::same(12)),
+                            )
+                            .on_hover_text("Switch between Dark and Light studio themes")
+                            .clicked()
+                        {
+                            actions.push(ChromeAction::SetTheme(state.theme_mode.toggle()));
+                        }
+
+                        // Remaining drag area between app title and controls
+                        let drag_w = ui.available_width().max(0.0);
+                        let (_drag_rect, drag_resp) =
+                            ui.allocate_exact_size(Vec2::new(drag_w, 32.0), Sense::click_and_drag());
+                        if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+                        }
+                        if drag_resp.double_clicked() {
+                            ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+                        }
+                    },
+                );
+            });
+
+            ui.painter().hline(
+                bar_rect.x_range(),
+                bar_rect.bottom(),
+                Stroke::new(1.0, p.border_subtle),
+            );
+        });
+
+    panel_resp.response
+}
+
+pub fn show_menu_bar(
+    ui: &mut egui::Ui,
+    state: &ChromeState<'_>,
+    actions: &mut Vec<ChromeAction>,
+) -> egui::Response {
+    let p = theme::palette(state.theme_mode);
+    let panel_resp = egui::Panel::top("matgen-menu-bar")
+        .exact_size(28.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(p.bg_menu)
+                .inner_margin(Margin::symmetric(8, 2)),
+        )
+        .show(ui, |ui| {
+            let bar_rect = ui.max_rect();
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("Open Graph...  (Ctrl+O)").clicked() {
+                        actions.push(ChromeAction::OpenGraph);
+                        ui.close();
+                    }
+                    if ui.button("Save Graph...  (Ctrl+S)").clicked() {
+                        actions.push(ChromeAction::SaveGraph);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Load Macro...").clicked() {
+                        actions.push(ChromeAction::LoadMacro);
+                        ui.close();
+                    }
+                    if ui.button("Export Game Pack...").clicked() {
+                        actions.push(ChromeAction::OpenExport);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Exit").clicked() {
+                        actions.push(ChromeAction::Exit);
+                        ui.close();
+                    }
+                });
+
+                ui.menu_button("Edit", |ui| {
+                    if ui
+                        .add_enabled(state.can_undo, egui::Button::new("Undo  (Ctrl+Z)"))
+                        .clicked()
+                    {
+                        actions.push(ChromeAction::Undo);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(state.can_redo, egui::Button::new("Redo  (Ctrl+Y)"))
+                        .clicked()
+                    {
+                        actions.push(ChromeAction::Redo);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            state.can_group,
+                            egui::Button::new("Group Selected  (Ctrl+G)"),
+                        )
+                        .clicked()
+                    {
+                        actions.push(ChromeAction::GroupSelected);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            state.selected_count > 0,
+                            egui::Button::new("Delete Selected  (Del)"),
+                        )
+                        .clicked()
+                    {
+                        actions.push(ChromeAction::DeleteSelected);
+                        ui.close();
+                    }
+                });
+
+                ui.menu_button("Graph", |ui| {
+                    if ui.button("Quick Add Node  (Space)").clicked() {
+                        actions.push(ChromeAction::QuickAddNode);
+                        ui.close();
+                    }
+                    if ui.button("New Sheet").clicked() {
+                        actions.push(ChromeAction::NewSheet);
+                        ui.close();
+                    }
+                    if ui.button("Pin Output Node").clicked() {
+                        actions.push(ChromeAction::PinOutput);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Clear GPU Cache & Re-evaluate").clicked() {
+                        actions.push(ChromeAction::ClearCache);
+                        ui.close();
+                    }
+                });
+
+                ui.menu_button("Presets", |ui| {
+                    for preset in PresetKind::all() {
+                        let active = state.active_preset == Some(*preset);
+                        if ui.selectable_label(active, preset.label()).clicked() {
+                            actions.push(ChromeAction::LoadPreset(*preset));
+                            ui.close();
+                        }
+                    }
+                });
+
+                ui.menu_button("View", |ui| {
+                    ui.label(egui::RichText::new("Theme").size(11.0).color(p.text_muted));
+                    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                        if ui
+                            .radio(state.theme_mode == mode, format!("{} Mode", mode.label()))
+                            .clicked()
+                        {
+                            actions.push(ChromeAction::SetTheme(mode));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Panels").size(11.0).color(p.text_muted));
+                    for (idx, tab) in StudioTab::ALL.iter().enumerate() {
+                        let mut open = state.open_tabs[idx];
+                        if ui.checkbox(&mut open, tab.label()).changed() {
+                            actions.push(ChromeAction::ToggleTab(*tab));
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Reset Studio Layout").clicked() {
+                        actions.push(ChromeAction::ResetLayout);
+                        ui.close();
+                    }
+                    if ui.button("Reset 3D Camera  (F)").clicked() {
+                        actions.push(ChromeAction::ResetCamera);
+                        ui.close();
+                    }
+                });
+
+                ui.menu_button("Build", |ui| {
+                    ui.menu_button(format!("Preview Res ({})", state.preview_res), |ui| {
+                        for res in [256u32, 512, 1024] {
+                            if ui
+                                .radio(state.preview_res == res, format!("{res} x {res}"))
+                                .clicked()
+                            {
+                                actions.push(ChromeAction::SetPreviewRes(res));
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.menu_button(format!("Build Res ({})", state.build_res), |ui| {
+                        for res in [512u32, 1024, 2048, 4096] {
+                            if ui
+                                .radio(state.build_res == res, format!("{res} x {res}"))
+                                .clicked()
+                            {
+                                actions.push(ChromeAction::SetBuildRes(res));
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.separator();
+                    if ui.button("Export Game Pack...").clicked() {
+                        actions.push(ChromeAction::OpenExport);
+                        ui.close();
+                    }
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if theme::primary_button(ui, "Export Game Pack").clicked() {
+                        actions.push(ChromeAction::OpenExport);
+                    }
+
+                    let mut build_res = state.build_res;
+                    egui::ComboBox::from_id_salt("menu-build-res")
+                        .width(64.0)
+                        .selected_text(format!("{build_res}"))
+                        .show_ui(ui, |ui| {
+                            for res in [512u32, 1024, 2048, 4096] {
+                                if ui.selectable_value(&mut build_res, res, format!("{res}")).changed() {
+                                    actions.push(ChromeAction::SetBuildRes(res));
+                                }
+                            }
+                        });
+                    ui.label(egui::RichText::new("Build:").size(11.5).color(p.text_muted));
+
+                    let mut prev_res = state.preview_res;
+                    egui::ComboBox::from_id_salt("menu-preview-res")
+                        .width(56.0)
+                        .selected_text(format!("{prev_res}"))
+                        .show_ui(ui, |ui| {
+                            for res in [256u32, 512, 1024] {
+                                if ui.selectable_value(&mut prev_res, res, format!("{res}")).changed() {
+                                    actions.push(ChromeAction::SetPreviewRes(res));
+                                }
+                            }
+                        });
+                    ui.label(egui::RichText::new("Preview:").size(11.5).color(p.text_muted));
+
+                    if ui
+                        .add_enabled(state.can_redo, egui::Button::new("Redo"))
+                        .on_hover_text("Ctrl+Y")
+                        .clicked()
+                    {
+                        actions.push(ChromeAction::Redo);
+                    }
+                    if ui
+                        .add_enabled(state.can_undo, egui::Button::new("Undo"))
+                        .on_hover_text("Ctrl+Z")
+                        .clicked()
+                    {
+                        actions.push(ChromeAction::Undo);
+                    }
+                });
+            });
+
+            ui.painter().hline(
+                bar_rect.x_range(),
+                bar_rect.bottom(),
+                Stroke::new(1.0, p.border_subtle),
+            );
+        });
+
+    panel_resp.response
+}
+
+pub fn show_status_bar(
+    ui: &mut egui::Ui,
+    state: &ChromeState<'_>,
+    actions: &mut Vec<ChromeAction>,
+) -> egui::Response {
+    let p = theme::palette(state.theme_mode);
+    let panel_resp = egui::Panel::bottom("matgen-status-bar")
+        .exact_size(24.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(p.bg_chrome)
+                .inner_margin(Margin::symmetric(10, 0)),
+        )
+        .show(ui, |ui| {
+            let bar_rect = ui.max_rect();
+            ui.painter().hline(
+                bar_rect.x_range(),
+                bar_rect.top(),
+                Stroke::new(1.0, p.border_subtle),
+            );
+
+            ui.horizontal_centered(|ui| {
+                let status_text = state.status_msg.unwrap_or("Ready");
+                ui.label(
+                    egui::RichText::new(status_text)
+                        .size(11.5)
+                        .color(p.text_primary),
+                );
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(format!("Sheet: {}", state.sheet_name))
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(state.theme_mode.label())
+                                    .size(11.0)
+                                    .color(p.text_primary),
+                            )
+                            .fill(p.bg_elevated)
+                            .stroke(Stroke::new(1.0, p.border_subtle))
+                            .corner_radius(CornerRadius::same(10)),
+                        )
+                        .on_hover_text("Toggle Dark / Light Theme")
+                        .clicked()
+                    {
+                        actions.push(ChromeAction::SetTheme(state.theme_mode.toggle()));
+                    }
+
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!("GPU {:.1} ms", state.eval_ms))
+                            .monospace()
+                            .size(11.0)
+                            .color(p.text_primary),
+                    );
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}px / {}px",
+                            state.preview_res, state.build_res
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(p.text_muted),
+                    );
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!("Pin: {}", state.inspected_label))
+                            .monospace()
+                            .size(11.0)
+                            .color(p.text_muted),
+                    );
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} nodes · {} wires · {} sel",
+                            state.node_count, state.wire_count, state.selected_count
+                        ))
+                        .size(11.0)
+                        .color(p.text_muted),
+                    );
+                });
+            });
+        });
+
+    panel_resp.response
+}
+
+pub fn handle_window_resize_and_border(ctx: &egui::Context, mode: ThemeMode) {
+    let p = theme::palette(mode);
+    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    if is_max {
+        return;
+    }
+
+    let rect = ctx.content_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("matgen-window-border"),
+    ));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.0, p.border_subtle),
+        egui::StrokeKind::Inside,
+    );
+
+    let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) else {
+        return;
+    };
+    let edge = 5.0;
+    let left = pos.x <= rect.left() + edge;
+    let right = pos.x >= rect.right() - edge;
+    let top = pos.y <= rect.top() + 3.5;
+    let bottom = pos.y >= rect.bottom() - edge;
+
+    let dir = match (left, right, top, bottom) {
+        (true, _, true, _) => Some((ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
+        (_, true, true, _) => Some((ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
+        (true, _, _, true) => Some((ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)),
+        (_, true, _, true) => Some((ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)),
+        (true, _, _, _) => Some((ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)),
+        (_, true, _, _) => Some((ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)),
+        (_, _, true, _) => Some((ResizeDirection::North, egui::CursorIcon::ResizeVertical)),
+        (_, _, _, true) => Some((ResizeDirection::South, egui::CursorIcon::ResizeVertical)),
+        _ => None,
+    };
+
+    if let Some((resize_dir, icon)) = dir {
+        ctx.set_cursor_icon(icon);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(ViewportCommand::BeginResize(resize_dir));
+        }
+    }
+}

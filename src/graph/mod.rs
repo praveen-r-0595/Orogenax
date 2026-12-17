@@ -1,0 +1,358 @@
+pub mod history;
+pub mod macro_def;
+pub mod node;
+pub mod presets;
+pub mod viewer;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+
+use egui_snarl::{InPinId, NodeId, OutPinId, Snarl};
+use serde::{Deserialize, Serialize};
+
+pub use history::HistoryStack;
+pub use macro_def::{collapse_to_group, expand_group, instantiate_macro, MacroDef};
+pub use node::*;
+pub use presets::PresetKind;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GraphSheet {
+    pub name: String,
+    pub snarl: Snarl<TerrainNode>,
+}
+
+/// Serializable graph document boundary (Undo/Redo snapshots this directly).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GraphDoc {
+    pub snarl: Snarl<TerrainNode>,
+    pub selected: Option<NodeId>,
+    pub inspected: Option<(NodeId, usize)>,
+    pub preview_res: u32,
+    pub build_res: u32,
+    #[serde(default)]
+    pub extra_sheets: Vec<GraphSheet>,
+    #[serde(default)]
+    pub active_sheet: usize,
+    #[serde(default)]
+    pub inspected_sheet: usize,
+}
+
+impl Default for GraphDoc {
+    fn default() -> Self {
+        presets::build_preset(PresetKind::AlpinePeaks)
+    }
+}
+
+impl GraphDoc {
+    pub fn sheet_count(&self) -> usize {
+        1 + self.extra_sheets.len()
+    }
+
+    pub fn sheet_name(&self, idx: usize) -> &str {
+        if idx == 0 {
+            "Main"
+        } else {
+            self.extra_sheets
+                .get(idx - 1)
+                .map(|s| s.name.as_str())
+                .unwrap_or("Sheet")
+        }
+    }
+
+    pub fn snarl_at(&self, idx: usize) -> Option<&Snarl<TerrainNode>> {
+        if idx == 0 {
+            Some(&self.snarl)
+        } else {
+            self.extra_sheets.get(idx - 1).map(|s| &s.snarl)
+        }
+    }
+
+    pub fn snarl_at_mut(&mut self, idx: usize) -> Option<&mut Snarl<TerrainNode>> {
+        if idx == 0 {
+            Some(&mut self.snarl)
+        } else {
+            self.extra_sheets.get_mut(idx - 1).map(|s| &mut s.snarl)
+        }
+    }
+
+    pub fn active_snarl(&self) -> &Snarl<TerrainNode> {
+        self.snarl_at(self.active_sheet).unwrap_or(&self.snarl)
+    }
+
+    pub fn active_snarl_mut(&mut self) -> &mut Snarl<TerrainNode> {
+        let idx = self.active_sheet;
+        if idx == 0 || idx - 1 >= self.extra_sheets.len() {
+            self.active_sheet = 0;
+            &mut self.snarl
+        } else {
+            &mut self.extra_sheets[idx - 1].snarl
+        }
+    }
+
+    pub fn add_sheet(&mut self, name: String) -> usize {
+        self.extra_sheets.push(GraphSheet {
+            name,
+            snarl: Snarl::new(),
+        });
+        let new_idx = self.extra_sheets.len();
+        self.active_sheet = new_idx;
+        self.selected = None;
+        new_idx
+    }
+
+    pub fn remove_sheet(&mut self, idx: usize) -> bool {
+        if idx == 0 || idx - 1 >= self.extra_sheets.len() {
+            return false;
+        }
+        self.extra_sheets.remove(idx - 1);
+        if self.active_sheet >= self.sheet_count() {
+            self.active_sheet = self.sheet_count() - 1;
+        }
+        if self.inspected_sheet == idx {
+            self.inspected_sheet = 0;
+            self.inspected = self.find_output_node().map(|id| (id, 0));
+        } else if self.inspected_sheet > idx {
+            self.inspected_sheet -= 1;
+        }
+        self.selected = None;
+        true
+    }
+
+    pub fn all_portal_out_names(&self) -> Vec<(String, SocketType)> {
+        let mut list = Vec::new();
+        for s_idx in 0..self.sheet_count() {
+            if let Some(snarl) = self.snarl_at(s_idx) {
+                for (_, node) in snarl.node_ids() {
+                    if let TerrainNode::PortalOut { name, socket } = node {
+                        if !list.iter().any(|(n, _)| n == name) {
+                            list.push((name.clone(), *socket));
+                        }
+                    }
+                }
+            }
+        }
+        list
+    }
+
+    pub fn find_output_node(&self) -> Option<NodeId> {
+        self.snarl
+            .node_ids()
+            .find(|(id, node)| {
+                matches!(node, TerrainNode::Output) && self.snarl.get_node(*id).is_some()
+            })
+            .map(|(id, _)| id)
+    }
+
+    pub fn find_output_node_global(&self) -> Option<(usize, NodeId)> {
+        for s_idx in 0..self.sheet_count() {
+            if let Some(snarl) = self.snarl_at(s_idx) {
+                if let Some((id, _)) = snarl
+                    .node_ids()
+                    .find(|(_, node)| matches!(node, TerrainNode::Output))
+                {
+                    return Some((s_idx, id));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn upstream_for_input(&self, node_id: NodeId, input_idx: usize) -> Option<OutPinId> {
+        upstream_in_snarl(&self.snarl, node_id, input_idx)
+    }
+
+    pub fn global_topo_order(&self) -> Vec<(usize, NodeId)> {
+        let mut in_degree: HashMap<(usize, NodeId), usize> = HashMap::new();
+        let mut adj: HashMap<(usize, NodeId), Vec<(usize, NodeId)>> = HashMap::new();
+        let mut portal_outs: HashMap<String, Vec<(usize, NodeId)>> = HashMap::new();
+        let mut portal_ins: Vec<(String, usize, NodeId)> = Vec::new();
+
+        for s_idx in 0..self.sheet_count() {
+            let Some(snarl) = self.snarl_at(s_idx) else {
+                continue;
+            };
+            for (id, node) in snarl.node_ids() {
+                in_degree.insert((s_idx, id), 0);
+                adj.insert((s_idx, id), Vec::new());
+                match node {
+                    TerrainNode::PortalOut { name, .. } => {
+                        portal_outs.entry(name.clone()).or_default().push((s_idx, id));
+                    }
+                    TerrainNode::PortalIn { name, .. } => {
+                        portal_ins.push((name.clone(), s_idx, id));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut seen_edges: HashSet<((usize, NodeId), (usize, NodeId))> = HashSet::new();
+        let mut add_edge = |from: (usize, NodeId), to: (usize, NodeId)| {
+            if seen_edges.insert((from, to)) {
+                if let Some(list) = adj.get_mut(&from) {
+                    list.push(to);
+                }
+                if let Some(deg) = in_degree.get_mut(&to) {
+                    *deg += 1;
+                }
+            }
+        };
+
+        for s_idx in 0..self.sheet_count() {
+            if let Some(snarl) = self.snarl_at(s_idx) {
+                for (out_pin, in_pin) in snarl.wires() {
+                    add_edge((s_idx, out_pin.node), (s_idx, in_pin.node));
+                }
+            }
+        }
+
+        for (name, in_sheet, in_id) in portal_ins {
+            if let Some(outs) = portal_outs.get(&name) {
+                for &(out_sheet, out_id) in outs {
+                    add_edge((out_sheet, out_id), (in_sheet, in_id));
+                }
+            }
+        }
+
+        let mut queue: VecDeque<(usize, NodeId)> = in_degree
+            .iter()
+            .filter_map(|(&k, &deg)| if deg == 0 { Some(k) } else { None })
+            .collect();
+
+        let mut order = Vec::with_capacity(in_degree.len());
+        while let Some(curr) = queue.pop_front() {
+            order.push(curr);
+            if let Some(neighbors) = adj.get(&curr) {
+                for &next in neighbors {
+                    if let Some(deg) = in_degree.get_mut(&next) {
+                        *deg -= 1;
+                        if *deg == 0 {
+                            queue.push_back(next);
+                        }
+                    }
+                }
+            }
+        }
+        order
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize graph: {e}"))?;
+        std::fs::write(path, json).map_err(|e| format!("Failed to write {}: {e}", path.display()))
+    }
+
+    pub fn load_from_file(path: &Path) -> Result<Self, String> {
+        let data = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        serde_json::from_str(&data)
+            .map_err(|e| format!("Failed to parse {}: {e}", path.display()))
+    }
+}
+
+pub fn upstream_in_snarl(
+    snarl: &Snarl<TerrainNode>,
+    node_id: NodeId,
+    input_idx: usize,
+) -> Option<OutPinId> {
+    let in_pin = InPinId {
+        node: node_id,
+        input: input_idx,
+    };
+    let pin = snarl.in_pin(in_pin);
+    pin.remotes.first().copied()
+}
+
+/// Returns true if connecting `from_node -> to_node` would introduce a cycle.
+pub fn would_create_cycle(snarl: &Snarl<TerrainNode>, from_node: NodeId, to_node: NodeId) -> bool {
+    if from_node == to_node {
+        return true;
+    }
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(to_node);
+
+    while let Some(curr) = queue.pop_front() {
+        if curr == from_node {
+            return true;
+        }
+        if !visited.insert(curr) {
+            continue;
+        }
+        for (out_pin, in_pin) in snarl.wires() {
+            if out_pin.node == curr {
+                queue.push_back(in_pin.node);
+            }
+        }
+    }
+    false
+}
+
+/// Checks socket type compatibility and cycle freedom for a proposed wire.
+pub fn can_connect(snarl: &Snarl<TerrainNode>, from: OutPinId, to: InPinId) -> bool {
+    if from.node == to.node {
+        return false;
+    }
+    let Some(from_node) = snarl.get_node(from.node) else {
+        return false;
+    };
+    let Some(to_node) = snarl.get_node(to.node) else {
+        return false;
+    };
+    let out_specs = from_node.output_specs();
+    let Some(out_spec) = out_specs.get(from.output) else {
+        return false;
+    };
+    let in_specs = to_node.input_specs();
+    let Some(in_spec) = in_specs.get(to.input) else {
+        return false;
+    };
+    if !out_spec.socket.is_compatible_with(in_spec.socket) {
+        return false;
+    }
+    !would_create_cycle(snarl, from.node, to.node)
+}
+
+/// Topological evaluation order for all nodes in a single snarl using Kahn's algorithm.
+pub fn topo_order(snarl: &Snarl<TerrainNode>) -> Vec<NodeId> {
+    let mut in_degree: HashMap<NodeId, usize> = HashMap::new();
+    let mut adj: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+
+    for (id, _) in snarl.node_ids() {
+        in_degree.insert(id, 0);
+        adj.insert(id, Vec::new());
+    }
+
+    let mut seen_edges: HashSet<(NodeId, NodeId)> = HashSet::new();
+    for (out_pin, in_pin) in snarl.wires() {
+        if seen_edges.insert((out_pin.node, in_pin.node)) {
+            if let Some(list) = adj.get_mut(&out_pin.node) {
+                list.push(in_pin.node);
+            }
+            if let Some(deg) = in_degree.get_mut(&in_pin.node) {
+                *deg += 1;
+            }
+        }
+    }
+
+    let mut queue: VecDeque<NodeId> = in_degree
+        .iter()
+        .filter_map(|(&id, &deg)| if deg == 0 { Some(id) } else { None })
+        .collect();
+
+    let mut order = Vec::with_capacity(in_degree.len());
+    while let Some(node) = queue.pop_front() {
+        order.push(node);
+        if let Some(neighbors) = adj.get(&node) {
+            for &next in neighbors {
+                if let Some(deg) = in_degree.get_mut(&next) {
+                    *deg -= 1;
+                    if *deg == 0 {
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+    }
+    order
+}
