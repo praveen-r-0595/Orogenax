@@ -147,7 +147,7 @@ pub fn show_title_bar(
                 draw_mountain_mark(ui.painter(), icon_rect, p.text_primary);
                 ui.add_space(7.0);
                 ui.label(
-                    egui::RichText::new("MatGen")
+                    egui::RichText::new("Orogenax")
                         .strong()
                         .size(13.0)
                         .color(p.text_primary),

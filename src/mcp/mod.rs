@@ -876,7 +876,7 @@ where
                     "tools": { "listChanged": false }
                 },
                 "serverInfo": {
-                    "name": "matgen",
+                    "name": "orogenax",
                     "version": env!("CARGO_PKG_VERSION")
                 }
             }
@@ -1114,7 +1114,7 @@ fn handle_http_conn(
     let path = parts.get(1).copied().unwrap_or("");
 
     if method == "GET" && path == "/health" {
-        write_http_json(&mut stream, "200 OK", &json!({ "ok": true, "app": "matgen" }));
+        write_http_json(&mut stream, "200 OK", &json!({ "ok": true, "app": "orogenax" }));
         return;
     }
 

@@ -25,8 +25,8 @@ fn parse_args() -> Result<(bool, Option<u16>), String> {
                 .map_err(|_| format!("Invalid --control-port '{val}'"))?;
             control_port = Some(port);
         } else if arg == "--help" || arg == "-h" {
-            println!("MatGen — Procedural 3D Terrain Studio");
-            println!("Usage: matgen [--mcp] [--control-port <PORT>]");
+            println!("Orogenax — Procedural 3D Terrain Studio");
+            println!("Usage: orogenax [--mcp] [--control-port <PORT>]");
             println!("  --mcp                 Run MCP JSON-RPC 2.0 server over stdio");
             println!("  --control-port <PORT> Expose live HTTP control RPC (or proxy target for --mcp)");
             std::process::exit(0);
@@ -41,24 +41,24 @@ fn main() -> eframe::Result<()> {
     let (mcp_mode, control_port) = match parse_args() {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("matgen: {e}");
+            eprintln!("orogenax: {e}");
             std::process::exit(2);
         }
     };
 
     if mcp_mode {
-        if let Err(e) = matgen::mcp::run_mcp_stdio(control_port) {
-            eprintln!("matgen --mcp error: {e}");
+        if let Err(e) = orogenax::mcp::run_mcp_stdio(control_port) {
+            eprintln!("orogenax --mcp error: {e}");
             std::process::exit(1);
         }
         return Ok(());
     }
 
     let control_bridge = match control_port {
-        Some(port) => match matgen::mcp::start_control_server(port) {
+        Some(port) => match orogenax::mcp::start_control_server(port) {
             Ok(b) => Some(b),
             Err(e) => {
-                eprintln!("matgen --control-port error: {e}");
+                eprintln!("orogenax --control-port error: {e}");
                 std::process::exit(1);
             }
         },
@@ -112,19 +112,19 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("MatGen — Procedural 3D Terrain Studio")
+            .with_title("Orogenax — Procedural 3D Terrain Studio")
             .with_decorations(false)
-            .with_inner_size([1480.0, 920.0])
+            .with_inner_size([1320.0, 760.0])
             .with_min_inner_size([960.0, 640.0]),
         wgpu_options,
         ..Default::default()
     };
 
     eframe::run_native(
-        "MatGen",
+        "Orogenax",
         native_options,
         Box::new(move |cc| {
-            Ok(Box::new(matgen::app::MatGenApp::new_with_control(
+            Ok(Box::new(orogenax::app::MatGenApp::new_with_control(
                 cc,
                 control_bridge,
             )))

@@ -5,23 +5,23 @@ use egui_snarl::ui::{SnarlStyle, SnarlWidget};
 use egui_snarl::{InPinId, NodeId, OutPinId};
 use serde_json::{json, Value};
 
-use matgen::app::{default_dock_state, StudioTab};
-use matgen::graph::node::TerrainNode;
-use matgen::graph::presets::{build_preset, PresetKind};
-use matgen::graph::viewer::{show_snarl_with_marquee, SnarlCanvasState, TerrainSnarlViewer};
-use matgen::mcp::{handle_jsonrpc_headless, McpEngineState};
-use matgen::ui::chrome::{self, ChromeState};
-use matgen::ui::inspector::{show_inspector, show_preview_pane, Preview2D};
-use matgen::ui::library::{show_node_library, NodeLibraryState};
-use matgen::ui::theme::{self, ThemeMode};
-use matgen::ui::viewport_bar::show_viewport_bar;
-use matgen::viewport::camera::OrbitCamera;
-use matgen::viewport::ViewportSettings;
+use orogenax::app::{default_dock_state, StudioTab};
+use orogenax::graph::node::TerrainNode;
+use orogenax::graph::presets::{build_preset, PresetKind};
+use orogenax::graph::viewer::{show_snarl_with_marquee, SnarlCanvasState, TerrainSnarlViewer};
+use orogenax::mcp::{handle_jsonrpc_headless, McpEngineState};
+use orogenax::ui::chrome::{self, ChromeState};
+use orogenax::ui::inspector::{show_inspector, show_preview_pane, Preview2D};
+use orogenax::ui::library::{show_node_library, NodeLibraryState};
+use orogenax::ui::theme::{self, ThemeMode};
+use orogenax::ui::viewport_bar::show_viewport_bar;
+use orogenax::viewport::camera::OrbitCamera;
+use orogenax::viewport::ViewportSettings;
 
 fn run_snarl_frame(
     ctx: &egui::Context,
     raw: RawInput,
-    doc: &mut matgen::graph::GraphDoc,
+    doc: &mut orogenax::graph::GraphDoc,
     selected_set: &mut HashSet<NodeId>,
     node_rects: &mut HashMap<NodeId, Rect>,
     out_pins: &mut HashMap<OutPinId, Pos2>,
@@ -254,7 +254,7 @@ fn test_node_selection_and_inspector_seed_headless() {
     let mut preview = Preview2D::default();
 
     let draw_sel_frame = |raw: RawInput,
-                          doc: &mut matgen::graph::GraphDoc,
+                          doc: &mut orogenax::graph::GraphDoc,
                           selected_set: &mut HashSet<NodeId>,
                           node_rects: &mut HashMap<NodeId, Rect>,
                           out_pins: &mut HashMap<OutPinId, Pos2>,
@@ -359,7 +359,7 @@ fn test_mcp_jsonrpc_protocol_and_render_png() {
         }),
     )
     .expect("initialize returns response");
-    assert_eq!(init_resp["result"]["serverInfo"]["name"], "matgen");
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "orogenax");
 
     let notif_resp = handle_jsonrpc_headless(
         &mut state,
@@ -548,7 +548,7 @@ fn test_marquee_drag_select_and_delete_output() {
     let style = theme::snarl_style(ThemeMode::Dark);
 
     let run_marquee_frame = |raw: RawInput,
-                             doc: &mut matgen::graph::GraphDoc,
+                             doc: &mut orogenax::graph::GraphDoc,
                              selected_set: &mut HashSet<NodeId>,
                              canvas: &mut SnarlCanvasState| {
         let mut graph_changed = false;

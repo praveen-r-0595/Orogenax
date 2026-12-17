@@ -3,20 +3,20 @@ use std::collections::HashSet;
 use eframe::egui::pos2;
 use egui_snarl::{InPinId, OutPinId, Snarl};
 
-use matgen::engine::buffers::{read_color_field, read_scalar_field};
-use matgen::engine::sculpt::apply_sculpt_dab;
-use matgen::engine::GpuEngine;
-use matgen::export::heightmap::{save_heightmap_png16, save_heightmap_r16, save_rgba_png};
-use matgen::export::{export_game_pack, ExportSettings, NormalConvention};
-use matgen::graph::node::{BrushKind, SocketType, SplineKind, TerrainNode};
-use matgen::graph::presets::{build_preset, PresetKind};
-use matgen::graph::{
+use orogenax::engine::buffers::{read_color_field, read_scalar_field};
+use orogenax::engine::sculpt::apply_sculpt_dab;
+use orogenax::engine::GpuEngine;
+use orogenax::export::heightmap::{save_heightmap_png16, save_heightmap_r16, save_rgba_png};
+use orogenax::export::{export_game_pack, ExportSettings, NormalConvention};
+use orogenax::graph::node::{BrushKind, SocketType, SplineKind, TerrainNode};
+use orogenax::graph::presets::{build_preset, PresetKind};
+use orogenax::graph::{
     can_connect, collapse_to_group, expand_group, instantiate_macro, topo_order, GraphDoc,
     HistoryStack, MacroDef,
 };
-use matgen::viewport::camera::OrbitCamera;
-use matgen::viewport::raycast::raycast_heightfield;
-use matgen::viewport::{ViewportRenderer, ViewportSettings};
+use orogenax::viewport::camera::OrbitCamera;
+use orogenax::viewport::raycast::raycast_heightfield;
+use orogenax::viewport::{ViewportRenderer, ViewportSettings};
 
 #[test]
 fn test_graph_cycle_and_serialization() {

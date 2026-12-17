@@ -389,7 +389,7 @@ impl MatGenApp {
                 {
                     if let Ok(def) = serde_json::from_str::<MacroDef>(def_json) {
                         if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("MatGen Macro", &["tmacro.json", "json"])
+                            .add_filter("Orogenax Macro", &["tmacro.json", "json"])
                             .set_file_name(format!("{name}.tmacro.json"))
                             .save_file()
                         {
@@ -442,7 +442,7 @@ impl MatGenApp {
 
     fn load_macro_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("MatGen Macro", &["tmacro.json", "json"])
+            .add_filter("Orogenax Macro", &["tmacro.json", "json"])
             .pick_file()
         {
             match MacroDef::load_from_file(&path) {
