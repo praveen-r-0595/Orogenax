@@ -2,6 +2,7 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke, Vec2};
 use egui_flex::{item, Flex};
 
 use crate::graph::node::{NodeCatalogEntry, NodeCategory, TerrainNode};
+use crate::ui::icons::{self, Icon};
 use crate::ui::theme;
 
 #[derive(Default)]
@@ -25,14 +26,18 @@ pub fn show_node_library(
     ui: &mut egui::Ui,
     state: &mut NodeLibraryState,
 ) -> Option<NodeCatalogEntry> {
+    icons::ensure_icon_fonts(ui.ctx());
     let p = theme::palette_for_ui(ui);
     let mut clicked = None;
 
-    ui.add(
-        egui::TextEdit::singleline(&mut state.query)
-            .hint_text("Search nodes or shortcodes...")
-            .desired_width(f32::INFINITY),
-    );
+    ui.horizontal(|ui| {
+        ui.label(icons::rich(Icon::Search, 13.0, p.text_muted));
+        ui.add(
+            egui::TextEdit::singleline(&mut state.query)
+                .hint_text("Search nodes...")
+                .desired_width(f32::INFINITY),
+        );
+    });
     ui.add_space(4.0);
 
     Flex::horizontal()
@@ -41,24 +46,10 @@ pub fn show_node_library(
         .show(ui, |flex| {
             let all_active = state.category_filter.is_none();
             if flex
-                .add(
-                    item(),
-                    egui::Button::new(
-                        egui::RichText::new("All")
-                            .size(11.0)
-                            .color(if all_active {
-                                p.text_on_primary
-                            } else {
-                                p.text_muted
-                            }),
-                    )
-                    .fill(if all_active {
-                        p.accent_primary
-                    } else {
-                        p.bg_elevated
-                    })
-                    .corner_radius(CornerRadius::same(12)),
-                )
+                .add_ui(item(), |ui| {
+                    icons::icon_button(ui, Icon::Shapes, all_active, "All Categories")
+                })
+                .inner
                 .clicked()
             {
                 state.category_filter = None;
@@ -66,29 +57,30 @@ pub fn show_node_library(
 
             for &cat in CATEGORIES {
                 let active = state.category_filter == Some(cat);
-                let short_label = match cat {
-                    NodeCategory::Primitive => "Prim",
-                    NodeCategory::Modifier => "Mod",
-                    NodeCategory::Erosion => "Sim",
-                    NodeCategory::Mask => "Mask",
-                    NodeCategory::Color => "Color",
-                    NodeCategory::Workflow => "Flow",
-                    NodeCategory::Output => "Out",
+                let cat_icon = icons::category_icon(cat);
+                let col = if active {
+                    Color32::WHITE
+                } else {
+                    cat.header_color()
                 };
                 if flex
                     .add(
                         item(),
-                        egui::Button::new(
-                            egui::RichText::new(short_label)
-                                .size(11.0)
-                                .color(if active { Color32::WHITE } else { p.text_muted }),
-                        )
-                        .fill(if active {
-                            cat.header_color()
-                        } else {
-                            p.bg_elevated
-                        })
-                        .corner_radius(CornerRadius::same(12)),
+                        egui::Button::new(icons::rich(cat_icon, 13.0, col))
+                            .fill(if active {
+                                cat.header_color()
+                            } else {
+                                p.bg_elevated
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if active {
+                                    cat.header_color()
+                                } else {
+                                    p.border_subtle
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(5)),
                     )
                     .on_hover_text(cat.label())
                     .clicked()
@@ -130,16 +122,14 @@ pub fn show_node_library(
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                            ui.painter().circle_filled(
-                                dot_rect.center(),
-                                4.0,
+                            ui.label(icons::rich(
+                                icons::category_icon(entry.category),
+                                12.5,
                                 entry.category.header_color(),
-                            );
+                            ));
                             ui.label(
                                 egui::RichText::new(entry.name)
-                                    .size(12.5)
+                                    .size(12.0)
                                     .color(p.text_primary),
                             );
                             ui.with_layout(
@@ -148,7 +138,7 @@ pub fn show_node_library(
                                     ui.label(
                                         egui::RichText::new(entry.shortcode)
                                             .monospace()
-                                            .size(10.5)
+                                            .size(10.0)
                                             .color(p.text_muted),
                                     );
                                 },

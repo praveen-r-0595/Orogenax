@@ -259,8 +259,13 @@ fn build_job_result(
     let node_cook_ms = eng.node_cook_ms().clone();
     let cache_bytes = eng.cache_bytes();
 
-    let (raycast_heights, raycast_res) = if let Some(h_field) = insp_h.as_ref() {
-        let vals = read_scalar_field(&eng.device, &eng.queue, h_field);
+    let insp_h_vals: Option<Vec<f32>> = insp_h
+        .as_ref()
+        .map(|h_field| read_scalar_field(&eng.device, &eng.queue, h_field));
+
+    let (raycast_heights, raycast_res) = if let (Some(h_field), Some(vals)) =
+        (insp_h.as_ref(), insp_h_vals.as_ref())
+    {
         let w = h_field.width as usize;
         let ray_n = 128usize;
         let mut down = vec![0.0f32; ray_n * ray_n];
@@ -313,7 +318,18 @@ fn build_job_result(
         let w = field.width as usize;
         match field.format {
             FieldFormat::ScalarF32 => {
-                let vals = read_scalar_field(&eng.device, &eng.queue, field);
+                let owned_vals;
+                let vals: &[f32] = if let (Some(hf), Some(hv)) = (insp_h.as_ref(), insp_h_vals.as_ref()) {
+                    if Arc::ptr_eq(&field.buffer, &hf.buffer) {
+                        hv.as_slice()
+                    } else {
+                        owned_vals = read_scalar_field(&eng.device, &eng.queue, field);
+                        owned_vals.as_slice()
+                    }
+                } else {
+                    owned_vals = read_scalar_field(&eng.device, &eng.queue, field);
+                    owned_vals.as_slice()
+                };
                 let (min_v, max_v) = vals
                     .par_iter()
                     .copied()
@@ -377,8 +393,16 @@ fn build_job_result(
 
     let mut node_thumbs: HashMap<(usize, NodeId), Vec<u8>> = HashMap::new();
     let mut non_finite_nodes: HashSet<(usize, NodeId)> = HashSet::new();
+    if doc.preview_res > 1024 {
+        if let (Some((insp_nid, _)), Some(vals)) = (doc.inspected, insp_h_vals.as_ref()) {
+            if vals.iter().any(|v| !v.is_finite()) {
+                non_finite_nodes.insert((doc.inspected_sheet, insp_nid));
+            }
+        }
+    }
     let sheet = doc.active_sheet;
-    if let Some(snarl) = doc.snarl_at(sheet) {
+    if doc.preview_res <= 1024 {
+        if let Some(snarl) = doc.snarl_at(sheet) {
         let thumb_side = 32usize;
         for (nid, _) in snarl.node_ids().take(24) {
             let Some(field) = eng.get_cached_output_in_sheet(sheet, nid, 0) else {
@@ -443,6 +467,7 @@ fn build_job_result(
             }
             node_thumbs.insert((sheet, nid), rgba);
         }
+    }
     }
 
     let base_y = doc.world_bounds.min_y_m;

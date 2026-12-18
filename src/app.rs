@@ -19,7 +19,10 @@ use crate::engine::{EvalProfile, EvalProgress, GpuEngine};
 use crate::export::export_game_pack;
 use crate::graph::diagnostics::{validate_graph, DiagnosticSeverity, NodeDiagnostic};
 use crate::graph::node::{BrushKind, SplineKind, TerrainNode};
-use crate::graph::ops::{auto_layout_snarl, copy_nodes, paste_nodes, GraphClipboard};
+use crate::graph::ops::{
+    align_nodes, auto_layout_snarl, copy_nodes, dissolve_reroute_node, distribute_nodes,
+    nudge_nodes, paste_nodes, snap_nodes_to_grid, AlignAxis, DistributeAxis, GraphClipboard,
+};
 use crate::graph::presets::{build_preset, PresetKind};
 use crate::graph::viewer::{show_snarl_with_marquee, GraphOverlayData, SnarlCanvasState};
 use crate::graph::{
@@ -30,13 +33,14 @@ use crate::graph::schema::{ParamKind, ParamValue, TerrainNodeMeta};
 use crate::mcp::{execute_tool, ControlBridge, ControlRequest, ToolContext};
 use crate::ui::chrome::{self, ChromeAction, ChromeState};
 use crate::ui::export_dialog::{show_export_dialog, ExportDialogState};
+use crate::ui::icons::{self, Icon};
 use crate::ui::inspector::{show_inspector_pane, show_preview_pane, InspectorAction, Preview2D};
 use crate::ui::library::{show_material_slots_browser, show_node_library, NodeLibraryState};
 use crate::ui::seed_explorer::{
     generate_seed_mutations, populate_seed_explorer_textures, show_seed_explorer_window,
     SeedExplorerAction, SeedExplorerState,
 };
-use crate::ui::theme::{self, ThemeMode};
+use crate::ui::theme::{self, GraphWireStyle, ThemeMode};
 use crate::ui::viewport_bar::show_viewport_bar;
 use crate::viewport::camera::{CameraMode, OrbitCamera};
 use crate::viewport::raycast::raycast_heightfield;
@@ -74,6 +78,39 @@ impl StudioTab {
             Self::Outliner => "Outliner",
             Self::ExportPanel => "Export",
         }
+    }
+
+    pub fn tab_title(self, p: &theme::StudioPalette) -> egui::WidgetText {
+        let (icon, name) = match self {
+            Self::Viewport3D => (Icon::Monitor, "3D"),
+            Self::NodeGraph => (Icon::Workflow, "Graph"),
+            Self::NodeLibrary => (Icon::Shapes, "Nodes"),
+            Self::Inspector => (Icon::Sliders, "Inspector"),
+            Self::Preview2D => (Icon::Image, "2D"),
+            Self::Outliner => (Icon::Layers, "Scene"),
+            Self::ExportPanel => (Icon::Download, "Export"),
+        };
+        let (fam, ch) = icons::glyph(icon);
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            &ch.to_string(),
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::new(12.0, egui::FontFamily::Name(fam.into())),
+                color: p.text_primary,
+                ..Default::default()
+            },
+        );
+        job.append(
+            &format!(" {name}"),
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(11.5),
+                color: p.text_primary,
+                ..Default::default()
+            },
+        );
+        job.into()
     }
 }
 
@@ -167,7 +204,8 @@ impl<'a> TabViewer for MatGenTabViewer<'a> {
     }
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
-        tab.label().into()
+        let p = theme::palette(self.app.theme_mode);
+        tab.tab_title(&p)
     }
 
     fn is_closeable(&self, tab: &Self::Tab) -> bool {
@@ -199,11 +237,13 @@ pub struct MatGenApp {
     camera_bookmarks: [Option<CameraBookmark>; 9],
     vp_settings: ViewportSettings,
     snarl_style: SnarlStyle,
+    wire_style: GraphWireStyle,
     preview_2d: Preview2D,
     export_dialog: ExportDialogState,
     dock_state: DockState<StudioTab>,
     library_state: NodeLibraryState,
     canvas: SnarlCanvasState,
+    drag_undo_doc: Option<GraphDoc>,
     quick_add_open: bool,
     quick_add_query: String,
     command_palette_open: bool,
@@ -296,11 +336,13 @@ impl MatGenApp {
             camera_bookmarks: Default::default(),
             vp_settings: ViewportSettings::default(),
             snarl_style: theme::snarl_style(initial_theme),
+            wire_style: GraphWireStyle::default(),
             preview_2d: Preview2D::default(),
             export_dialog: ExportDialogState::default(),
             dock_state: default_dock_state(),
             library_state: NodeLibraryState::default(),
             canvas: SnarlCanvasState::default(),
+            drag_undo_doc: None,
             quick_add_open: false,
             quick_add_query: String::new(),
             command_palette_open: false,
@@ -377,6 +419,7 @@ impl MatGenApp {
         self.theme_mode = mode;
         self.vp_settings.light_mode = mode == ThemeMode::Light;
         self.snarl_style = theme::snarl_style(mode);
+        theme::apply_wire_style(&mut self.snarl_style, self.wire_style);
         theme::apply_theme(ctx, mode);
         ctx.request_repaint();
     }
@@ -722,7 +765,9 @@ impl MatGenApp {
             let before = self.doc.clone();
             let sheet = self.doc.active_sheet;
             for id in removable {
-                self.doc.active_snarl_mut().remove_node(id);
+                if !dissolve_reroute_node(self.doc.active_snarl_mut(), id) {
+                    self.doc.active_snarl_mut().remove_node(id);
+                }
                 self.selected_set.remove(&id);
                 if self.doc.selected == Some(id) {
                     self.doc.selected = None;
@@ -764,6 +809,26 @@ impl MatGenApp {
                 ChromeAction::OpenCommandPalette => {
                     self.command_palette_open = !self.command_palette_open;
                     self.command_palette_query.clear();
+                }
+                ChromeAction::SelectAllNodes => {
+                    let ids: Vec<NodeId> = self
+                        .doc
+                        .active_snarl()
+                        .node_ids()
+                        .map(|(id, _)| id)
+                        .collect();
+                    self.selected_set = ids.iter().copied().collect();
+                    self.doc.selected = ids.first().copied();
+                }
+                ChromeAction::SnapToGrid => {
+                    let before = self.doc.clone();
+                    let sel = self.selected_set.clone();
+                    let grid_step = self.canvas.grid_step;
+                    let moved = snap_nodes_to_grid(self.doc.active_snarl_mut(), &sel, grid_step);
+                    if moved > 0 {
+                        self.history.push_discrete(before);
+                        self.status_msg = Some(format!("Snapped {moved} node(s) to grid"));
+                    }
                 }
                 ChromeAction::NewSheet => {
                     let before = self.doc.clone();
@@ -838,6 +903,9 @@ impl MatGenApp {
         let mut do_copy = false;
         let mut do_paste = false;
         let mut do_duplicate = false;
+        let mut do_select_all = false;
+        let mut do_escape = false;
+        let mut nudge_delta = egui::Vec2::ZERO;
         let mut toggle_display = false;
         let mut toggle_pin = false;
         let mut toggle_bypass = false;
@@ -866,6 +934,31 @@ impl MatGenApp {
             } else if i.modifiers.ctrl && i.key_pressed(egui::Key::K) {
                 self.command_palette_open = !self.command_palette_open;
                 self.command_palette_query.clear();
+            } else if i.modifiers.ctrl && i.key_pressed(egui::Key::A) {
+                do_select_all = true;
+            }
+            if i.key_pressed(egui::Key::Escape) {
+                do_escape = true;
+            }
+
+            let step = if i.modifiers.shift {
+                64.0
+            } else if i.modifiers.ctrl {
+                1.0
+            } else {
+                self.canvas.grid_step.max(1.0)
+            };
+            if i.key_pressed(egui::Key::ArrowLeft) {
+                nudge_delta.x -= step;
+            }
+            if i.key_pressed(egui::Key::ArrowRight) {
+                nudge_delta.x += step;
+            }
+            if i.key_pressed(egui::Key::ArrowUp) {
+                nudge_delta.y -= step;
+            }
+            if i.key_pressed(egui::Key::ArrowDown) {
+                nudge_delta.y += step;
             }
 
             let num_keys = [
@@ -1001,6 +1094,29 @@ impl MatGenApp {
                 self.dirty_eval = true;
             }
         }
+        if do_select_all {
+            let ids: Vec<NodeId> = self
+                .doc
+                .active_snarl()
+                .node_ids()
+                .map(|(id, _)| id)
+                .collect();
+            self.selected_set = ids.iter().copied().collect();
+            self.doc.selected = ids.first().copied();
+            self.status_msg = Some(format!("Selected {} node(s)", self.selected_set.len()));
+        }
+        if do_escape {
+            self.selected_set.clear();
+            self.doc.selected = None;
+            self.canvas.knife_mode = false;
+        }
+        if nudge_delta.length_sq() > 1e-6 && !self.selected_set.is_empty() {
+            let before = self.doc.clone();
+            let sel = self.selected_set.clone();
+            if nudge_nodes(self.doc.active_snarl_mut(), &sel, nudge_delta) > 0 {
+                self.history.record_continuous(&before);
+            }
+        }
         if toggle_display {
             if let Some(nid) = self.doc.selected {
                 self.doc.inspected_sheet = self.doc.active_sheet;
@@ -1053,10 +1169,26 @@ impl MatGenApp {
 
     fn show_library_pane(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if theme::pill_button(ui, "Nodes", !self.library_state.show_materials_tab).clicked() {
+            if icons::icon_text_button(
+                ui,
+                Icon::Shapes,
+                "Nodes",
+                !self.library_state.show_materials_tab,
+                "Browse Terrain Nodes",
+            )
+            .clicked()
+            {
                 self.library_state.show_materials_tab = false;
             }
-            if theme::pill_button(ui, "Materials", self.library_state.show_materials_tab).clicked() {
+            if icons::icon_text_button(
+                ui,
+                Icon::Palette,
+                "PBR",
+                self.library_state.show_materials_tab,
+                "LookDev PBR Material Slots",
+            )
+            .clicked()
+            {
                 self.library_state.show_materials_tab = true;
             }
         });
@@ -1123,83 +1255,79 @@ impl MatGenApp {
 
         if let Some(sel_id) = sel {
             let sheet = self.doc.active_sheet;
+            let mod_count = self.doc.node_flags(sheet, sel_id).modifiers.len();
             ui.add_space(6.0);
-            ui.separator();
-            ui.strong("Inline Modifier Stack");
-            ui.horizontal_wrapped(|ui| {
-                if ui.small_button("+ Clamp").clicked() {
-                    let before = self.doc.clone();
-                    self.doc.node_flags_mut(sheet, sel_id).modifiers.push(InlineModifier::Clamp { min: 0.0, max: 1.0 });
-                    self.history.push_discrete(before);
-                    self.dirty_eval = true;
-                }
-                if ui.small_button("+ AutoLevel").clicked() {
-                    let before = self.doc.clone();
-                    self.doc.node_flags_mut(sheet, sel_id).modifiers.push(InlineModifier::AutoLevel);
-                    self.history.push_discrete(before);
-                    self.dirty_eval = true;
-                }
-                if ui.small_button("+ Invert").clicked() {
-                    let before = self.doc.clone();
-                    self.doc.node_flags_mut(sheet, sel_id).modifiers.push(InlineModifier::Invert);
-                    self.history.push_discrete(before);
-                    self.dirty_eval = true;
-                }
-                if ui.small_button("+ Terrace").clicked() {
-                    let before = self.doc.clone();
-                    self.doc.node_flags_mut(sheet, sel_id).modifiers.push(InlineModifier::Terrace { steps: 8, sharpness: 0.6 });
-                    self.history.push_discrete(before);
-                    self.dirty_eval = true;
-                }
-                if ui.small_button("+ Smooth").clicked() {
-                    let before = self.doc.clone();
-                    self.doc.node_flags_mut(sheet, sel_id).modifiers.push(InlineModifier::Smooth { radius: 2 });
-                    self.history.push_discrete(before);
-                    self.dirty_eval = true;
-                }
-                if ui.small_button("+ DropFloor").clicked() {
-                    let before = self.doc.clone();
-                    self.doc.node_flags_mut(sheet, sel_id).modifiers.push(InlineModifier::DropToFloor);
-                    self.history.push_discrete(before);
-                    self.dirty_eval = true;
-                }
-            });
-
-            let mut mods = self.doc.node_flags(sheet, sel_id).modifiers;
-            let mut mod_changed = false;
-            let mut remove_mod = None;
-            for (idx, m) in mods.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(m.label());
-                    match m {
-                        InlineModifier::Clamp { min, max } => {
-                            mod_changed |= ui.add(egui::DragValue::new(min).speed(0.01)).changed();
-                            mod_changed |= ui.add(egui::DragValue::new(max).speed(0.01)).changed();
+            egui::CollapsingHeader::new(format!("Modifiers ({mod_count})"))
+                .id_salt(("inspector-mods", sel_id))
+                .default_open(mod_count > 0)
+                .show(ui, |ui| {
+                    ui.menu_button("+ Add Modifier", |ui| {
+                        let choices: [(&str, InlineModifier); 6] = [
+                            ("Clamp", InlineModifier::Clamp { min: 0.0, max: 1.0 }),
+                            ("AutoLevel", InlineModifier::AutoLevel),
+                            ("Invert", InlineModifier::Invert),
+                            ("Terrace", InlineModifier::Terrace { steps: 8, sharpness: 0.6 }),
+                            ("Smooth", InlineModifier::Smooth { radius: 2 }),
+                            ("Drop to Floor", InlineModifier::DropToFloor),
+                        ];
+                        for (lbl, item) in choices {
+                            if ui.button(lbl).clicked() {
+                                let before = self.doc.clone();
+                                self.doc.node_flags_mut(sheet, sel_id).modifiers.push(item);
+                                self.history.push_discrete(before);
+                                self.dirty_eval = true;
+                                ui.close();
+                            }
                         }
-                        InlineModifier::Terrace { steps, sharpness } => {
-                            mod_changed |= ui.add(egui::DragValue::new(steps).range(2..=32)).changed();
-                            mod_changed |= ui.add(egui::DragValue::new(sharpness).range(0.0..=1.0).speed(0.02)).changed();
-                        }
-                        InlineModifier::Smooth { radius } => {
-                            mod_changed |= ui.add(egui::DragValue::new(radius).range(1..=6)).changed();
-                        }
-                        _ => {}
+                    });
+                    let mut mods = self.doc.node_flags(sheet, sel_id).modifiers;
+                    let mut mod_changed = false;
+                    let mut remove_mod = None;
+                    for (idx, m) in mods.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(m.label());
+                            match m {
+                                InlineModifier::Clamp { min, max } => {
+                                    mod_changed |=
+                                        ui.add(egui::DragValue::new(min).speed(0.01)).changed();
+                                    mod_changed |=
+                                        ui.add(egui::DragValue::new(max).speed(0.01)).changed();
+                                }
+                                InlineModifier::Terrace { steps, sharpness } => {
+                                    mod_changed |=
+                                        ui.add(egui::DragValue::new(steps).range(2..=32)).changed();
+                                    mod_changed |= ui
+                                        .add(
+                                            egui::DragValue::new(sharpness)
+                                                .range(0.0..=1.0)
+                                                .speed(0.02),
+                                        )
+                                        .changed();
+                                }
+                                InlineModifier::Smooth { radius } => {
+                                    mod_changed |=
+                                        ui.add(egui::DragValue::new(radius).range(1..=6)).changed();
+                                }
+                                _ => {}
+                            }
+                            if icons::small_icon_button(ui, Icon::X, false, "Remove Modifier")
+                                .clicked()
+                            {
+                                remove_mod = Some(idx);
+                            }
+                        });
                     }
-                    if ui.small_button("x").clicked() {
-                        remove_mod = Some(idx);
+                    if let Some(rm) = remove_mod {
+                        mods.remove(rm);
+                        mod_changed = true;
+                    }
+                    if mod_changed {
+                        let before = self.doc.clone();
+                        self.doc.node_flags_mut(sheet, sel_id).modifiers = mods;
+                        self.history.push_discrete(before);
+                        self.dirty_eval = true;
                     }
                 });
-            }
-            if let Some(rm) = remove_mod {
-                mods.remove(rm);
-                mod_changed = true;
-            }
-            if mod_changed {
-                let before = self.doc.clone();
-                self.doc.node_flags_mut(sheet, sel_id).modifiers = mods;
-                self.history.push_discrete(before);
-                self.dirty_eval = true;
-            }
 
             // Parameter Expressions (`fx`)
             let numeric_keys: Vec<(&'static str, &'static str)> = self
@@ -1209,41 +1337,64 @@ impl MatGenApp {
                 .map(|n| {
                     n.param_schema()
                         .iter()
-                        .filter(|d| matches!(d.kind, ParamKind::FloatRange { .. } | ParamKind::IntRange { .. }))
+                        .filter(|d| {
+                            matches!(
+                                d.kind,
+                                ParamKind::FloatRange { .. } | ParamKind::IntRange { .. }
+                            )
+                        })
                         .map(|d| (d.key, d.label))
                         .collect()
                 })
                 .unwrap_or_default();
             if !numeric_keys.is_empty() {
-                ui.add_space(4.0);
-                ui.strong("Parameter Expressions (fx)");
-                let mut expr_changed = false;
-                for (pkey, plabel) in numeric_keys {
-                    let fkey = crate::graph::expr::expr_key(sheet, sel_id, pkey);
-                    let mut val = self.doc.meta.param_exprs.get(&fkey).cloned().unwrap_or_default();
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{plabel} ="));
-                        if ui.text_edit_singleline(&mut val).changed() {
-                            if val.trim().is_empty() {
-                                self.doc.meta.param_exprs.remove(&fkey);
-                            } else {
-                                self.doc.meta.param_exprs.insert(fkey, val);
-                            }
-                            expr_changed = true;
+                let active_exprs = numeric_keys
+                    .iter()
+                    .filter(|(pkey, _)| {
+                        self.doc
+                            .meta
+                            .param_exprs
+                            .contains_key(&crate::graph::expr::expr_key(sheet, sel_id, pkey))
+                    })
+                    .count();
+                egui::CollapsingHeader::new(format!("Expressions ({active_exprs})"))
+                    .id_salt(("inspector-fx", sel_id))
+                    .default_open(active_exprs > 0)
+                    .show(ui, |ui| {
+                        let mut expr_changed = false;
+                        for (pkey, plabel) in numeric_keys {
+                            let fkey = crate::graph::expr::expr_key(sheet, sel_id, pkey);
+                            let mut val =
+                                self.doc.meta.param_exprs.get(&fkey).cloned().unwrap_or_default();
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{plabel} ="));
+                                if ui.text_edit_singleline(&mut val).changed() {
+                                    if val.trim().is_empty() {
+                                        self.doc.meta.param_exprs.remove(&fkey);
+                                    } else {
+                                        self.doc.meta.param_exprs.insert(fkey, val);
+                                    }
+                                    expr_changed = true;
+                                }
+                            });
+                        }
+                        if expr_changed {
+                            self.dirty_eval = true;
                         }
                     });
-                }
-                if expr_changed {
-                    self.dirty_eval = true;
-                }
             }
         }
     }
 
     fn show_outliner_pane(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette_for_ui(ui);
         ui.horizontal(|ui| {
-            ui.label("Filter");
-            ui.text_edit_singleline(&mut self.outliner_filter);
+            ui.label(icons::rich(Icon::Search, 12.5, p.text_muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.outliner_filter)
+                    .hint_text("Filter nodes...")
+                    .desired_width(f32::INFINITY),
+            );
         });
         ui.separator();
         let q = self.outliner_filter.trim().to_lowercase();
@@ -1255,31 +1406,39 @@ impl MatGenApp {
                 let Some(snarl) = self.doc.snarl_at(s_idx) else {
                     continue;
                 };
-                ui.strong(format!("Sheet {}: {sheet_name}", s_idx + 1));
+                ui.strong(sheet_name);
                 for (nid, node) in snarl.node_ids() {
                     let title = node.display_title();
                     if !q.is_empty() && !title.to_lowercase().contains(&q) {
                         continue;
                     }
                     let f = self.doc.node_flags(s_idx, nid);
-                    let mut badges = String::new();
-                    if f.bypassed {
-                        badges.push_str(" [M]");
-                    }
-                    if f.frozen {
-                        badges.push_str(" [F]");
-                    }
-                    if f.mark_export {
-                        badges.push_str(" [E]");
-                    }
                     let selected =
                         self.doc.active_sheet == s_idx && self.doc.selected == Some(nid);
-                    if ui
-                        .selectable_label(selected, format!("  #{} {title}{badges}", nid.0))
-                        .clicked()
-                    {
-                        switch_target = Some((s_idx, nid));
-                    }
+                    ui.horizontal(|ui| {
+                        ui.label(icons::rich(
+                            icons::category_icon(node.category()),
+                            11.5,
+                            node.category().header_color(),
+                        ));
+                        if ui.selectable_label(selected, title).clicked() {
+                            switch_target = Some((s_idx, nid));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if f.mark_export {
+                                ui.label(icons::rich(Icon::Download, 11.0, p.text_muted))
+                                    .on_hover_text("Marked for Export");
+                            }
+                            if f.frozen {
+                                ui.label(icons::rich(Icon::Snowflake, 11.0, p.text_muted))
+                                    .on_hover_text("Frozen");
+                            }
+                            if f.bypassed {
+                                ui.label(icons::rich(Icon::VolumeX, 11.0, p.text_muted))
+                                    .on_hover_text("Bypassed");
+                            }
+                        });
+                    });
                 }
             }
         });
@@ -1291,90 +1450,114 @@ impl MatGenApp {
         }
 
         ui.separator();
-        ui.strong("Camera Bookmarks (Ctrl+1..9 Save / 1..9 Recall)");
-        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-            for slot in 0..9 {
-                ui.horizontal(|ui| {
-                    let label = self.camera_bookmarks[slot]
-                        .as_ref()
-                        .map(|b| format!("{}. {}", slot + 1, b.name))
-                        .unwrap_or_else(|| format!("{}. (Empty)", slot + 1));
-                    if ui
-                        .add_enabled(self.camera_bookmarks[slot].is_some(), egui::Button::new(label))
-                        .clicked()
-                    {
-                        if let Some(bm) = &self.camera_bookmarks[slot] {
-                            self.camera.apply_bookmark(bm);
+        let cam_saved = self.camera_bookmarks.iter().filter(|b| b.is_some()).count();
+        egui::CollapsingHeader::new(format!("Camera Bookmarks ({cam_saved}/9)"))
+            .default_open(false)
+            .show(ui, |ui| {
+                for slot in 0..9 {
+                    ui.horizontal(|ui| {
+                        let label = self.camera_bookmarks[slot]
+                            .as_ref()
+                            .map(|b| format!("{}. {}", slot + 1, b.name))
+                            .unwrap_or_else(|| format!("{}. Empty", slot + 1));
+                        if ui
+                            .add_enabled(self.camera_bookmarks[slot].is_some(), egui::Button::new(label))
+                            .clicked()
+                        {
+                            if let Some(bm) = &self.camera_bookmarks[slot] {
+                                self.camera.apply_bookmark(bm);
+                            }
                         }
-                    }
-                    if ui.small_button("Save").clicked() {
-                        self.camera_bookmarks[slot] =
-                            Some(self.camera.to_bookmark(format!("Cam {}", slot + 1)));
-                    }
-                });
-            }
-        });
-
-        ui.separator();
-        ui.strong("Graph Bookmarks (Ctrl+Shift+1..9)");
-        egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
-            for slot in 0..9 {
-                ui.horizontal(|ui| {
-                    let label = self.doc.meta.graph_bookmarks[slot]
-                        .as_ref()
-                        .map(|b| format!("{}. {} (S{})", slot + 1, b.name, b.sheet + 1))
-                        .unwrap_or_else(|| format!("{}. (Empty)", slot + 1));
-                    if ui
-                        .add_enabled(self.doc.meta.graph_bookmarks[slot].is_some(), egui::Button::new(label))
-                        .clicked()
-                    {
-                        if let Some(bm) = &self.doc.meta.graph_bookmarks[slot] {
-                            self.doc.active_sheet = bm.sheet.min(self.doc.sheet_count() - 1);
-                            self.doc.selected = bm.focus_node;
-                            self.selected_set = bm.focus_node.into_iter().collect();
+                        if icons::small_icon_button(ui, Icon::Bookmark, false, "Save Camera Bookmark")
+                            .clicked()
+                        {
+                            self.camera_bookmarks[slot] =
+                                Some(self.camera.to_bookmark(format!("Cam {}", slot + 1)));
                         }
-                    }
-                    if ui.small_button("Save").clicked() {
-                        self.doc.meta.graph_bookmarks[slot] = Some(GraphBookmark {
-                            name: format!("Branch {}", slot + 1),
-                            sheet: self.doc.active_sheet,
-                            focus_node: self.doc.selected,
-                        });
-                    }
-                });
-            }
-        });
-
-        ui.separator();
-        ui.strong("Global Variables");
-        ui.horizontal(|ui| {
-            ui.text_edit_singleline(&mut self.new_var_name);
-            if ui.small_button("+ Var").clicked() && !self.new_var_name.trim().is_empty() {
-                self.doc
-                    .meta
-                    .variables
-                    .entry(self.new_var_name.trim().to_string())
-                    .or_insert(1.0);
-                self.dirty_eval = true;
-            }
-        });
-        let var_keys: Vec<String> = self.doc.meta.variables.keys().cloned().collect();
-        for k in var_keys {
-            ui.horizontal(|ui| {
-                ui.label(&k);
-                if let Some(v) = self.doc.meta.variables.get_mut(&k) {
-                    if ui.add(egui::DragValue::new(v).speed(0.5)).changed() {
-                        self.dirty_eval = true;
-                    }
+                    });
                 }
             });
-        }
+
+        let graph_saved = self
+            .doc
+            .meta
+            .graph_bookmarks
+            .iter()
+            .filter(|b| b.is_some())
+            .count();
+        egui::CollapsingHeader::new(format!("Graph Bookmarks ({graph_saved}/9)"))
+            .default_open(false)
+            .show(ui, |ui| {
+                for slot in 0..9 {
+                    ui.horizontal(|ui| {
+                        let label = self.doc.meta.graph_bookmarks[slot]
+                            .as_ref()
+                            .map(|b| format!("{}. {} (S{})", slot + 1, b.name, b.sheet + 1))
+                            .unwrap_or_else(|| format!("{}. Empty", slot + 1));
+                        if ui
+                            .add_enabled(
+                                self.doc.meta.graph_bookmarks[slot].is_some(),
+                                egui::Button::new(label),
+                            )
+                            .clicked()
+                        {
+                            if let Some(bm) = &self.doc.meta.graph_bookmarks[slot] {
+                                self.doc.active_sheet = bm.sheet.min(self.doc.sheet_count() - 1);
+                                self.doc.selected = bm.focus_node;
+                                self.selected_set = bm.focus_node.into_iter().collect();
+                            }
+                        }
+                        if icons::small_icon_button(ui, Icon::Bookmark, false, "Save Graph Bookmark")
+                            .clicked()
+                        {
+                            self.doc.meta.graph_bookmarks[slot] = Some(GraphBookmark {
+                                name: format!("Branch {}", slot + 1),
+                                sheet: self.doc.active_sheet,
+                                focus_node: self.doc.selected,
+                            });
+                        }
+                    });
+                }
+            });
+
+        let var_count = self.doc.meta.variables.len();
+        egui::CollapsingHeader::new(format!("Variables ({var_count})"))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.text_edit_singleline(&mut self.new_var_name);
+                    if icons::small_icon_button(ui, Icon::Plus, false, "Add Variable").clicked()
+                        && !self.new_var_name.trim().is_empty()
+                    {
+                        self.doc
+                            .meta
+                            .variables
+                            .entry(self.new_var_name.trim().to_string())
+                            .or_insert(1.0);
+                        self.dirty_eval = true;
+                    }
+                });
+                let var_keys: Vec<String> = self.doc.meta.variables.keys().cloned().collect();
+                for k in var_keys {
+                    ui.horizontal(|ui| {
+                        ui.label(&k);
+                        if let Some(v) = self.doc.meta.variables.get_mut(&k) {
+                            if ui.add(egui::DragValue::new(v).speed(0.5)).changed() {
+                                self.dirty_eval = true;
+                            }
+                        }
+                    });
+                }
+            });
 
         if !self.diagnostics.is_empty() {
             ui.separator();
             ui.strong(format!("Diagnostics ({})", self.diagnostics.len()));
             for diag in self.diagnostics.clone() {
-                if ui.selectable_label(false, format!("[{}] {}", diag.code, diag.message)).clicked() {
+                if ui
+                    .selectable_label(false, format!("[{}] {}", diag.code, diag.message))
+                    .clicked()
+                {
                     self.doc.active_sheet = diag.sheet.min(self.doc.sheet_count() - 1);
                     self.doc.selected = Some(diag.node);
                     self.selected_set.clear();
@@ -1385,17 +1568,30 @@ impl MatGenApp {
     }
 
     fn show_export_dock_pane(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Build & Marked Export Targets");
-        ui.label(format!(
-            "Build Res: {}x{}  |  Preview: {}x{}",
-            self.doc.build_res, self.doc.build_res, self.doc.preview_res, self.doc.preview_res
-        ));
-        if ui.button("Open Export Game Pack Dialog...").clicked() {
+        let p = theme::palette_for_ui(ui);
+        ui.horizontal(|ui| {
+            ui.label(icons::rich(Icon::Monitor, 13.0, p.text_muted));
+            ui.label(format!(
+                "Preview {} · Build {}",
+                icons::res_short_label(self.doc.preview_res),
+                icons::res_short_label(self.doc.build_res)
+            ));
+        });
+        ui.add_space(4.0);
+        if icons::icon_text_button(
+            ui,
+            Icon::Download,
+            "Export Game Pack...",
+            true,
+            "Configure and export terrain maps, meshes & presets",
+        )
+        .clicked()
+        {
             self.export_dialog.settings.resolution = self.doc.build_res;
             self.export_dialog.open = true;
         }
         ui.separator();
-        ui.strong("Marked Nodes ([E])");
+        ui.strong("Marked Outputs");
         let mut toggle_unmark = None;
         let sheet_count = self.doc.sheet_count();
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1408,8 +1604,14 @@ impl MatGenApp {
                     if self.doc.node_flags(s_idx, nid).mark_export {
                         any = true;
                         ui.horizontal(|ui| {
-                            ui.label(format!("#{} {}", nid.0, node.display_title()));
-                            if ui.small_button("Unmark").clicked() {
+                            ui.label(icons::rich(
+                                icons::category_icon(node.category()),
+                                12.0,
+                                node.category().header_color(),
+                            ));
+                            ui.label(node.display_title());
+                            if icons::small_icon_button(ui, Icon::X, false, "Unmark Node").clicked()
+                            {
                                 toggle_unmark = Some((s_idx, nid));
                             }
                         });
@@ -1417,7 +1619,7 @@ impl MatGenApp {
                 }
             }
             if !any {
-                ui.weak("No nodes marked with (E). Select a node and press E to include it in marked/ export.");
+                ui.weak("Press E on a selected node to mark it for batch export.");
             }
         });
         if let Some((s_idx, nid)) = toggle_unmark {
@@ -2237,7 +2439,7 @@ impl MatGenApp {
             .w_full()
             .wrap(true)
             .align_items(FlexAlign::Center)
-            .gap(Vec2::new(6.0, 4.0))
+            .gap(Vec2::new(4.0, 4.0))
             .show(ui, |flex| {
                 let sheet_count = self.doc.sheet_count();
                 let mut switch_to = None;
@@ -2250,7 +2452,10 @@ impl MatGenApp {
                             if theme::pill_button(ui, &name, active).clicked() {
                                 switch_to = Some(idx);
                             }
-                            if idx > 0 && ui.small_button("x").on_hover_text("Remove sheet").clicked() {
+                            if idx > 0
+                                && icons::small_icon_button(ui, Icon::X, false, "Remove Sheet")
+                                    .clicked()
+                            {
                                 remove_sheet_idx = Some(idx);
                             }
                         });
@@ -2270,7 +2475,7 @@ impl MatGenApp {
                     }
                 }
                 flex.add_ui(item(), |ui| {
-                    if ui.button("+ Sheet").clicked() {
+                    if icons::small_icon_button(ui, Icon::Plus, false, "New Sheet").clicked() {
                         let before = self.doc.clone();
                         let next_num = self.doc.sheet_count();
                         self.doc.add_sheet(format!("Sheet {next_num}"));
@@ -2280,7 +2485,14 @@ impl MatGenApp {
                 });
 
                 flex.add_ui(item(), |ui| {
-                    if ui.button("+ Add Node (Space)").clicked() {
+                    if icons::icon_button(
+                        ui,
+                        Icon::Plus,
+                        self.quick_add_open,
+                        "Quick Add Node (Space / Tab)",
+                    )
+                    .clicked()
+                    {
                         self.quick_add_open = !self.quick_add_open;
                         self.quick_add_query.clear();
                     }
@@ -2288,26 +2500,29 @@ impl MatGenApp {
 
                 let can_group = self.can_group_selection();
                 flex.add_ui(item(), |ui| {
-                    if ui
-                        .add_enabled(
-                            can_group,
-                            egui::Button::new(format!("Group ({})", self.selected_set.len())),
-                        )
-                        .on_hover_text("Drag-box or Shift+Click nodes then group (Ctrl+G)")
-                        .clicked()
+                    let tip = if can_group {
+                        format!("Group {} Selected into Macro (Ctrl+G)", self.selected_set.len())
+                    } else {
+                        "Select nodes (box drag or Shift+Click) to group (Ctrl+G)".to_string()
+                    };
+                    if icons::icon_button_enabled(ui, can_group, Icon::Group, false, &tip).clicked()
                     {
                         self.group_selected_nodes();
                     }
                 });
 
                 flex.add_ui(item(), |ui| {
-                    if ui.button("Load Macro").clicked() {
+                    if icons::icon_button(ui, Icon::Package, false, "Load Macro (.tmacro.json)")
+                        .clicked()
+                    {
                         self.load_macro_dialog();
                     }
                 });
 
                 flex.add_ui(item(), |ui| {
-                    if ui.button("Pin Output").clicked() {
+                    if icons::icon_button(ui, Icon::Pin, false, "Inspect Output Node in 3D")
+                        .clicked()
+                    {
                         if let Some((s_idx, out_id)) = self.doc.find_output_node_global() {
                             self.doc.inspected_sheet = s_idx;
                             self.doc.inspected = Some((out_id, 0));
@@ -2317,7 +2532,14 @@ impl MatGenApp {
                 });
 
                 flex.add_ui(item(), |ui| {
-                    if ui.button("Layout").on_hover_text("Auto-arrange graph nodes left-to-right").clicked() {
+                    if icons::icon_button(
+                        ui,
+                        Icon::LayoutGrid,
+                        false,
+                        "Auto-Layout Graph Left-to-Right",
+                    )
+                    .clicked()
+                    {
                         let before = self.doc.clone();
                         auto_layout_snarl(self.doc.active_snarl_mut());
                         self.history.push_discrete(before);
@@ -2325,10 +2547,167 @@ impl MatGenApp {
                 });
 
                 flex.add_ui(item(), |ui| {
-                    if ui
-                        .add_enabled(!self.selected_set.is_empty(), egui::Button::new("+ Frame"))
-                        .on_hover_text("Add backdrop frame around selected nodes")
-                        .clicked()
+                    if icons::icon_button(
+                        ui,
+                        Icon::Magnet,
+                        self.canvas.snap_to_grid,
+                        "Snap to Grid (16px) & Smart Guides · Hold Alt while dragging to bypass",
+                    )
+                    .clicked()
+                    {
+                        self.canvas.snap_to_grid = !self.canvas.snap_to_grid;
+                        self.canvas.smart_guides = self.canvas.snap_to_grid;
+                    }
+                });
+
+                flex.add_ui(item(), |ui| {
+                    let can_align = self.selected_set.len() >= 2;
+                    let can_distribute = self.selected_set.len() >= 3;
+                    let align_id = ui.make_persistent_id("graph-align-popup");
+                    let open = egui::Popup::is_id_open(ui.ctx(), align_id);
+                    let resp = icons::icon_button_enabled(
+                        ui,
+                        can_align,
+                        Icon::AlignLeft,
+                        open,
+                        "Align & Distribute Selected Nodes",
+                    );
+                    if can_align {
+                        let sizes = self.canvas.node_graph_sizes();
+                        let grid_step = self.canvas.grid_step;
+                        egui::Popup::from_toggle_button_response(&resp)
+                            .id(align_id)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                            .show(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    for (icon, tip, axis) in [
+                                        (Icon::AlignLeft, "Align Left Edges", AlignAxis::Left),
+                                        (Icon::AlignCenterH, "Align Horizontal Centers", AlignAxis::CenterX),
+                                        (Icon::AlignRight, "Align Right Edges", AlignAxis::Right),
+                                        (Icon::AlignTop, "Align Top Edges", AlignAxis::Top),
+                                        (Icon::AlignCenterV, "Align Vertical Centers", AlignAxis::CenterY),
+                                        (Icon::AlignBottom, "Align Bottom Edges", AlignAxis::Bottom),
+                                    ] {
+                                        if icons::icon_button(ui, icon, false, tip).clicked() {
+                                            let before = self.doc.clone();
+                                            let sel = self.selected_set.clone();
+                                            if align_nodes(self.doc.active_snarl_mut(), &sel, &sizes, axis) > 0 {
+                                                self.history.push_discrete(before);
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.add_space(3.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    if icons::icon_button_enabled(
+                                        ui,
+                                        can_distribute,
+                                        Icon::DistributeH,
+                                        false,
+                                        "Distribute Horizontally (3+ nodes)",
+                                    )
+                                    .clicked()
+                                    {
+                                        let before = self.doc.clone();
+                                        let sel = self.selected_set.clone();
+                                        if distribute_nodes(
+                                            self.doc.active_snarl_mut(),
+                                            &sel,
+                                            &sizes,
+                                            DistributeAxis::Horizontal,
+                                        ) > 0
+                                        {
+                                            self.history.push_discrete(before);
+                                        }
+                                    }
+                                    if icons::icon_button_enabled(
+                                        ui,
+                                        can_distribute,
+                                        Icon::DistributeV,
+                                        false,
+                                        "Distribute Vertically (3+ nodes)",
+                                    )
+                                    .clicked()
+                                    {
+                                        let before = self.doc.clone();
+                                        let sel = self.selected_set.clone();
+                                        if distribute_nodes(
+                                            self.doc.active_snarl_mut(),
+                                            &sel,
+                                            &sizes,
+                                            DistributeAxis::Vertical,
+                                        ) > 0
+                                        {
+                                            self.history.push_discrete(before);
+                                        }
+                                    }
+                                    if icons::icon_button(
+                                        ui,
+                                        Icon::Magnet,
+                                        false,
+                                        "Snap Selected to Grid",
+                                    )
+                                    .clicked()
+                                    {
+                                        let before = self.doc.clone();
+                                        let sel = self.selected_set.clone();
+                                        if snap_nodes_to_grid(self.doc.active_snarl_mut(), &sel, grid_step) > 0 {
+                                            self.history.push_discrete(before);
+                                        }
+                                    }
+                                });
+                            });
+                    }
+                });
+
+                flex.add_ui(item(), |ui| {
+                    let wire_id = ui.make_persistent_id("graph-wire-style-popup");
+                    let open = egui::Popup::is_id_open(ui.ctx(), wire_id);
+                    let resp = icons::icon_button(
+                        ui,
+                        Icon::Spline,
+                        open || self.wire_style != GraphWireStyle::Spline,
+                        &format!(
+                            "Wire Style: {} · Double-click any wire to add a Blueprint spline point",
+                            self.wire_style.label()
+                        ),
+                    );
+                    egui::Popup::from_toggle_button_response(&resp)
+                        .id(wire_id)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                        .show(|ui| {
+                            ui.label(egui::RichText::new("Wire Routing").strong().small());
+                            for &ws in GraphWireStyle::ALL {
+                                if ui
+                                    .selectable_label(self.wire_style == ws, ws.label())
+                                    .clicked()
+                                {
+                                    self.wire_style = ws;
+                                    theme::apply_wire_style(&mut self.snarl_style, ws);
+                                }
+                            }
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(
+                                    "Double-click wire: add point\nDelete point: dissolve & keep wire",
+                                )
+                                .small()
+                                .weak(),
+                            );
+                        });
+                });
+
+                flex.add_ui(item(), |ui| {
+                    if icons::icon_button_enabled(
+                        ui,
+                        !self.selected_set.is_empty(),
+                        Icon::Frame,
+                        false,
+                        "Add Backdrop Frame Around Selection",
+                    )
+                    .clicked()
                     {
                         let sheet = self.doc.active_sheet;
                         let mut min_p = [f32::INFINITY, f32::INFINITY];
@@ -2356,22 +2735,40 @@ impl MatGenApp {
                 });
 
                 flex.add_ui(item(), |ui| {
-                    if theme::pill_button(ui, "Knife (K)", self.canvas.knife_mode)
-                        .on_hover_text("Drag across wires to cut (or Alt+Shift+Drag)")
-                        .clicked()
+                    if icons::icon_button(
+                        ui,
+                        Icon::Scissors,
+                        self.canvas.knife_mode,
+                        "Knife Wire Cut Mode (K) or Alt+Shift+Drag",
+                    )
+                    .clicked()
                     {
                         self.canvas.knife_mode = !self.canvas.knife_mode;
                     }
                 });
 
                 flex.add_ui(item(), |ui| {
-                    if theme::pill_button(ui, "Map", self.canvas.show_minimap).clicked() {
+                    if icons::icon_button(
+                        ui,
+                        Icon::Map,
+                        self.canvas.show_minimap,
+                        "Toggle Graph Minimap",
+                    )
+                    .clicked()
+                    {
                         self.canvas.show_minimap = !self.canvas.show_minimap;
                     }
                 });
 
                 flex.add_ui(item(), |ui| {
-                    if theme::pill_button(ui, "Thumbs", self.canvas.show_thumbnails).clicked() {
+                    if icons::icon_button(
+                        ui,
+                        Icon::Image,
+                        self.canvas.show_thumbnails,
+                        "Toggle Node Preview Thumbnails",
+                    )
+                    .clicked()
+                    {
                         self.canvas.show_thumbnails = !self.canvas.show_thumbnails;
                     }
                 });
@@ -2388,10 +2785,10 @@ impl MatGenApp {
                     .count();
                 if err_cnt > 0 || warn_cnt > 0 {
                     flex.add_ui(item(), |ui| {
-                        let col = if err_cnt > 0 {
-                            egui::Color32::from_rgb(239, 68, 68)
+                        let (icon, col) = if err_cnt > 0 {
+                            (Icon::AlertCircle, egui::Color32::from_rgb(239, 68, 68))
                         } else {
-                            egui::Color32::from_rgb(245, 158, 11)
+                            (Icon::AlertTriangle, egui::Color32::from_rgb(245, 158, 11))
                         };
                         let tip = self
                             .diagnostics
@@ -2399,12 +2796,17 @@ impl MatGenApp {
                             .map(|d| format!("[{}] {}", d.code, d.message))
                             .collect::<Vec<_>>()
                             .join("\n");
-                        ui.label(
-                            egui::RichText::new(format!("{err_cnt} err · {warn_cnt} warn"))
-                                .size(11.0)
-                                .strong()
-                                .color(col),
-                        )
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            ui.label(icons::rich(icon, 13.0, col));
+                            ui.label(
+                                egui::RichText::new(format!("{}", err_cnt + warn_cnt))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(col),
+                            );
+                        })
+                        .response
                         .on_hover_text(tip);
                     });
                 }
@@ -2413,10 +2815,8 @@ impl MatGenApp {
 
                 flex.add_ui(item(), |ui| {
                     let muted = theme::palette(self.theme_mode).text_muted;
-                    ui.label(
-                        egui::RichText::new("Drag empty: box select | Middle/Alt+Drag: pan | Drag pin->empty: new node")
-                            .size(11.0)
-                            .color(muted),
+                    ui.label(icons::rich(Icon::HelpCircle, 13.5, muted)).on_hover_text(
+                        "Drag empty: Box select · Ctrl+A: Select all · Drag selected/backdrop header: Move group\nHold Alt while dragging: Bypass 16px snap & guides · Arrow keys: Nudge\nMiddle/Alt+Drag empty: Pan · Drag pin->empty: Add & wire · K: Cut wires",
                     );
                 });
             });
@@ -2424,6 +2824,7 @@ impl MatGenApp {
         ui.separator();
 
         let before_graph = self.doc.clone();
+        let was_dragging = self.canvas.is_dragging_nodes();
         let prev_inspected = (self.doc.inspected_sheet, self.doc.inspected);
         let active_sheet = self.doc.active_sheet;
         let mut graph_changed = false;
@@ -2436,6 +2837,7 @@ impl MatGenApp {
         }
         let show_thumbs = self.canvas.show_thumbnails;
         let mut node_flags = std::mem::take(&mut self.doc.node_flags);
+        let mut backdrops = std::mem::take(&mut self.doc.backdrops);
         let mut compare_node = self.doc.compare_node;
         let snarl_ref = if active_sheet == 0 || active_sheet - 1 >= self.doc.extra_sheets.len() {
             &mut self.doc.snarl
@@ -2449,7 +2851,7 @@ impl MatGenApp {
                 diagnostics: &self.diagnostics,
                 cook_ms: &self.node_cook_ms,
                 thumbnails: &thumb_ids,
-                backdrops: &self.doc.backdrops,
+                backdrops: &mut backdrops,
                 show_thumbnails: show_thumbs,
             };
             show_snarl_with_marquee(
@@ -2470,7 +2872,13 @@ impl MatGenApp {
             );
         }
         self.doc.node_flags = node_flags;
+        self.doc.backdrops = backdrops;
         self.doc.compare_node = compare_node;
+
+        let is_dragging = self.canvas.is_dragging_nodes();
+        if !was_dragging && is_dragging {
+            self.drag_undo_doc = Some(before_graph.clone());
+        }
 
         if self.vp_settings.lock_preview {
             self.doc.inspected_sheet = prev_inspected.0;
@@ -2480,8 +2888,15 @@ impl MatGenApp {
         }
 
         if graph_changed {
-            self.history.push_discrete(before_graph);
+            let snap = self.drag_undo_doc.take().unwrap_or(before_graph);
+            self.history.push_discrete(snap);
             self.dirty_eval = true;
+        } else if self.canvas.layout_changed {
+            let snap = self.drag_undo_doc.take().unwrap_or(before_graph);
+            self.history.push_discrete(snap);
+        }
+        if !is_dragging {
+            self.drag_undo_doc = None;
         }
         if let Some(gid) = expand_req {
             self.handle_group_action(InspectorAction::ExpandGroup(gid), ui.ctx());
@@ -2687,7 +3102,7 @@ impl eframe::App for MatGenApp {
                                 close_after = true;
                             }
                         }
-                        let builtins: [(&str, fn(&mut Self, &egui::Context)); 4] = [
+                        let builtins: [(&str, fn(&mut Self, &egui::Context)); 6] = [
                             ("Action: Export Game Pack...", |app, _| {
                                 app.export_dialog.open = true;
                             }),
@@ -2695,6 +3110,24 @@ impl eframe::App for MatGenApp {
                                 let before = app.doc.clone();
                                 auto_layout_snarl(app.doc.active_snarl_mut());
                                 app.history.push_discrete(before);
+                            }),
+                            ("Action: Snap Nodes to Grid", |app, _| {
+                                let before = app.doc.clone();
+                                let sel = app.selected_set.clone();
+                                let step = app.canvas.grid_step;
+                                if snap_nodes_to_grid(app.doc.active_snarl_mut(), &sel, step) > 0 {
+                                    app.history.push_discrete(before);
+                                }
+                            }),
+                            ("Action: Select All Nodes (Ctrl+A)", |app, _| {
+                                let ids: Vec<NodeId> = app
+                                    .doc
+                                    .active_snarl()
+                                    .node_ids()
+                                    .map(|(id, _)| id)
+                                    .collect();
+                                app.selected_set = ids.iter().copied().collect();
+                                app.doc.selected = ids.first().copied();
                             }),
                             ("Action: Toggle Light / Dark Theme", |app, ctx| {
                                 let next = app.theme_mode.toggle();

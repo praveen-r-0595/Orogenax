@@ -383,7 +383,7 @@ impl ViewportRenderer {
             cache: None,
         });
 
-        let grid = create_clipmap_mesh(&device, 4, 48);
+        let grid = create_clipmap_mesh(&device, 5, 64);
         let water_quad = create_water_quad(&device);
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewport-uniform"),

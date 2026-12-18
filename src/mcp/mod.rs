@@ -688,7 +688,7 @@ pub fn execute_tool(ctx: &mut ToolContext<'_>, tool: &str, args: &Value) -> Resu
 
         "matgen_evaluate" => {
             if let Some(res) = args.get("resolution").and_then(|v| v.as_u64()) {
-                let r = (res as u32).clamp(128, 2048);
+                let r = (res as u32).clamp(128, 4096);
                 if ctx.doc.preview_res != r {
                     ctx.doc.preview_res = r;
                     ctx.engine.clear_cache();

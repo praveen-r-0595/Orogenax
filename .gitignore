@@ -13,3 +13,7 @@ Thumbs.db
 # Local logs and crash dumps
 *.log
 *.dmp
+
+# Graphify knowledge graph output
+graphify-out/
+.graphify_*

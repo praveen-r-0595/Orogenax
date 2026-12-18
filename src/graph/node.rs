@@ -54,13 +54,13 @@ impl NodeCategory {
 
     pub fn header_color(self) -> Color32 {
         match self {
-            Self::Primitive => Color32::from_rgb(37, 99, 235),
-            Self::Modifier => Color32::from_rgb(13, 148, 136),
-            Self::Erosion => Color32::from_rgb(234, 88, 12),
-            Self::Mask => Color32::from_rgb(217, 119, 6),
-            Self::Color => Color32::from_rgb(225, 29, 72),
-            Self::Workflow => Color32::from_rgb(99, 102, 241),
-            Self::Output => Color32::from_rgb(5, 150, 105),
+            Self::Primitive => Color32::from_rgb(76, 139, 245),
+            Self::Modifier => Color32::from_rgb(56, 178, 172),
+            Self::Erosion => Color32::from_rgb(232, 121, 63),
+            Self::Mask => Color32::from_rgb(217, 165, 58),
+            Self::Color => Color32::from_rgb(219, 92, 126),
+            Self::Workflow => Color32::from_rgb(138, 128, 232),
+            Self::Output => Color32::from_rgb(62, 184, 132),
         }
     }
 }
@@ -853,6 +853,9 @@ pub enum TerrainNode {
         name: String,
         socket: SocketType,
     },
+    Reroute {
+        socket: SocketType,
+    },
     Group {
         name: String,
         def_json: String,
@@ -1098,6 +1101,7 @@ impl TerrainNode {
             Self::SplatStack { .. } => "SplatStack",
             Self::PortalOut { .. } => "PortalOut",
             Self::PortalIn { .. } => "PortalIn",
+            Self::Reroute { .. } => "Reroute",
             Self::Group { .. } => "Group",
             Self::FileInput { .. } => "FileInput",
             Self::Sculpt { .. } => "Sculpt",
@@ -1186,9 +1190,10 @@ impl TerrainNode {
             | Self::SplatStack { .. }
             | Self::ChannelPacker { .. }
             | Self::SatelliteColor { .. } => NodeCategory::Color,
-            Self::PortalOut { .. } | Self::PortalIn { .. } | Self::Group { .. } => {
-                NodeCategory::Workflow
-            }
+            Self::PortalOut { .. }
+            | Self::PortalIn { .. }
+            | Self::Group { .. }
+            | Self::Reroute { .. } => NodeCategory::Workflow,
             Self::Output => NodeCategory::Output,
         }
     }
@@ -1335,6 +1340,7 @@ impl TerrainNode {
                 p("Height", SocketType::Heightfield, true),
             ],
             Self::PortalOut { socket, .. } => vec![p("In", *socket, false)],
+            Self::Reroute { socket } => vec![p("In", *socket, true)],
             Self::Group { inputs, .. } => inputs
                 .iter()
                 .map(|(n, s)| PinSpec::new(n, *s, false))
@@ -1468,7 +1474,9 @@ impl TerrainNode {
                 p("IdWeight", SocketType::Color, false),
             ],
             Self::PortalOut { .. } | Self::Output => Vec::new(),
-            Self::PortalIn { socket, .. } => vec![p("Out", *socket, false)],
+            Self::PortalIn { socket, .. } | Self::Reroute { socket } => {
+                vec![p("Out", *socket, false)]
+            }
             Self::Group { outputs, .. } => outputs
                 .iter()
                 .map(|(n, s)| PinSpec::new(n, *s, false))
@@ -1904,6 +1912,9 @@ impl TerrainNode {
             }
             Self::PortalOut { name, socket } | Self::PortalIn { name, socket } => {
                 name.hash(state);
+                socket.hash(state);
+            }
+            Self::Reroute { socket } => {
                 socket.hash(state);
             }
             Self::AssetScatter {
@@ -2590,6 +2601,12 @@ impl TerrainNode {
         }
     }
 
+    pub fn default_reroute() -> Self {
+        Self::Reroute {
+            socket: SocketType::Heightfield,
+        }
+    }
+
     pub fn default_file_input() -> Self {
         Self::FileInput {
             path: String::new(),
@@ -2896,6 +2913,7 @@ impl TerrainNode {
             NodeCatalogEntry { name: "SatelliteColor", shortcode: "sat", category: NodeCategory::Color, make: Self::default_satellite_color },
             NodeCatalogEntry { name: "PortalOut", shortcode: "po", category: NodeCategory::Workflow, make: Self::default_portal_out },
             NodeCatalogEntry { name: "PortalIn", shortcode: "pi", category: NodeCategory::Workflow, make: Self::default_portal_in },
+            NodeCatalogEntry { name: "Reroute", shortcode: "rr", category: NodeCategory::Workflow, make: Self::default_reroute },
             NodeCatalogEntry { name: "Output", shortcode: "o", category: NodeCategory::Output, make: || Self::Output },
         ]
     }

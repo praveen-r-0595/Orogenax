@@ -485,7 +485,7 @@ impl GpuEngine {
             cache: HashMap::new(),
             spilled_cache: HashMap::new(),
             lru_tick: 0,
-            cache_budget_bytes: 512 * 1024 * 1024,
+            cache_budget_bytes: 1024 * 1024 * 1024,
             disk_spill_dir: None,
             node_cook_ms: HashMap::new(),
             scatter_clouds: HashMap::new(),
@@ -616,6 +616,7 @@ impl GpuEngine {
         self.node_cook_ms.clear();
         self.scatter_clouds.clear();
         self.scatter_instances.clear();
+        self.erosion_scratch = None;
     }
 
     pub fn cache_bytes(&self) -> u64 {
@@ -1176,6 +1177,28 @@ impl GpuEngine {
             let field = portal_bus
                 .get(name)
                 .map(|(_, f)| f.clone())
+                .unwrap_or_else(|| match socket {
+                    SocketType::Color => dummy_c.clone(),
+                    _ => dummy_s.clone(),
+                });
+            self.cache.insert(
+                (scope, node_id, 0),
+                CachedOutput {
+                    hash: node_hash,
+                    resolution,
+                    field,
+                    last_used_tick: tick,
+                    frozen,
+                    heavy: false,
+                },
+            );
+            return (0, 1, false);
+        }
+
+        if let TerrainNode::Reroute { socket } = node {
+            let field = input_fields
+                .first()
+                .and_then(|f| f.clone())
                 .unwrap_or_else(|| match socket {
                     SocketType::Color => dummy_c.clone(),
                     _ => dummy_s.clone(),
@@ -3250,6 +3273,7 @@ impl GpuEngine {
                 }
                 TerrainNode::PortalOut { .. }
                 | TerrainNode::PortalIn { .. }
+                | TerrainNode::Reroute { .. }
                 | TerrainNode::Group { .. }
                 | TerrainNode::FileInput { .. }
                 | TerrainNode::Output => {}

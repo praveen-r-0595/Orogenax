@@ -5,6 +5,7 @@ use eframe::egui::{
 
 use crate::app::{LayoutPreset, StudioTab};
 use crate::graph::presets::PresetKind;
+use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ThemeMode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +21,8 @@ pub enum ChromeAction {
     DeleteSelected,
     QuickAddNode,
     OpenCommandPalette,
+    SelectAllNodes,
+    SnapToGrid,
     NewSheet,
     PinOutput,
     ClearCache,
@@ -135,6 +138,7 @@ pub fn show_title_bar(
     state: &ChromeState<'_>,
     actions: &mut Vec<ChromeAction>,
 ) -> egui::Response {
+    icons::ensure_icon_fonts(ui.ctx());
     let p = theme::palette(state.theme_mode);
     let is_max = ui
         .ctx()
@@ -161,7 +165,7 @@ pub fn show_title_bar(
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(format!("— {}", state.doc_title))
-                        .size(12.0)
+                        .size(11.5)
                         .color(p.text_muted),
                 );
 
@@ -191,25 +195,12 @@ pub fn show_title_bar(
                             ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
                         }
 
-                        ui.add_space(8.0);
-                        let toggle_label = match state.theme_mode {
-                            ThemeMode::Dark => "Theme: Dark",
-                            ThemeMode::Light => "Theme: Light",
+                        ui.add_space(6.0);
+                        let (theme_icon, tip) = match state.theme_mode {
+                            ThemeMode::Dark => (Icon::Sun, "Switch to Light Theme"),
+                            ThemeMode::Light => (Icon::Moon, "Switch to Dark Theme"),
                         };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(toggle_label)
-                                        .size(11.0)
-                                        .color(p.text_primary),
-                                )
-                                .fill(p.bg_elevated)
-                                .stroke(Stroke::new(1.0, p.border_subtle))
-                                .corner_radius(CornerRadius::same(12)),
-                            )
-                            .on_hover_text("Switch between Dark and Light studio themes")
-                            .clicked()
-                        {
+                        if icons::icon_button(ui, theme_icon, false, tip).clicked() {
                             actions.push(ChromeAction::SetTheme(state.theme_mode.toggle()));
                         }
 
@@ -242,6 +233,7 @@ pub fn show_menu_bar(
     state: &ChromeState<'_>,
     actions: &mut Vec<ChromeAction>,
 ) -> egui::Response {
+    icons::ensure_icon_fonts(ui.ctx());
     let p = theme::palette(state.theme_mode);
     let panel_resp = egui::Panel::top("matgen-menu-bar")
         .exact_size(28.0)
@@ -335,6 +327,15 @@ pub fn show_menu_bar(
                         ui.close();
                     }
                     ui.separator();
+                    if ui.button("Select All Nodes  (Ctrl+A)").clicked() {
+                        actions.push(ChromeAction::SelectAllNodes);
+                        ui.close();
+                    }
+                    if ui.button("Snap Nodes to Grid").clicked() {
+                        actions.push(ChromeAction::SnapToGrid);
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button("Clear GPU Cache & Re-evaluate").clicked() {
                         actions.push(ChromeAction::ClearCache);
                         ui.close();
@@ -399,28 +400,30 @@ pub fn show_menu_bar(
                 });
 
                 ui.menu_button("Build", |ui| {
-                    ui.menu_button(format!("Preview Res ({})", state.preview_res), |ui| {
-                        for res in [256u32, 512, 1024] {
-                            if ui
-                                .radio(state.preview_res == res, format!("{res} x {res}"))
-                                .clicked()
-                            {
-                                actions.push(ChromeAction::SetPreviewRes(res));
-                                ui.close();
+                    ui.menu_button(
+                        format!("Preview ({})", icons::res_short_label(state.preview_res)),
+                        |ui| {
+                            for res in [256u32, 512, 1024, 2048, 4096] {
+                                let label = format!("{res} x {res} ({})", icons::res_short_label(res));
+                                if ui.radio(state.preview_res == res, label).clicked() {
+                                    actions.push(ChromeAction::SetPreviewRes(res));
+                                    ui.close();
+                                }
                             }
-                        }
-                    });
-                    ui.menu_button(format!("Build Res ({})", state.build_res), |ui| {
-                        for res in [512u32, 1024, 2048, 4096] {
-                            if ui
-                                .radio(state.build_res == res, format!("{res} x {res}"))
-                                .clicked()
-                            {
-                                actions.push(ChromeAction::SetBuildRes(res));
-                                ui.close();
+                        },
+                    );
+                    ui.menu_button(
+                        format!("Build ({})", icons::res_short_label(state.build_res)),
+                        |ui| {
+                            for res in [512u32, 1024, 2048, 4096, 8192] {
+                                let label = format!("{res} x {res} ({})", icons::res_short_label(res));
+                                if ui.radio(state.build_res == res, label).clicked() {
+                                    actions.push(ChromeAction::SetBuildRes(res));
+                                    ui.close();
+                                }
                             }
-                        }
-                    });
+                        },
+                    );
                     ui.separator();
                     if ui.button("Export Game Pack...").clicked() {
                         actions.push(ChromeAction::OpenExport);
@@ -429,47 +432,92 @@ pub fn show_menu_bar(
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if theme::primary_button(ui, "Export Game Pack").clicked() {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let (dl_fam, dl_ch) = icons::glyph(Icon::Download);
+                    let mut exp_job = egui::text::LayoutJob::default();
+                    exp_job.append(
+                        &dl_ch.to_string(),
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::new(12.0, egui::FontFamily::Name(dl_fam.into())),
+                            color: p.text_on_primary,
+                            ..Default::default()
+                        },
+                    );
+                    exp_job.append(
+                        " Export",
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::proportional(11.5),
+                            color: p.text_on_primary,
+                            ..Default::default()
+                        },
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new(exp_job)
+                                .fill(p.accent_primary)
+                                .stroke(Stroke::new(1.0, p.border_strong))
+                                .corner_radius(CornerRadius::same(5)),
+                        )
+                        .on_hover_text("Export Game Pack")
+                        .clicked()
+                    {
                         actions.push(ChromeAction::OpenExport);
                     }
 
                     let mut build_res = state.build_res;
                     egui::ComboBox::from_id_salt("menu-build-res")
-                        .width(64.0)
-                        .selected_text(format!("{build_res}"))
+                        .width(48.0)
+                        .selected_text(icons::res_short_label(build_res))
                         .show_ui(ui, |ui| {
-                            for res in [512u32, 1024, 2048, 4096, 8192, 16384] {
-                                if ui.selectable_value(&mut build_res, res, format!("{res}")).changed() {
+                            for res in [512u32, 1024, 2048, 4096, 8192] {
+                                if ui
+                                    .selectable_value(
+                                        &mut build_res,
+                                        res,
+                                        icons::res_short_label(res),
+                                    )
+                                    .changed()
+                                {
                                     actions.push(ChromeAction::SetBuildRes(res));
                                 }
                             }
-                        });
-                    ui.label(egui::RichText::new("Build:").size(11.5).color(p.text_muted));
+                        })
+                        .response
+                        .on_hover_text("Bake / Export Resolution (up to 8K)");
+                    ui.label(icons::rich(Icon::Cpu, 12.5, p.text_muted))
+                        .on_hover_text("Build Resolution");
 
                     let mut prev_res = state.preview_res;
                     egui::ComboBox::from_id_salt("menu-preview-res")
-                        .width(56.0)
-                        .selected_text(format!("{prev_res}"))
+                        .width(48.0)
+                        .selected_text(icons::res_short_label(prev_res))
                         .show_ui(ui, |ui| {
-                            for res in [256u32, 512, 1024] {
-                                if ui.selectable_value(&mut prev_res, res, format!("{res}")).changed() {
+                            for res in [256u32, 512, 1024, 2048, 4096] {
+                                if ui
+                                    .selectable_value(
+                                        &mut prev_res,
+                                        res,
+                                        icons::res_short_label(res),
+                                    )
+                                    .changed()
+                                {
                                     actions.push(ChromeAction::SetPreviewRes(res));
                                 }
                             }
-                        });
-                    ui.label(egui::RichText::new("Preview:").size(11.5).color(p.text_muted));
+                        })
+                        .response
+                        .on_hover_text("Viewport Preview Resolution (up to 4K)");
+                    ui.label(icons::rich(Icon::Eye, 12.5, p.text_muted))
+                        .on_hover_text("Preview Resolution");
 
-                    if ui
-                        .add_enabled(state.can_redo, egui::Button::new("Redo"))
-                        .on_hover_text("Ctrl+Y")
+                    if icons::icon_button_enabled(ui, state.can_redo, Icon::Redo, false, "Redo (Ctrl+Y)")
                         .clicked()
                     {
                         actions.push(ChromeAction::Redo);
                     }
-                    if ui
-                        .add_enabled(state.can_undo, egui::Button::new("Undo"))
-                        .on_hover_text("Ctrl+Z")
+                    if icons::icon_button_enabled(ui, state.can_undo, Icon::Undo, false, "Undo (Ctrl+Z)")
                         .clicked()
                     {
                         actions.push(ChromeAction::Undo);
@@ -492,6 +540,7 @@ pub fn show_status_bar(
     state: &ChromeState<'_>,
     actions: &mut Vec<ChromeAction>,
 ) -> egui::Response {
+    icons::ensure_icon_fonts(ui.ctx());
     let p = theme::palette(state.theme_mode);
     let panel_resp = egui::Panel::bottom("matgen-status-bar")
         .exact_size(24.0)
@@ -512,92 +561,91 @@ pub fn show_status_bar(
                 let status_text = state.status_msg.unwrap_or("Ready");
                 ui.label(
                     egui::RichText::new(status_text)
-                        .size(11.5)
+                        .size(11.0)
                         .color(p.text_primary),
                 );
                 if let Some((node_name, pct)) = state.eval_progress {
                     ui.separator();
                     ui.label(
                         egui::RichText::new(format!(
-                            "Computing {node_name} ({:.0}%)",
+                            "{node_name} {:.0}%",
                             (pct * 100.0).clamp(0.0, 100.0)
                         ))
                         .size(11.0)
                         .color(p.text_primary),
                     );
-                    if ui.small_button("Cancel").clicked() {
+                    if icons::small_icon_button(ui, Icon::X, false, "Cancel Evaluation").clicked() {
                         actions.push(ChromeAction::CancelEval);
                     }
                 }
                 ui.separator();
                 ui.label(
-                    egui::RichText::new(format!("Sheet: {}", state.sheet_name))
-                        .size(11.5)
+                    egui::RichText::new(state.sheet_name)
+                        .size(11.0)
                         .color(p.text_muted),
-                );
+                )
+                .on_hover_text("Active Graph Sheet");
 
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(state.theme_mode.label())
-                                    .size(11.0)
-                                    .color(p.text_primary),
-                            )
-                            .fill(p.bg_elevated)
-                            .stroke(Stroke::new(1.0, p.border_subtle))
-                            .corner_radius(CornerRadius::same(10)),
-                        )
-                        .on_hover_text("Toggle Dark / Light Theme")
-                        .clicked()
-                    {
-                        actions.push(ChromeAction::SetTheme(state.theme_mode.toggle()));
-                    }
+                    ui.spacing_mut().item_spacing.x = 6.0;
 
-                    ui.separator();
                     ui.label(
                         egui::RichText::new(format!(
-                            "Cache {:.1} MB",
+                            "{:.0}MB",
                             state.cache_bytes as f64 / (1024.0 * 1024.0)
                         ))
                         .monospace()
-                        .size(11.0)
+                        .size(10.5)
                         .color(p.text_muted),
-                    );
+                    )
+                    .on_hover_text("GPU Cache Usage");
+                    ui.label(icons::rich(Icon::HardDrive, 11.5, p.text_muted));
+
                     ui.separator();
                     ui.label(
-                        egui::RichText::new(format!("GPU {:.1} ms", state.eval_ms))
+                        egui::RichText::new(format!("{:.1}ms", state.eval_ms))
                             .monospace()
-                            .size(11.0)
+                            .size(10.5)
                             .color(p.text_primary),
-                    );
+                    )
+                    .on_hover_text("Last Evaluation Time");
+                    ui.label(icons::rich(Icon::Zap, 11.5, p.text_muted));
+
                     ui.separator();
                     ui.label(
                         egui::RichText::new(format!(
-                            "{}px / {}px",
-                            state.preview_res, state.build_res
+                            "{}/{}",
+                            icons::res_short_label(state.preview_res),
+                            icons::res_short_label(state.build_res)
                         ))
                         .monospace()
-                        .size(11.0)
+                        .size(10.5)
                         .color(p.text_muted),
-                    );
+                    )
+                    .on_hover_text("Preview / Build Resolution");
+                    ui.label(icons::rich(Icon::Monitor, 11.5, p.text_muted));
+
                     ui.separator();
                     ui.label(
-                        egui::RichText::new(format!("Pin: {}", state.inspected_label))
+                        egui::RichText::new(state.inspected_label)
                             .monospace()
-                            .size(11.0)
+                            .size(10.5)
                             .color(p.text_muted),
-                    );
+                    )
+                    .on_hover_text("Inspected Node Output");
+                    ui.label(icons::rich(Icon::Pin, 11.5, p.text_muted));
+
                     ui.separator();
                     ui.label(
                         egui::RichText::new(format!(
-                            "{} nodes · {} wires · {} sel",
+                            "{}·{} ({})",
                             state.node_count, state.wire_count, state.selected_count
                         ))
-                        .size(11.0)
+                        .size(10.5)
                         .color(p.text_muted),
-                    );
+                    )
+                    .on_hover_text("Nodes · Wires · Selected");
+                    ui.label(icons::rich(Icon::Layers, 11.5, p.text_muted));
                 });
             });
         });

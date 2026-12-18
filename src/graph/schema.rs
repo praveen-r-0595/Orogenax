@@ -803,7 +803,7 @@ impl TerrainNodeMeta for TerrainNode {
             Self::AssetScatter { .. } => ASSET_SCATTER_SCHEMA,
             Self::SplatStack { .. } => SPLAT_STACK_SCHEMA,
             Self::PortalOut { .. } | Self::PortalIn { .. } => PORTAL_SCHEMA,
-            Self::Group { .. } | Self::Output => EMPTY_SCHEMA,
+            Self::Group { .. } | Self::Reroute { .. } | Self::Output => EMPTY_SCHEMA,
             Self::FileInput { .. } => FILE_INPUT_SCHEMA,
             Self::Sculpt { .. } => SCULPT_SCHEMA,
             Self::Stamp { .. } => STAMP_SCHEMA,

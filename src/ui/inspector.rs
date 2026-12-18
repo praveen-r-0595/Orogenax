@@ -4,6 +4,7 @@ use egui_snarl::NodeId;
 
 use crate::graph::node::{BiomePreset, ColorStop, SocketType, TerrainNode};
 use crate::graph::schema::{ParamDescriptor, ParamKind, ParamValue, TerrainNodeMeta};
+use crate::ui::icons::{self, Icon};
 use crate::ui::theme;
 
 pub struct Preview2D {
@@ -55,6 +56,7 @@ pub fn show_inspector_pane(
     scatter_count: Option<usize>,
     preview: Option<&Preview2D>,
 ) -> InspectorOutput {
+    icons::ensure_icon_fonts(ui.ctx());
     let mut out = InspectorOutput {
         params_changed: false,
         inspect_requested: None,
@@ -63,9 +65,10 @@ pub fn show_inspector_pane(
 
     let p = theme::palette_for_ui(ui);
     let (Some(node_id), Some(node)) = (selected, node) else {
-        theme::section_card(ui, "NO NODE SELECTED", |ui| {
+        theme::section_card(ui, "SELECTION", |ui| {
             ui.label(
-                egui::RichText::new("Click a node, or drag-box on empty canvas to multi-select.")
+                egui::RichText::new("Select a node to edit parameters.")
+                    .size(11.5)
                     .color(p.text_muted),
             );
         });
@@ -77,36 +80,22 @@ pub fn show_inspector_pane(
     };
 
     ui.horizontal(|ui| {
+        let cat = node.category();
+        ui.label(icons::rich(icons::category_icon(cat), 15.0, cat.header_color()))
+            .on_hover_text(cat.label());
         ui.heading(node.title());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let cat = node.category();
-            egui::Frame::new()
-                .fill(cat.header_color())
-                .corner_radius(4.0)
-                .inner_margin(egui::Margin::symmetric(6, 2))
-                .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(cat.label())
-                            .size(11.0)
-                            .color(egui::Color32::WHITE),
-                    );
-                });
+            if icons::icon_button(ui, Icon::Grid3x3, false, "3x3 Seed Explorer")
+                .clicked()
+            {
+                out.action = Some(InspectorAction::OpenSeedExplorer(node_id));
+            }
+            if icons::icon_button(ui, Icon::Eye, false, "Inspect in 3D Viewport (D)").clicked() {
+                out.inspect_requested = Some((node_id, 0));
+            }
         });
     });
-
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        if theme::pill_button(ui, "Inspect in 3D", false).clicked() {
-            out.inspect_requested = Some((node_id, 0));
-        }
-        if theme::pill_button(ui, "Mutate 3x3", false)
-            .on_hover_text("Open 3x3 Seed Variation Matrix for this node")
-            .clicked()
-        {
-            out.action = Some(InspectorAction::OpenSeedExplorer(node_id));
-        }
-    });
-    ui.add_space(6.0);
 
     egui::ScrollArea::vertical()
         .id_salt("inspector-scroll")
@@ -236,7 +225,7 @@ fn seed_row(ui: &mut egui::Ui, seed: &mut u32, tooltip: &str) -> bool {
             .add(egui::DragValue::new(seed).range(0..=999_999))
             .on_hover_text(tooltip)
             .changed();
-        if ui.button("Random").clicked() {
+        if icons::icon_button(ui, Icon::Dice5, false, "Randomize Seed").clicked() {
             *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223) % 100_000;
             changed = true;
         }
@@ -392,7 +381,9 @@ fn draw_single_param(
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.strong(desc.label);
-                if stops.len() < 8 && ui.button("+ Stop").clicked() {
+                if stops.len() < 8
+                    && icons::small_icon_button(ui, Icon::Plus, false, "Add Color Stop").clicked()
+                {
                     stops.push(ColorStop {
                         pos: 0.5,
                         color: [0.5, 0.5, 0.5, 1.0],
@@ -413,7 +404,7 @@ fn draw_single_param(
                     c |= ui
                         .add(egui::Slider::new(&mut stop.pos, 0.0..=1.0).max_decimals(2))
                         .changed();
-                    if idx > 0 && ui.button("X").clicked() {
+                    if idx > 0 && icons::small_icon_button(ui, Icon::X, false, "Remove Stop").clicked() {
                         remove_idx = Some(idx);
                     }
                 });
@@ -432,7 +423,7 @@ fn draw_single_param(
             ui.separator();
             ui.horizontal(|ui| {
                 ui.strong(format!("{} ({})", desc.label, points.len()));
-                if ui.button("+ Pt").clicked() {
+                if icons::small_icon_button(ui, Icon::Plus, false, "Add Curve Point").clicked() {
                     let next = points
                         .last()
                         .map(|p| [(p[0] + 0.08).min(0.95), (p[1] + 0.08).min(0.95)])
@@ -440,7 +431,9 @@ fn draw_single_param(
                     points.push(next);
                     c = true;
                 }
-                if points.len() > 2 && ui.button("- Last").clicked() {
+                if points.len() > 2
+                    && icons::small_icon_button(ui, Icon::Minus, false, "Remove Last Point").clicked()
+                {
                     points.pop();
                     c = true;
                 }
@@ -559,6 +552,24 @@ fn draw_node_extras(
                     });
             }
         }
+        TerrainNode::Reroute { socket } => {
+            let sock_label = match socket {
+                SocketType::Heightfield => "Heightfield",
+                SocketType::Mask => "Mask",
+                SocketType::Color => "Color",
+            };
+            ui.horizontal(|ui| {
+                ui.label("Routed Signal");
+                ui.colored_label(socket.color(), sock_label);
+            });
+            ui.label(
+                egui::RichText::new(
+                    "Drag knot to route spline · Double-click any wire to add points · Delete to dissolve",
+                )
+                .small()
+                .weak(),
+            );
+        }
         TerrainNode::Group {
             name,
             inputs,
@@ -572,10 +583,26 @@ fn draw_node_extras(
             ui.label(format!("Inputs: {}   Outputs: {}", inputs.len(), outputs.len()));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.button("Expand / Ungroup").clicked() {
+                if icons::icon_text_button(
+                    ui,
+                    Icon::Ungroup,
+                    "Expand",
+                    false,
+                    "Expand Group back into individual nodes",
+                )
+                .clicked()
+                {
                     action = Some(InspectorAction::ExpandGroup(node_id));
                 }
-                if ui.button("Save Macro...").clicked() {
+                if icons::icon_text_button(
+                    ui,
+                    Icon::Save,
+                    "Save Macro",
+                    false,
+                    "Save Group as reusable .tmacro.json",
+                )
+                .clicked()
+                {
                     action = Some(InspectorAction::SaveMacro(node_id));
                 }
             });

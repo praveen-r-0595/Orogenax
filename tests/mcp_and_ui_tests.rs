@@ -49,6 +49,8 @@ fn run_snarl_frame(
                 dropped_wire_menu_shown: &mut dropped_shown,
                 lock_transform: None,
                 to_global: egui::emath::TSTransform::IDENTITY,
+                crisp_scale: 1.0,
+                dark_mode: true,
                 palette: theme::palette(ThemeMode::Dark),
                 overlays: None,
             };
@@ -288,6 +290,8 @@ fn test_node_selection_and_inspector_seed_headless() {
                     dropped_wire_menu_shown: &mut dropped_shown,
                     lock_transform: None,
                     to_global: egui::emath::TSTransform::IDENTITY,
+                    crisp_scale: 1.0,
+                    dark_mode: true,
                     palette: theme::palette(ThemeMode::Dark),
                     overlays: None,
                 };
@@ -1044,4 +1048,804 @@ fn test_view05_layout_presets_and_vram_hud() {
     });
     out.textures_delta.clear();
     assert!(status_ok);
+}
+
+#[test]
+fn test_iconflow_all_lucide_icons_resolve() {
+    use iconflow::{try_icon, Pack, Size, Style};
+    use orogenax::ui::icons::{glyph, Icon};
+
+    for &icon in Icon::ALL {
+        let res = try_icon(Pack::Lucide, icon.lucide_name(), Style::Regular, Size::Regular);
+        assert!(
+            res.is_ok(),
+            "Lucide icon slug '{}' for {:?} failed to resolve: {:?}",
+            icon.lucide_name(),
+            icon,
+            res.err()
+        );
+        let (_, ch) = glyph(icon);
+        assert_ne!(ch, '?', "Icon {:?} fell back to '?'", icon);
+    }
+}
+
+#[test]
+fn test_ui_non_selectable_labels_and_enlarged_pin_hit_zone() {
+    use orogenax::graph::viewer::StudioPin;
+
+    assert!(StudioPin::PIN_HIT_SIZE >= 24.0);
+
+    let ctx = egui::Context::default();
+    for (mode, e_theme) in [
+        (ThemeMode::Dark, egui::Theme::Dark),
+        (ThemeMode::Light, egui::Theme::Light),
+    ] {
+        theme::apply_theme(&ctx, mode);
+        assert!(
+            !ctx.style_of(e_theme).interaction.selectable_labels,
+            "{mode:?} theme must disable selectable_labels globally"
+        );
+    }
+
+    theme::apply_theme(&ctx, ThemeMode::Dark);
+    let mut doc = build_preset(PresetKind::AlpinePeaks);
+    let mountain_id = doc
+        .snarl
+        .node_ids()
+        .find(|(_, n)| matches!(n, TerrainNode::Mountain { .. }))
+        .map(|(id, _)| id)
+        .unwrap();
+
+    let mut selected_set = HashSet::new();
+    let mut canvas = SnarlCanvasState::default();
+    let style = theme::snarl_style(ThemeMode::Dark);
+
+    let run_frame = |raw: RawInput,
+                         doc: &mut orogenax::graph::GraphDoc,
+                         selected_set: &mut HashSet<NodeId>,
+                         canvas: &mut SnarlCanvasState|
+     -> bool {
+        let mut graph_changed = false;
+        let mut expand_req = None;
+        let mut save_macro_req = None;
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                show_snarl_with_marquee(
+                    ui,
+                    &mut doc.snarl,
+                    &style,
+                    "test-enlarged-pin",
+                    &mut doc.selected,
+                    selected_set,
+                    0,
+                    &mut doc.inspected,
+                    &mut doc.inspected_sheet,
+                    canvas,
+                    &mut graph_changed,
+                    &mut expand_req,
+                    &mut save_macro_req,
+                    None,
+                );
+            });
+        });
+        out.textures_delta.clear();
+        canvas.dropped_wire_menu_shown
+    };
+
+    for i in 0..3 {
+        run_frame(
+            base_input(i as f64 * 0.05, vec![]),
+            &mut doc,
+            &mut selected_set,
+            &mut canvas,
+        );
+    }
+
+    let pin_pos = *canvas
+        .out_pin_screen_pos
+        .get(&OutPinId {
+            node: mountain_id,
+            output: 0,
+        })
+        .expect("Mountain output pin pos recorded");
+    // 9px offset from pin center: outside old 8px pin rect, inside new 26x26 StudioPin zone!
+    let offset_pin_pos = pin_pos + Vec2::new(9.0, 0.0);
+    let drop_pos = pos2(550.0, 520.0);
+
+    run_frame(
+        base_input(0.20, vec![egui::Event::PointerMoved(offset_pin_pos)]),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+    run_frame(
+        base_input(
+            0.25,
+            vec![egui::Event::PointerButton {
+                pos: offset_pin_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        ),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+    run_frame(
+        base_input(0.30, vec![egui::Event::PointerMoved(drop_pos)]),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+    let shown_a = run_frame(
+        base_input(
+            0.35,
+            vec![egui::Event::PointerButton {
+                pos: drop_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        ),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+    let shown_b = run_frame(
+        base_input(0.40, vec![]),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+    assert!(
+        shown_a || shown_b,
+        "Drag starting 9px from edge pin center must still open dropped-wire menu"
+    );
+}
+
+#[test]
+fn test_4k_preview_and_8k_build_support() {
+    use orogenax::engine::GpuEngine;
+    use orogenax::export::heightmap::compute_min_max;
+    use orogenax::graph::GraphDoc;
+
+    let mut doc = GraphDoc::default();
+    doc.snarl = egui_snarl::Snarl::new();
+    let perlin = doc
+        .snarl
+        .insert_node(pos2(80.0, 120.0), TerrainNode::default_perlin());
+    let out = doc.snarl.insert_node(pos2(360.0, 120.0), TerrainNode::Output);
+    doc.snarl.connect(
+        OutPinId { node: perlin, output: 0 },
+        InPinId { node: out, input: 0 },
+    );
+    doc.preview_res = 4096;
+    doc.build_res = 8192;
+
+    let mut engine = GpuEngine::new_headless().expect("Headless GPU adapter required");
+    let eval_4k = engine.evaluate(&doc, 4096);
+    assert!(eval_4k.nodes_dispatched >= 1);
+    let (h_4k, _, _) = engine.get_output_node_fields(&doc);
+    let h_4k = h_4k.expect("4K preview height output field");
+    assert_eq!(h_4k.width, 4096);
+    assert_eq!(h_4k.height, 4096);
+
+    let h_8k = engine
+        .evaluate_tiled_heightfield(&doc, 8192, 2048)
+        .expect("8K tiled heightfield evaluation");
+    assert_eq!(h_8k.len(), 8192 * 8192);
+    let (mn, mx) = compute_min_max(&h_8k);
+    assert!(mn.is_finite() && mx.is_finite() && mx > mn);
+
+    let mut mcp_state = McpEngineState::new().expect("MCP state");
+    mcp_state.doc = doc;
+    let resp = handle_jsonrpc_headless(
+        &mut mcp_state,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": { "name": "matgen_evaluate", "arguments": { "resolution": 4096 } }
+        }),
+    )
+    .unwrap();
+    assert_eq!(resp["result"]["isError"], false);
+    let payload: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["resolution"], 4096);
+    assert_eq!(payload["height_stats"]["width"], 4096);
+}
+
+#[test]
+fn test_graph_group_drag_snap_and_smart_guides_headless() {
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, ThemeMode::Dark);
+    let mut doc = build_preset(PresetKind::AlpinePeaks);
+    let mountain_id = doc
+        .snarl
+        .node_ids()
+        .find(|(_, n)| matches!(n, TerrainNode::Mountain { .. }))
+        .map(|(id, _)| id)
+        .unwrap();
+    let ridged_id = doc
+        .snarl
+        .node_ids()
+        .find(|(_, n)| matches!(n, TerrainNode::Ridged { .. }))
+        .map(|(id, _)| id)
+        .unwrap();
+
+    // Put Mountain & Ridged in selected_set
+    let mut selected_set = HashSet::new();
+    selected_set.insert(mountain_id);
+    selected_set.insert(ridged_id);
+    doc.selected = Some(mountain_id);
+
+    // Move an unselected Perlin node away from AlpinePeaks nodes to test magnetic smart-guide snap unambiguously
+    let perlin_id = doc.snarl.insert_node(pos2(720.0, 520.0), TerrainNode::default_perlin());
+
+    let mut canvas = SnarlCanvasState::default();
+    let style = theme::snarl_style(ThemeMode::Dark);
+
+    let run_frame = |raw: RawInput,
+                     doc: &mut orogenax::graph::GraphDoc,
+                     selected_set: &mut HashSet<NodeId>,
+                     canvas: &mut SnarlCanvasState| {
+        let mut graph_changed = false;
+        let mut expand_req = None;
+        let mut save_macro_req = None;
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                show_snarl_with_marquee(
+                    ui,
+                    &mut doc.snarl,
+                    &style,
+                    "test-group-drag",
+                    &mut doc.selected,
+                    selected_set,
+                    0,
+                    &mut doc.inspected,
+                    &mut doc.inspected_sheet,
+                    canvas,
+                    &mut graph_changed,
+                    &mut expand_req,
+                    &mut save_macro_req,
+                    None,
+                );
+            });
+        });
+        out.textures_delta.clear();
+    };
+
+    for i in 0..3 {
+        run_frame(
+            base_input(i as f64 * 0.05, vec![]),
+            &mut doc,
+            &mut selected_set,
+            &mut canvas,
+        );
+    }
+
+    let m0 = doc.snarl.get_node_info(mountain_id).unwrap().pos;
+    let r0 = doc.snarl.get_node_info(ridged_id).unwrap().pos;
+    let m_rect = canvas.node_screen_rects[&mountain_id];
+    let grab = m_rect.center();
+    let move_to = grab + Vec2::new(82.0, 46.0);
+
+    run_frame(
+        base_input(0.20, vec![egui::Event::PointerMoved(grab)]),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+    run_frame(
+        base_input(
+            0.25,
+            vec![egui::Event::PointerButton {
+                pos: grab,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        ),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+    run_frame(
+        base_input(0.30, vec![egui::Event::PointerMoved(move_to)]),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+    run_frame(
+        base_input(
+            0.35,
+            vec![egui::Event::PointerButton {
+                pos: move_to,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        ),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+
+    let m1 = doc.snarl.get_node_info(mountain_id).unwrap().pos;
+    let r1 = doc.snarl.get_node_info(ridged_id).unwrap().pos;
+    let dm = m1 - m0;
+    let dr = r1 - r0;
+
+    assert!(
+        dm.x > 60.0 && dm.y > 30.0,
+        "Dragged anchor node Mountain must move cleanly (dm={dm:?})"
+    );
+    assert!(
+        (dm - dr).length() < 1e-2,
+        "Both selected nodes must move together with identical delta: dm={dm:?}, dr={dr:?}"
+    );
+    assert!(
+        selected_set.contains(&mountain_id) && selected_set.contains(&ridged_id),
+        "Group selection must stay intact after group drag"
+    );
+    assert!(canvas.layout_changed, "layout_changed must signal on drag completion");
+
+    // Verify snapping when no guide overrides axis (grid_step = 16.0)
+    // Now drag Perlin? Actually test smart-guide align by dragging Mountain close to Perlin Y (260.0)
+    let perlin_y = doc.snarl.get_node_info(perlin_id).unwrap().pos.y;
+    let m2_rect = canvas.node_screen_rects[&mountain_id];
+    let grab2 = m2_rect.center();
+    let scale = canvas.last_transform.scaling;
+    let near_perlin_y = pos2(grab2.x, grab2.y + ((perlin_y - m1.y) + 4.0) * scale);
+    run_frame(
+        base_input(0.45, vec![egui::Event::PointerMoved(grab2)]),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+    run_frame(
+        base_input(
+            0.50,
+            vec![egui::Event::PointerButton {
+                pos: grab2,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        ),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+    run_frame(
+        base_input(0.55, vec![egui::Event::PointerMoved(near_perlin_y)]),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+    let m_aligned = doc.snarl.get_node_info(mountain_id).unwrap().pos;
+    assert!(
+        (m_aligned.y - perlin_y).abs() < 0.5,
+        "Smart alignment guide must magnetically snap Mountain.y ({}) to Perlin.y ({perlin_y})",
+        m_aligned.y
+    );
+    run_frame(
+        base_input(
+            0.60,
+            vec![egui::Event::PointerButton {
+                pos: near_perlin_y,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        ),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+}
+
+#[test]
+fn test_graph_align_distribute_snap_and_nudge() {
+    use orogenax::graph::ops::{
+        align_nodes, distribute_nodes, nudge_nodes, snap_nodes_to_grid, AlignAxis, DistributeAxis,
+    };
+
+    let mut snarl = egui_snarl::Snarl::new();
+    let a = snarl.insert_node(pos2(23.0, 41.0), TerrainNode::default_perlin());
+    let b = snarl.insert_node(pos2(211.0, 117.0), TerrainNode::default_perlin());
+    let c = snarl.insert_node(pos2(387.0, 293.0), TerrainNode::default_perlin());
+
+    let mut sel = HashSet::new();
+    sel.insert(a);
+    sel.insert(b);
+    sel.insert(c);
+
+    let mut sizes = HashMap::new();
+    sizes.insert(a, Vec2::new(160.0, 80.0));
+    sizes.insert(b, Vec2::new(160.0, 80.0));
+    sizes.insert(c, Vec2::new(160.0, 80.0));
+
+    // Snap to 16px grid
+    snap_nodes_to_grid(&mut snarl, &sel, 16.0);
+    assert_eq!(snarl.get_node_info(a).unwrap().pos, pos2(16.0, 48.0));
+    assert_eq!(snarl.get_node_info(b).unwrap().pos, pos2(208.0, 112.0));
+    assert_eq!(snarl.get_node_info(c).unwrap().pos, pos2(384.0, 288.0));
+
+    // Nudge
+    nudge_nodes(&mut snarl, &sel, Vec2::new(16.0, -16.0));
+    assert_eq!(snarl.get_node_info(a).unwrap().pos, pos2(32.0, 32.0));
+
+    // Distribute horizontally evenly between A (32) and C (400) -> B should land at 216
+    distribute_nodes(&mut snarl, &sel, &sizes, DistributeAxis::Horizontal);
+    let bx = snarl.get_node_info(b).unwrap().pos.x;
+    assert!((bx - 216.0).abs() < 1e-3, "Expected B.x=216, got {bx}");
+
+    // Align Top -> all Y == min_y (32.0)
+    align_nodes(&mut snarl, &sel, &sizes, AlignAxis::Top);
+    for id in [a, b, c] {
+        assert!((snarl.get_node_info(id).unwrap().pos.y - 32.0).abs() < 1e-3);
+    }
+
+    // Distribute Vertically after restoring Y spread
+    snarl.get_node_info_mut(b).unwrap().pos.y = 70.0;
+    snarl.get_node_info_mut(c).unwrap().pos.y = 232.0;
+    distribute_nodes(&mut snarl, &sel, &sizes, DistributeAxis::Vertical);
+    let by = snarl.get_node_info(b).unwrap().pos.y;
+    assert!((by - 132.0).abs() < 1e-3, "Expected B.y=132, got {by}");
+
+    // Align Left -> all X == 32.0
+    align_nodes(&mut snarl, &sel, &sizes, AlignAxis::Left);
+    for id in [a, b, c] {
+        assert!((snarl.get_node_info(id).unwrap().pos.x - 32.0).abs() < 1e-3);
+    }
+
+    // Align CenterX & Right & CenterY & Bottom smoke
+    snarl.get_node_info_mut(c).unwrap().pos = pos2(432.0, 232.0);
+    align_nodes(&mut snarl, &sel, &sizes, AlignAxis::Right);
+    assert!((snarl.get_node_info(a).unwrap().pos.x - 432.0).abs() < 1e-3);
+    align_nodes(&mut snarl, &sel, &sizes, AlignAxis::Bottom);
+    assert!((snarl.get_node_info(a).unwrap().pos.y - 232.0).abs() < 1e-3);
+    align_nodes(&mut snarl, &sel, &sizes, AlignAxis::CenterX);
+    align_nodes(&mut snarl, &sel, &sizes, AlignAxis::CenterY);
+}
+
+#[test]
+fn test_graph_crisp_high_dpi_style_and_layout_headless() {
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let style = theme::snarl_style(mode);
+        assert_eq!(style.crisp_magnified_text, Some(true));
+        assert_eq!(style.max_scale, Some(theme::SNARL_CRISP_SCALE));
+        let hf = style.header_frame.expect("header_frame must be explicitly set");
+        assert_eq!(hf.corner_radius.sw, 0, "header_frame bottom-left corner must be flush");
+        assert_eq!(hf.corner_radius.se, 0, "header_frame bottom-right corner must be flush");
+        let nf = style.node_frame.expect("node_frame must be set");
+        assert!(nf.shadow.blur > 0, "node_frame must have subtle elevation shadow");
+    }
+
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, ThemeMode::Dark);
+    let mut doc = build_preset(PresetKind::AlpinePeaks);
+    let mountain_id = doc
+        .snarl
+        .node_ids()
+        .find(|(_, n)| matches!(n, TerrainNode::Mountain { .. }))
+        .map(|(id, _)| id)
+        .unwrap();
+    let combine_id = doc
+        .snarl
+        .node_ids()
+        .find(|(_, n)| matches!(n, TerrainNode::Combine { .. }))
+        .map(|(id, _)| id)
+        .unwrap();
+
+    let expected_m_pos = doc.snarl.get_node_info(mountain_id).unwrap().pos;
+    let expected_c_pos = doc.snarl.get_node_info(combine_id).unwrap().pos;
+
+    let mut selected_set = HashSet::new();
+    let mut canvas = SnarlCanvasState::default();
+    let style = theme::snarl_style(ThemeMode::Dark);
+
+    for i in 0..3 {
+        let mut graph_changed = false;
+        let mut expand_req = None;
+        let mut save_macro_req = None;
+        let mut out = ctx.run_ui(base_input(i as f64 * 0.05, vec![]), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                show_snarl_with_marquee(
+                    ui,
+                    &mut doc.snarl,
+                    &style,
+                    "test-crisp-layout",
+                    &mut doc.selected,
+                    &mut selected_set,
+                    0,
+                    &mut doc.inspected,
+                    &mut doc.inspected_sheet,
+                    &mut canvas,
+                    &mut graph_changed,
+                    &mut expand_req,
+                    &mut save_macro_req,
+                    None,
+                );
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    assert_eq!(
+        doc.snarl.get_node_info(mountain_id).unwrap().pos,
+        expected_m_pos,
+        "crisp_magnified_text scaling must preserve exact logical Mountain pos"
+    );
+    assert_eq!(
+        doc.snarl.get_node_info(combine_id).unwrap().pos,
+        expected_c_pos,
+        "crisp_magnified_text scaling must preserve exact logical Combine pos"
+    );
+
+    let r_m = canvas.node_screen_rects[&mountain_id];
+    let r_c = canvas.node_screen_rects[&combine_id];
+    assert!(
+        !r_m.intersects(r_c),
+        "Mountain {r_m:?} and Combine {r_c:?} screen rects must not overlap"
+    );
+}
+
+#[test]
+fn test_blueprint_reroute_spline_double_click_drag_dissolve_and_gpu_passthrough() {
+    use orogenax::engine::buffers::read_scalar_field;
+    use orogenax::engine::GpuEngine;
+    use orogenax::export::heightmap::compute_min_max;
+    use orogenax::graph::node::SocketType;
+    use orogenax::graph::ops::{
+        dissolve_reroute_node, hit_test_wire_screen, insert_reroute_on_wire,
+    };
+    use orogenax::graph::propagate_reroute_socket;
+    use orogenax::graph::GraphDoc;
+    use orogenax::ui::theme::{apply_wire_style, GraphWireStyle};
+
+    // 1. Wire style presets apply cleanly to SnarlStyle
+    let mut test_style = theme::snarl_style(ThemeMode::Dark);
+    for ws in GraphWireStyle::ALL {
+        apply_wire_style(&mut test_style, *ws);
+        assert_eq!(test_style.wire_style, Some(ws.to_snarl_wire_style()));
+    }
+
+    // 2. Build Mountain -> Output graph, verify GPU parity through Reroute & dissolve back
+    let mut doc = GraphDoc::default();
+    doc.snarl = egui_snarl::Snarl::new();
+    let mountain = doc
+        .snarl
+        .insert_node(pos2(80.0, 160.0), TerrainNode::default_mountain());
+    let out = doc.snarl.insert_node(pos2(440.0, 160.0), TerrainNode::Output);
+    let m_out = OutPinId {
+        node: mountain,
+        output: 0,
+    };
+    let o_in = InPinId {
+        node: out,
+        input: 0,
+    };
+    doc.snarl.connect(m_out, o_in);
+
+    let mut engine = GpuEngine::new_headless().expect("Headless GPU adapter");
+    let _ = engine.evaluate(&doc, 256);
+    let (h_base, _, _) = engine.get_output_node_fields(&doc);
+    let base_vals = read_scalar_field(&engine.device, &engine.queue, &h_base.unwrap());
+    let (bmin, bmax) = compute_min_max(&base_vals);
+
+    let reroute_id = insert_reroute_on_wire(&mut doc.snarl, m_out, o_in, pos2(260.0, 168.0))
+        .expect("insert_reroute_on_wire must split Mountain -> Output");
+    assert!(matches!(
+        doc.snarl.get_node(reroute_id),
+        Some(TerrainNode::Reroute {
+            socket: SocketType::Heightfield
+        })
+    ));
+    let eval_rr = engine.evaluate(&doc, 256);
+    assert_eq!(
+        eval_rr.nodes_dispatched, 0,
+        "Cached Mountain + pass-through Reroute must dispatch 0 extra GPU passes"
+    );
+    let (h_rr, _, _) = engine.get_output_node_fields(&doc);
+    let rr_vals = read_scalar_field(&engine.device, &engine.queue, &h_rr.unwrap());
+    let (rmin, rmax) = compute_min_max(&rr_vals);
+    assert!((bmin - rmin).abs() < 1e-5 && (bmax - rmax).abs() < 1e-5);
+
+    // Propagate Color socket across Reroute chain
+    propagate_reroute_socket(&mut doc.snarl, reroute_id, SocketType::Color);
+    assert!(matches!(
+        doc.snarl.get_node(reroute_id),
+        Some(TerrainNode::Reroute {
+            socket: SocketType::Color
+        })
+    ));
+    propagate_reroute_socket(&mut doc.snarl, reroute_id, SocketType::Heightfield);
+
+    // Dissolve Reroute restores Mountain -> Output directly
+    assert!(dissolve_reroute_node(&mut doc.snarl, reroute_id));
+    assert!(doc.snarl.get_node(reroute_id).is_none());
+    let direct: Vec<_> = doc.snarl.wires().collect();
+    assert_eq!(direct, vec![(m_out, o_in)]);
+
+    // 3. Headless egui double-click on wire + hit_test_wire_screen + drag Reroute knot
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, ThemeMode::Dark);
+    let mut selected_set = HashSet::new();
+    let mut canvas = SnarlCanvasState::default();
+    let style = theme::snarl_style(ThemeMode::Dark);
+
+    let run_frame = |raw: RawInput,
+                     doc: &mut GraphDoc,
+                     selected_set: &mut HashSet<NodeId>,
+                     canvas: &mut SnarlCanvasState| {
+        let mut graph_changed = false;
+        let mut expand_req = None;
+        let mut save_macro_req = None;
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                show_snarl_with_marquee(
+                    ui,
+                    &mut doc.snarl,
+                    &style,
+                    "test-reroute-dbl",
+                    &mut doc.selected,
+                    selected_set,
+                    0,
+                    &mut doc.inspected,
+                    &mut doc.inspected_sheet,
+                    canvas,
+                    &mut graph_changed,
+                    &mut expand_req,
+                    &mut save_macro_req,
+                    None,
+                );
+            });
+        });
+        out.textures_delta.clear();
+    };
+
+    for i in 0..3 {
+        run_frame(
+            base_input(i as f64 * 0.05, vec![]),
+            &mut doc,
+            &mut selected_set,
+            &mut canvas,
+        );
+    }
+
+    let p_from = canvas.out_pin_screen_pos[&m_out];
+    let p_to = canvas.in_pin_screen_pos[&o_in];
+    let mid = pos2((p_from.x + p_to.x) * 0.5, (p_from.y + p_to.y) * 0.5);
+    assert_eq!(
+        hit_test_wire_screen(
+            &doc.snarl,
+            &canvas.out_pin_screen_pos,
+            &canvas.in_pin_screen_pos,
+            mid,
+            egui_snarl::ui::WireStyle::Bezier5,
+            48.0 * canvas.last_transform.scaling,
+            true,
+            true,
+            12.0,
+        ),
+        Some((m_out, o_in))
+    );
+    assert_eq!(
+        hit_test_wire_screen(
+            &doc.snarl,
+            &canvas.out_pin_screen_pos,
+            &canvas.in_pin_screen_pos,
+            mid + Vec2::new(0.0, 200.0),
+            egui_snarl::ui::WireStyle::Bezier5,
+            48.0 * canvas.last_transform.scaling,
+            true,
+            true,
+            12.0,
+        ),
+        None
+    );
+
+    let initial_tx = canvas.last_transform;
+
+    // Simulate double-click on wire midpoint
+    run_frame(
+        base_input(0.20, vec![egui::Event::PointerMoved(mid)]),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+    for (t, pressed) in [(0.22, true), (0.24, false), (0.28, true), (0.30, false)] {
+        run_frame(
+            base_input(
+                t,
+                vec![egui::Event::PointerButton {
+                    pos: mid,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            ),
+            &mut doc,
+            &mut selected_set,
+            &mut canvas,
+        );
+    }
+    run_frame(
+        base_input(0.32, vec![]),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+
+    let dbl_reroute = doc
+        .snarl
+        .node_ids()
+        .find(|(_, n)| matches!(n, TerrainNode::Reroute { .. }))
+        .map(|(id, _)| id)
+        .expect("Double-clicking wire must insert a TerrainNode::Reroute");
+    assert!(
+        selected_set.contains(&dbl_reroute),
+        "Newly inserted Reroute knot must be selected"
+    );
+    assert!(
+        (canvas.last_transform.scaling - initial_tx.scaling).abs() < 1e-3,
+        "Double-clicking wire must NOT trigger zoom-to-fit camera jump"
+    );
+
+    // Drag the new Reroute knot downward to bend the spline
+    let rr_pos0 = doc.snarl.get_node_info(dbl_reroute).unwrap().pos;
+    let rr_rect = canvas.node_screen_rects[&dbl_reroute];
+    let grab = rr_rect.center();
+    let drag_to = grab + Vec2::new(0.0, 64.0);
+    run_frame(
+        base_input(0.40, vec![egui::Event::PointerMoved(grab)]),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+    run_frame(
+        base_input(
+            0.42,
+            vec![egui::Event::PointerButton {
+                pos: grab,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        ),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+    run_frame(
+        base_input(0.46, vec![egui::Event::PointerMoved(drag_to)]),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+    run_frame(
+        base_input(
+            0.48,
+            vec![egui::Event::PointerButton {
+                pos: drag_to,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        ),
+        &mut doc,
+        &mut selected_set,
+        &mut canvas,
+    );
+    let rr_pos1 = doc.snarl.get_node_info(dbl_reroute).unwrap().pos;
+    assert!(
+        rr_pos1.y - rr_pos0.y > 30.0,
+        "Dragging Reroute knot center must move knot cleanly (before={}, after={})",
+        rr_pos0.y,
+        rr_pos1.y
+    );
 }

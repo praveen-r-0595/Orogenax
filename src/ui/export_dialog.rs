@@ -7,6 +7,7 @@ use crate::export::{
     presets::{apply_preset_to_settings, compute_ue5_z_scale, snap_ue5_resolution, EnginePreset},
     ExportSettings, NormalConvention,
 };
+use crate::ui::icons::{self, Icon};
 
 pub struct ExportDialogState {
     pub open: bool,
@@ -75,13 +76,18 @@ pub fn show_export_dialog(
                 .show(ui, |ui| {
                     ui.label("Build Resolution");
                     egui::ComboBox::from_id_salt("exp-res")
-                        .selected_text(format!("{} x {}", state.settings.resolution, state.settings.resolution))
+                        .selected_text(format!(
+                            "{} x {} ({})",
+                            state.settings.resolution,
+                            state.settings.resolution,
+                            icons::res_short_label(state.settings.resolution)
+                        ))
                         .show_ui(ui, |ui| {
                             for res in [512u32, 1024, 2048, 4096, 8192, 16384] {
                                 ui.selectable_value(
                                     &mut state.settings.resolution,
                                     res,
-                                    format!("{res} x {res}"),
+                                    format!("{res} x {res} ({})", icons::res_short_label(res)),
                                 );
                             }
                         });
@@ -231,12 +237,20 @@ pub fn show_export_dialog(
 
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("Choose Folder & Export...").clicked() {
+                if icons::icon_text_button(
+                    ui,
+                    Icon::Download,
+                    "Choose Folder & Export...",
+                    true,
+                    "Bake and export Game Pack files",
+                )
+                .clicked()
+                {
                     if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                         chosen_dir = Some(folder);
                     }
                 }
-                if ui.button("Close").clicked() {
+                if icons::icon_text_button(ui, Icon::X, "Close", false, "").clicked() {
                     state.open = false;
                 }
             });

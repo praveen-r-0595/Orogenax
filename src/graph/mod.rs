@@ -393,9 +393,47 @@ pub fn can_connect(snarl: &Snarl<TerrainNode>, from: OutPinId, to: InPinId) -> b
         return false;
     };
     if !out_spec.socket.is_compatible_with(in_spec.socket) {
-        return false;
+        let from_untyped_reroute = matches!(from_node, TerrainNode::Reroute { .. })
+            && snarl.wires().all(|(_, ip)| ip.node != from.node);
+        let to_untyped_reroute = matches!(to_node, TerrainNode::Reroute { .. })
+            && snarl
+                .wires()
+                .all(|(op, ip)| op.node != to.node && ip.node != to.node);
+        if !from_untyped_reroute && !to_untyped_reroute {
+            return false;
+        }
     }
     !would_create_cycle(snarl, from.node, to.node)
+}
+
+/// Propagates a resolved [`SocketType`] across a connected chain of [`TerrainNode::Reroute`] knots.
+pub fn propagate_reroute_socket(
+    snarl: &mut Snarl<TerrainNode>,
+    start: NodeId,
+    socket: node::SocketType,
+) {
+    let mut visited = HashSet::new();
+    let mut stack = vec![start];
+    let wires: Vec<(OutPinId, InPinId)> = snarl.wires().collect();
+    while let Some(nid) = stack.pop() {
+        if !visited.insert(nid) {
+            continue;
+        }
+        let Some(n) = snarl.get_node_mut(nid) else {
+            continue;
+        };
+        if let TerrainNode::Reroute { socket: s } = n {
+            *s = socket;
+            for &(op, ip) in &wires {
+                if op.node == nid {
+                    stack.push(ip.node);
+                }
+                if ip.node == nid {
+                    stack.push(op.node);
+                }
+            }
+        }
+    }
 }
 
 /// Deterministic topological evaluation order for all nodes in a single snarl using Kahn's algorithm.
