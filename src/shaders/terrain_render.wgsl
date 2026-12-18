@@ -102,6 +102,88 @@ fn sample_field_or_compare(uv: vec2<f32>, res: u32, use_compare: bool) -> f32 {
     return sample_buf(uv, res, false);
 }
 
+fn sample_texel_height(ix: i32, iy: i32, res: u32, use_compare: bool) -> f32 {
+    let cx = u32(clamp(ix, 0, i32(res) - 1));
+    let cy = u32(clamp(iy, 0, i32(res) - 1));
+    let idx = cy * res + cx;
+    if (use_compare) {
+        return compare_height_buf[idx];
+    }
+    return height_buf[idx];
+}
+
+fn bspline_weights(t: f32) -> vec4<f32> {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return vec4<f32>(
+        (1.0 - 3.0 * t + 3.0 * t2 - t3) / 6.0,
+        (4.0 - 6.0 * t2 + 3.0 * t3) / 6.0,
+        (1.0 + 3.0 * t + 3.0 * t2 - 3.0 * t3) / 6.0,
+        t3 / 6.0,
+    );
+}
+
+fn bspline_derivs(t: f32) -> vec4<f32> {
+    let t2 = t * t;
+    let omt = 1.0 - t;
+    return vec4<f32>(
+        -0.5 * omt * omt,
+        1.5 * t2 - 2.0 * t,
+        -1.5 * t2 + t + 0.5,
+        0.5 * t2,
+    );
+}
+
+fn sample_bspline_height_and_grad(uv: vec2<f32>, res: u32, use_compare: bool) -> vec3<f32> {
+    let max_i = f32(res - 1u);
+    let p = clamp(uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)) * max_i;
+    let i0 = vec2<i32>(floor(p));
+    let f = fract(p);
+
+    let wx = bspline_weights(f.x);
+    let wy = bspline_weights(f.y);
+    let dx_w = bspline_derivs(f.x);
+    let dy_w = bspline_derivs(f.y);
+
+    var h = 0.0;
+    var dh_dx = 0.0;
+    var dh_dy = 0.0;
+
+    for (var dy = -1; dy <= 2; dy = dy + 1) {
+        let wy_k = wy[u32(dy + 1)];
+        let dy_k = dy_w[u32(dy + 1)];
+        let sy = i0.y + dy;
+        for (var dx = -1; dx <= 2; dx = dx + 1) {
+            let s = sample_texel_height(i0.x + dx, sy, res, use_compare);
+            let wx_k = wx[u32(dx + 1)];
+            let dx_k = dx_w[u32(dx + 1)];
+            h = h + s * (wx_k * wy_k);
+            dh_dx = dh_dx + s * (dx_k * wy_k);
+            dh_dy = dh_dy + s * (wx_k * dy_k);
+        }
+    }
+    return vec3<f32>(h, dh_dx, dh_dy);
+}
+
+fn sample_bspline_height(uv: vec2<f32>, res: u32, use_compare: bool) -> f32 {
+    let max_i = f32(res - 1u);
+    let p = clamp(uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)) * max_i;
+    let i0 = vec2<i32>(floor(p));
+    let f = fract(p);
+    let wx = bspline_weights(f.x);
+    let wy = bspline_weights(f.y);
+
+    var h = 0.0;
+    for (var dy = -1; dy <= 2; dy = dy + 1) {
+        let wy_k = wy[u32(dy + 1)];
+        let sy = i0.y + dy;
+        for (var dx = -1; dx <= 2; dx = dx + 1) {
+            h = h + sample_texel_height(i0.x + dx, sy, res, use_compare) * (wx[u32(dx + 1)] * wy_k);
+        }
+    }
+    return h;
+}
+
 fn sample_color_bilinear(uv: vec2<f32>, res: u32) -> vec3<f32> {
     let max_i = f32(res - 1u);
     let p = clamp(uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)) * max_i;
@@ -354,12 +436,12 @@ fn fs_floor(in: VsOut) -> @location(0) vec4<f32> {
 @vertex
 fn vs_terrain(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>) -> VsOut {
     let res = max(u32(u.params0.z), 2u);
-    var h = sample_buf(uv, res, false);
+    var h = sample_bspline_height(uv, res, false);
     if (u.compare.y > 0.5) {
         let tmp_clip = u.view_proj * vec4<f32>(pos.x, h * u.params0.x, pos.y, 1.0);
         let sx = (tmp_clip.x / max(tmp_clip.w, 1e-4)) * 0.5 + 0.5;
         if (sx < u.compare.x) {
-            h = sample_compare(uv, res);
+            h = sample_bspline_height(uv, res, true);
         }
     }
     let world_y = h * u.params0.x;
@@ -412,23 +494,6 @@ fn triplanar_rock_and_detail(world_pos: vec3<f32>, n: vec3<f32>, tile: f32) -> v
 
     let bump = (fine - 0.5) * 0.6 + (strata - 0.5) * 0.4;
     return vec4<f32>(rock, bump);
-}
-
-fn compute_sobel_normal(uv: vec2<f32>, res: u32, h_scale: f32, use_compare: bool) -> vec3<f32> {
-    let eps = 1.0 / f32(res);
-    let tl = sample_field_or_compare(uv + vec2<f32>(-eps, -eps), res, use_compare);
-    let t  = sample_field_or_compare(uv + vec2<f32>( 0.0, -eps), res, use_compare);
-    let tr = sample_field_or_compare(uv + vec2<f32>( eps, -eps), res, use_compare);
-    let l  = sample_field_or_compare(uv + vec2<f32>(-eps,  0.0), res, use_compare);
-    let r  = sample_field_or_compare(uv + vec2<f32>( eps,  0.0), res, use_compare);
-    let bl = sample_field_or_compare(uv + vec2<f32>(-eps,  eps), res, use_compare);
-    let b  = sample_field_or_compare(uv + vec2<f32>( 0.0,  eps), res, use_compare);
-    let br = sample_field_or_compare(uv + vec2<f32>( eps,  eps), res, use_compare);
-
-    let dh_dx = ((tr + 2.0 * r + br) - (tl + 2.0 * l + bl)) * h_scale;
-    let dh_dz = ((bl + 2.0 * b + br) - (tl + 2.0 * t + tr)) * h_scale;
-    let span = 16.0 * eps;
-    return normalize(vec3<f32>(-dh_dx / span, 1.0, -dh_dz / span));
 }
 
 fn compute_terrain_ao(
@@ -488,10 +553,10 @@ fn compute_sun_shadow(
     let slope_per_world = sun.y / horiz_len;
     let jitter = interleaved_gradient_noise(pixel);
 
-    var t = 0.002 + jitter * 0.003;
+    var t = 0.0018 + jitter * 0.0007;
     var min_shadow = 1.0;
-    for (var i = 0; i < 36; i = i + 1) {
-        let step_sz = 0.0025 + f32(i) * 0.00055;
+    for (var i = 0; i < 44; i = i + 1) {
+        let step_sz = 0.0018 + f32(i) * 0.00045;
         t = t + step_sz;
         let suv = uv + dir_uv * t;
         if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
@@ -500,8 +565,8 @@ fn compute_sun_shadow(
         let sh = sample_field_or_compare(suv, res, use_compare) * h_scale;
         let ray_y = raw_h * h_scale + t * slope_per_world;
         let diff = sh - ray_y;
-        if (diff > 0.0005) {
-            let penumbra = clamp(1.0 - diff * 18.0 / max(t * 2.5 + 0.04, 0.04), 0.0, 1.0);
+        if (diff > 0.0004) {
+            let penumbra = clamp(1.0 - diff / max(t * 0.14 + 0.008, 0.008), 0.0, 1.0);
             min_shadow = min(min_shadow, penumbra);
             if (min_shadow <= 0.02) {
                 return 0.0;
@@ -566,7 +631,12 @@ fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
 
     let screen_u = in.clip_pos.x / max(u.compare.z, 1.0);
     let use_compare = (u.compare.y > 0.5) && (screen_u < u.compare.x);
-    let n = compute_sobel_normal(in.uv, res, h_scale, use_compare);
+    let h_grad = sample_bspline_height_and_grad(in.uv, res, use_compare);
+    let smooth_h = h_grad.x;
+    let max_i = f32(res - 1u);
+    let dy_dx = h_grad.y * h_scale * 0.5 * max_i;
+    let dy_dz = h_grad.z * h_scale * 0.5 * max_i;
+    let n = normalize(vec3<f32>(-dy_dx, 1.0, -dy_dz));
 
     let env_id = u32(u.atmo.x + 0.5);
     let exposure = max(u.atmo.y, 0.25);
@@ -578,8 +648,8 @@ fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
     let ndotl = max(dot(n, sun), 0.0);
     let sun_col = env_sun_color(env_id, sun.y);
 
-    let ao = compute_terrain_ao(in.uv, in.raw_h, h_scale, res, use_compare, ao_strength);
-    let sun_shadow = compute_sun_shadow(in.uv, in.raw_h, sun, h_scale, res, use_compare, in.clip_pos.xy);
+    let ao = compute_terrain_ao(in.uv, smooth_h, h_scale, res, use_compare, ao_strength);
+    let sun_shadow = compute_sun_shadow(in.uv, smooth_h, sun, h_scale, res, use_compare, in.clip_pos.xy);
 
     let tile = max(u.pbr.x, 0.2);
     let cliff_cos = cos(radians(clamp(u.pbr.y, 5.0, 80.0)));
@@ -660,12 +730,12 @@ fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
             let scree = srgb_to_linear(vec3<f32>(0.38, 0.37, 0.35));
             let snow = srgb_to_linear(vec3<f32>(0.88, 0.91, 0.95));
 
-            let veg_t = smoothstep(0.08, 0.46, in.raw_h + anti_tile * 0.08);
+            let veg_t = smoothstep(0.08, 0.46, smooth_h + anti_tile * 0.08);
             var ground_col = mix(meadow, dirt, veg_t);
-            ground_col = mix(ground_col, scree, smoothstep(0.45, 0.75, in.raw_h + anti_tile * 0.06));
+            ground_col = mix(ground_col, scree, smoothstep(0.45, 0.75, smooth_h + anti_tile * 0.06));
             ground_col = ground_col * clamp(1.0 + anti_tile * 0.18, 0.75, 1.25);
 
-            let snow_line = smoothstep(0.60, 0.80, in.raw_h + anti_tile * 0.06)
+            let snow_line = smoothstep(0.60, 0.80, smooth_h + anti_tile * 0.06)
                 * smoothstep(0.58, 0.84, n.y);
             surf_albedo = mix(ground_col, rock_col, rock_mix * 0.92);
             surf_albedo = mix(surf_albedo, snow, snow_line);
@@ -691,7 +761,7 @@ fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
         let cam_to_p = in.world_pos - u.cam_pos.xyz;
         let dist = length(cam_to_p);
         let ray_dir = cam_to_p / max(dist, 1e-4);
-        let elev_atten = clamp(1.0 - in.raw_h * 0.65, 0.20, 1.0);
+        let elev_atten = clamp(1.0 - smooth_h * 0.65, 0.20, 1.0);
         let fog_f = clamp(1.0 - exp(-max(dist - 2.65, 0.0) * 0.095 * fog_density * elev_atten), 0.0, 0.36);
         let fog_col = eval_sky(ray_dir, sun, env_id, u.params1.w);
         lit = mix(lit, fog_col, fog_f);
@@ -755,12 +825,12 @@ fn vs_skirt(
     @location(3) flags: vec2<f32>,
 ) -> SkirtOut {
     let res = max(u32(u.params0.z), 2u);
-    var h = sample_buf(uv, res, false);
+    var h = sample_bspline_height(uv, res, false);
     if (u.compare.y > 0.5) {
         let tmp_clip = u.view_proj * vec4<f32>(pos.x, h * u.params0.x, pos.y, 1.0);
         let sx = (tmp_clip.x / max(tmp_clip.w, 1e-4)) * 0.5 + 0.5;
         if (sx < u.compare.x) {
-            h = sample_compare(uv, res);
+            h = sample_bspline_height(uv, res, true);
         }
     }
     let top_y = h * u.params0.x;
@@ -821,7 +891,7 @@ fn vs_water(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>) -> VsOut {
 @fragment
 fn fs_water(in: VsOut) -> @location(0) vec4<f32> {
     let res = max(u32(u.params0.z), 2u);
-    let terrain_h = sample_buf(in.uv, res, false);
+    let terrain_h = sample_bspline_height(in.uv, res, false);
     if (terrain_h > u.params0.y + 0.002) {
         discard;
     }

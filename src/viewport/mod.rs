@@ -127,7 +127,7 @@ impl MeshQuality {
     pub fn subdivisions(self) -> u32 {
         match self {
             Self::Draft => 256,
-            Self::High => 512,
+            Self::High => 768,
             Self::Ultra => 1024,
         }
     }
@@ -135,7 +135,7 @@ impl MeshQuality {
     pub fn label(self) -> &'static str {
         match self {
             Self::Draft => "Draft 256",
-            Self::High => "High 512",
+            Self::High => "High 768",
             Self::Ultra => "Ultra 1024",
         }
     }

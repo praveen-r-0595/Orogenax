@@ -37,12 +37,21 @@ pub fn create_grid_mesh(device: &wgpu::Device, subdivisions: u32) -> GridMesh {
             let i1 = i0 + 1;
             let i2 = i0 + n;
             let i3 = i2 + 1;
-            indices.push(i0);
-            indices.push(i2);
-            indices.push(i1);
-            indices.push(i1);
-            indices.push(i2);
-            indices.push(i3);
+            if (x + z) % 2 == 0 {
+                indices.push(i0);
+                indices.push(i2);
+                indices.push(i3);
+                indices.push(i0);
+                indices.push(i3);
+                indices.push(i1);
+            } else {
+                indices.push(i0);
+                indices.push(i2);
+                indices.push(i1);
+                indices.push(i1);
+                indices.push(i2);
+                indices.push(i3);
+            }
         }
     }
 
