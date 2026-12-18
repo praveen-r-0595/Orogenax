@@ -1,6 +1,7 @@
 pub mod biomes;
 pub mod budget;
 pub mod buffers;
+pub mod coastal_erosion;
 pub mod cpu_fallback;
 pub mod droplet_erosion;
 pub mod file_input;
@@ -11,6 +12,7 @@ pub mod scheduler;
 pub mod sculpt;
 pub mod splatmap;
 pub mod stamps;
+pub mod stream_power;
 pub mod uniforms;
 
 use std::borrow::Cow;
@@ -44,7 +46,8 @@ use biomes::{
     extract_satellite_palette,
 };
 use buffers::{read_buffer_bytes, read_scalar_field, FieldFormat, GpuField};
-use droplet_erosion::{simulate_droplet_erosion_with_hardness, DropletParams};
+use coastal_erosion::{simulate_coastal_erosion, CoastalParams};
+use droplet_erosion::{simulate_droplet_erosion_with_progress, DropletParams};
 use file_input::{file_fingerprint, load_external_field};
 use gameplay::{
     compute_distance_field_sdf, compute_soil_and_wetness, evaluate_poi_zone, evaluate_spline_node,
@@ -56,6 +59,7 @@ use scatter::{
 };
 use splatmap::{synthesize_splat_stack, SplatLayerInput};
 use stamps::{apply_stamp_to_field, generate_builtin_stamp};
+use stream_power::{simulate_stream_power_with_progress, StreamPowerParams};
 use uniforms::NodeUniforms;
 
 #[derive(Clone)]
@@ -103,6 +107,7 @@ pub struct EvalProgress {
 }
 
 struct ErosionScratch {
+    #[allow(dead_code)]
     resolution: u32,
     height_tmp: GpuField,
     water_a: GpuField,
@@ -110,9 +115,13 @@ struct ErosionScratch {
     sed_a: Arc<wgpu::Buffer>,
     sed_b: Arc<wgpu::Buffer>,
     wear_dep: Arc<wgpu::Buffer>,
-    flux_a: Arc<wgpu::Buffer>,
-    flux_b: Arc<wgpu::Buffer>,
+    flux_c_a: Arc<wgpu::Buffer>,
+    flux_c_b: Arc<wgpu::Buffer>,
+    flux_d_a: Arc<wgpu::Buffer>,
+    flux_d_b: Arc<wgpu::Buffer>,
     vel: Arc<wgpu::Buffer>,
+    sand_a: GpuField,
+    sand_b: GpuField,
 }
 
 impl ErosionScratch {
@@ -144,9 +153,13 @@ impl ErosionScratch {
             sed_a: mk_vec2("erosion-sa"),
             sed_b: mk_vec2("erosion-sb"),
             wear_dep: mk_vec2("erosion-wd"),
-            flux_a: mk_vec4("erosion-flux-a"),
-            flux_b: mk_vec4("erosion-flux-b"),
+            flux_c_a: mk_vec4("erosion-flux-ca"),
+            flux_c_b: mk_vec4("erosion-flux-cb"),
+            flux_d_a: mk_vec4("erosion-flux-da"),
+            flux_d_b: mk_vec4("erosion-flux-db"),
             vel: mk_vec2("erosion-vel"),
+            sand_a: GpuField::create_storage(device, res, res, FieldFormat::ScalarF32, "erosion-sand-a"),
+            sand_b: GpuField::create_storage(device, res, res, FieldFormat::ScalarF32, "erosion-sand-b"),
         }
     }
 }
@@ -159,6 +172,7 @@ pub struct GpuEngine {
     bgl_prim: wgpu::BindGroupLayout,
     bgl_filter: wgpu::BindGroupLayout,
     bgl_data_color: wgpu::BindGroupLayout,
+    bgl_pyr: wgpu::BindGroupLayout,
     bgl_hyd_init: wgpu::BindGroupLayout,
     bgl_hyd_clear: wgpu::BindGroupLayout,
     bgl_hyd_flux: wgpu::BindGroupLayout,
@@ -166,14 +180,22 @@ pub struct GpuEngine {
     bgl_hyd_erode: wgpu::BindGroupLayout,
     bgl_hyd_advect: wgpu::BindGroupLayout,
     bgl_hyd_unpack: wgpu::BindGroupLayout,
-    bgl_thermal: wgpu::BindGroupLayout,
+    bgl_thermal_flux: wgpu::BindGroupLayout,
+    bgl_thermal_apply: wgpu::BindGroupLayout,
+    bgl_wind_init: wgpu::BindGroupLayout,
+    bgl_wind_step: wgpu::BindGroupLayout,
+    bgl_wind_finalize: wgpu::BindGroupLayout,
     bgl_sculpt: wgpu::BindGroupLayout,
     #[allow(dead_code)]
     bgl_spline: wgpu::BindGroupLayout,
+    bgl_color_conv: wgpu::BindGroupLayout,
     bgl_color_advect: wgpu::BindGroupLayout,
-    bgl_snow_step: wgpu::BindGroupLayout,
+    bgl_snow_init: wgpu::BindGroupLayout,
+    bgl_snow_flux: wgpu::BindGroupLayout,
+    bgl_snow_apply: wgpu::BindGroupLayout,
     bgl_snow_compose: wgpu::BindGroupLayout,
-    bgl_glacier: wgpu::BindGroupLayout,
+    bgl_glacier_flux: wgpu::BindGroupLayout,
+    bgl_glacier_apply: wgpu::BindGroupLayout,
     bgl_multi_switch: wgpu::BindGroupLayout,
 
     // Pipelines
@@ -198,6 +220,10 @@ pub struct GpuEngine {
     cs_transform: wgpu::ComputePipeline,
     cs_mask_utility: wgpu::ComputePipeline,
 
+    cs_field_downsample: wgpu::ComputePipeline,
+    cs_field_upsample_delta: wgpu::ComputePipeline,
+    cs_field_upsample_blend: wgpu::ComputePipeline,
+    cs_mask_tonemap: wgpu::ComputePipeline,
     cs_hyd_init: wgpu::ComputePipeline,
     cs_hyd_clear: wgpu::ComputePipeline,
     cs_hyd_flux: wgpu::ComputePipeline,
@@ -205,7 +231,11 @@ pub struct GpuEngine {
     cs_hyd_erode: wgpu::ComputePipeline,
     cs_hyd_advect: wgpu::ComputePipeline,
     cs_hyd_unpack: wgpu::ComputePipeline,
-    cs_thermal: wgpu::ComputePipeline,
+    cs_thermal_flux: wgpu::ComputePipeline,
+    cs_thermal_apply: wgpu::ComputePipeline,
+    cs_wind_init: wgpu::ComputePipeline,
+    cs_wind_step: wgpu::ComputePipeline,
+    cs_wind_finalize: wgpu::ComputePipeline,
 
     cs_slope_mask: wgpu::ComputePipeline,
     cs_height_mask: wgpu::ComputePipeline,
@@ -221,17 +251,21 @@ pub struct GpuEngine {
     cs_apply_sculpt: wgpu::ComputePipeline,
     #[allow(dead_code)]
     cs_spline_eval: wgpu::ComputePipeline,
+    cs_color_unpack: wgpu::ComputePipeline,
+    cs_color_pack: wgpu::ComputePipeline,
     cs_color_advect: wgpu::ComputePipeline,
     cs_snow_init: wgpu::ComputePipeline,
-    cs_snow_relax: wgpu::ComputePipeline,
+    cs_snow_flux: wgpu::ComputePipeline,
+    cs_snow_apply: wgpu::ComputePipeline,
     cs_snow_compose: wgpu::ComputePipeline,
-    cs_glacier_step: wgpu::ComputePipeline,
+    cs_glacier_flux: wgpu::ComputePipeline,
+    cs_glacier_apply: wgpu::ComputePipeline,
 
     dummy_scalar: HashMap<u32, GpuField>,
     dummy_color: HashMap<u32, GpuField>,
     dummy_out_scalar: HashMap<u32, GpuField>,
     dummy_out_packed: HashMap<u32, GpuField>,
-    erosion_scratch: Option<ErosionScratch>,
+    erosion_scratch: HashMap<u32, ErosionScratch>,
     cache: HashMap<(u64, NodeId, usize), CachedOutput>,
     spilled_cache: HashMap<(u64, NodeId, usize), SpilledEntry>,
     lru_tick: u64,
@@ -379,14 +413,23 @@ impl GpuEngine {
             "bgl-data-color",
             &[false, false, false, false, true, true],
         );
+        let bgl_pyr = make_bgl(&device, "bgl-pyr", &[false, false, false, true]);
         let bgl_hyd_init = make_bgl(
             &device,
             "bgl-hyd-init",
             &[false, true, true, true, true, true],
         );
-        let bgl_hyd_clear = make_bgl(&device, "bgl-hyd-clear", &[true]);
-        let bgl_hyd_flux = make_bgl(&device, "bgl-hyd-flux", &[false, false, false, false, true]);
-        let bgl_hyd_water = make_bgl(&device, "bgl-hyd-water", &[false, false, false, true, true, true]);
+        let bgl_hyd_clear = make_bgl(&device, "bgl-hyd-clear", &[true, true]);
+        let bgl_hyd_flux = make_bgl(
+            &device,
+            "bgl-hyd-flux",
+            &[false, false, false, false, false, true, true],
+        );
+        let bgl_hyd_water = make_bgl(
+            &device,
+            "bgl-hyd-water",
+            &[false, false, false, false, true, true, true],
+        );
         let bgl_hyd_erode = make_bgl(
             &device,
             "bgl-hyd-erode",
@@ -394,13 +437,45 @@ impl GpuEngine {
         );
         let bgl_hyd_advect = make_bgl(&device, "bgl-hyd-advect", &[false, false, false, true, true]);
         let bgl_hyd_unpack = make_bgl(&device, "bgl-hyd-unpack", &[false, true, true]);
-        let bgl_thermal = make_bgl(&device, "bgl-thermal", &[false, false, false, true, true, true]);
+        let bgl_thermal_flux = make_bgl(
+            &device,
+            "bgl-thermal-flux",
+            &[false, false, false, false, true, true],
+        );
+        let bgl_thermal_apply = make_bgl(
+            &device,
+            "bgl-thermal-apply",
+            &[false, false, false, true, true, true],
+        );
+        let bgl_wind_init = make_bgl(&device, "bgl-wind-init", &[false, true, true, true]);
+        let bgl_wind_step = make_bgl(
+            &device,
+            "bgl-wind-step",
+            &[false, false, false, false, true, true, true],
+        );
+        let bgl_wind_finalize = make_bgl(
+            &device,
+            "bgl-wind-finalize",
+            &[false, false, true, true, true],
+        );
         let bgl_sculpt = make_bgl(&device, "bgl-sculpt", &[false, false, true]);
         let bgl_spline = make_bgl(&device, "bgl-spline", &[false, false, true, true, true]);
+        let bgl_color_conv = make_bgl(&device, "bgl-color-conv", &[false, true]);
         let bgl_color_advect = make_bgl(&device, "bgl-color-advect", &[false, false, false, true]);
-        let bgl_snow_step = make_bgl(&device, "bgl-snow-step", &[false, false, true]);
+        let bgl_snow_init = make_bgl(&device, "bgl-snow-init", &[false, false, true]);
+        let bgl_snow_flux = make_bgl(&device, "bgl-snow-flux", &[false, false, true, true]);
+        let bgl_snow_apply = make_bgl(&device, "bgl-snow-apply", &[false, false, false, true]);
         let bgl_snow_compose = make_bgl(&device, "bgl-snow-compose", &[false, false, true, true]);
-        let bgl_glacier = make_bgl(&device, "bgl-glacier", &[false, false, false, true, true]);
+        let bgl_glacier_flux = make_bgl(
+            &device,
+            "bgl-glacier-flux",
+            &[false, false, false, true, true],
+        );
+        let bgl_glacier_apply = make_bgl(
+            &device,
+            "bgl-glacier-apply",
+            &[false, false, false, false, false, true, true],
+        );
         let bgl_multi_switch = make_bgl(
             &device,
             "bgl-multi-switch",
@@ -429,6 +504,10 @@ impl GpuEngine {
             cs_transform: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_transform"),
             cs_mask_utility: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_mask_utility"),
 
+            cs_field_downsample: make_pipeline(&device, &mod_ero, &bgl_pyr, "cs_field_downsample"),
+            cs_field_upsample_delta: make_pipeline(&device, &mod_ero, &bgl_pyr, "cs_field_upsample_delta"),
+            cs_field_upsample_blend: make_pipeline(&device, &mod_ero, &bgl_pyr, "cs_field_upsample_blend"),
+            cs_mask_tonemap: make_pipeline(&device, &mod_ero, &bgl_pyr, "cs_mask_tonemap"),
             cs_hyd_init: make_pipeline(&device, &mod_ero, &bgl_hyd_init, "cs_hydraulic_init"),
             cs_hyd_clear: make_pipeline(&device, &mod_ero, &bgl_hyd_clear, "cs_hydraulic_clear_flux"),
             cs_hyd_flux: make_pipeline(&device, &mod_ero, &bgl_hyd_flux, "cs_hydraulic_flux"),
@@ -436,7 +515,11 @@ impl GpuEngine {
             cs_hyd_erode: make_pipeline(&device, &mod_ero, &bgl_hyd_erode, "cs_hydraulic_erode"),
             cs_hyd_advect: make_pipeline(&device, &mod_ero, &bgl_hyd_advect, "cs_hydraulic_advect"),
             cs_hyd_unpack: make_pipeline(&device, &mod_ero, &bgl_hyd_unpack, "cs_hydraulic_unpack_wd"),
-            cs_thermal: make_pipeline(&device, &mod_ero, &bgl_thermal, "cs_thermal_step"),
+            cs_thermal_flux: make_pipeline(&device, &mod_ero, &bgl_thermal_flux, "cs_thermal_flux"),
+            cs_thermal_apply: make_pipeline(&device, &mod_ero, &bgl_thermal_apply, "cs_thermal_apply"),
+            cs_wind_init: make_pipeline(&device, &mod_ero, &bgl_wind_init, "cs_wind_init"),
+            cs_wind_step: make_pipeline(&device, &mod_ero, &bgl_wind_step, "cs_wind_step"),
+            cs_wind_finalize: make_pipeline(&device, &mod_ero, &bgl_wind_finalize, "cs_wind_finalize"),
 
             cs_slope_mask: make_pipeline(&device, &mod_dc, &bgl_data_color, "cs_slope_mask"),
             cs_height_mask: make_pipeline(&device, &mod_dc, &bgl_data_color, "cs_height_mask"),
@@ -451,15 +534,20 @@ impl GpuEngine {
             cs_normal_map: make_pipeline(&device, &mod_dc, &bgl_data_color, "cs_normal_map"),
             cs_apply_sculpt: make_pipeline(&device, &mod_sc, &bgl_sculpt, "cs_apply_sculpt"),
             cs_spline_eval: make_pipeline(&device, &mod_sc, &bgl_spline, "cs_spline_eval"),
+            cs_color_unpack: make_pipeline(&device, &mod_adv, &bgl_color_conv, "cs_color_unpack"),
+            cs_color_pack: make_pipeline(&device, &mod_adv, &bgl_color_conv, "cs_color_pack"),
             cs_color_advect: make_pipeline(&device, &mod_adv, &bgl_color_advect, "cs_color_advect"),
-            cs_snow_init: make_pipeline(&device, &mod_adv, &bgl_snow_step, "cs_snow_init"),
-            cs_snow_relax: make_pipeline(&device, &mod_adv, &bgl_snow_step, "cs_snow_relax"),
+            cs_snow_init: make_pipeline(&device, &mod_adv, &bgl_snow_init, "cs_snow_init"),
+            cs_snow_flux: make_pipeline(&device, &mod_adv, &bgl_snow_flux, "cs_snow_flux"),
+            cs_snow_apply: make_pipeline(&device, &mod_adv, &bgl_snow_apply, "cs_snow_apply"),
             cs_snow_compose: make_pipeline(&device, &mod_adv, &bgl_snow_compose, "cs_snow_compose"),
-            cs_glacier_step: make_pipeline(&device, &mod_adv, &bgl_glacier, "cs_glacier_step"),
+            cs_glacier_flux: make_pipeline(&device, &mod_adv, &bgl_glacier_flux, "cs_glacier_flux"),
+            cs_glacier_apply: make_pipeline(&device, &mod_adv, &bgl_glacier_apply, "cs_glacier_apply"),
 
             bgl_prim,
             bgl_filter,
             bgl_data_color,
+            bgl_pyr,
             bgl_hyd_init,
             bgl_hyd_clear,
             bgl_hyd_flux,
@@ -467,13 +555,21 @@ impl GpuEngine {
             bgl_hyd_erode,
             bgl_hyd_advect,
             bgl_hyd_unpack,
-            bgl_thermal,
+            bgl_thermal_flux,
+            bgl_thermal_apply,
+            bgl_wind_init,
+            bgl_wind_step,
+            bgl_wind_finalize,
             bgl_sculpt,
             bgl_spline,
+            bgl_color_conv,
             bgl_color_advect,
-            bgl_snow_step,
+            bgl_snow_init,
+            bgl_snow_flux,
+            bgl_snow_apply,
             bgl_snow_compose,
-            bgl_glacier,
+            bgl_glacier_flux,
+            bgl_glacier_apply,
             bgl_multi_switch,
             device,
             queue,
@@ -481,7 +577,7 @@ impl GpuEngine {
             dummy_color: HashMap::new(),
             dummy_out_scalar: HashMap::new(),
             dummy_out_packed: HashMap::new(),
-            erosion_scratch: None,
+            erosion_scratch: HashMap::new(),
             cache: HashMap::new(),
             spilled_cache: HashMap::new(),
             lru_tick: 0,
@@ -597,14 +693,188 @@ impl GpuEngine {
     }
 
     fn ensure_erosion_scratch(&mut self, res: u32) {
-        let rebuild = self
-            .erosion_scratch
-            .as_ref()
-            .map(|s| s.resolution != res)
-            .unwrap_or(true);
-        if rebuild {
-            self.erosion_scratch = Some(ErosionScratch::new(&self.device, res));
+        if !self.erosion_scratch.contains_key(&res) {
+            let s = ErosionScratch::new(&self.device, res);
+            self.erosion_scratch.insert(res, s);
         }
+    }
+
+    fn clear_erosion_scratch(&mut self) {
+        self.erosion_scratch.clear();
+    }
+
+    fn dispatch_downsample(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &GpuField,
+        src_res: u32,
+        dst: &GpuField,
+        dst_res: u32,
+        dummy: &GpuField,
+    ) {
+        let mut u = NodeUniforms::default();
+        u.u = [dst_res, src_res, 0, 0];
+        let ubuf = self.make_uniform_buf(&u);
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pyr-downsample"),
+            layout: &self.bgl_pyr,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: src.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: dummy.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: dummy.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: dst.buffer.as_entire_binding() },
+            ],
+        });
+        self.dispatch(encoder, &self.cs_field_downsample, &bg, dst_res);
+    }
+
+    fn dispatch_upsample_delta(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        base_fine: &GpuField,
+        coarse_new: &GpuField,
+        coarse_orig: &GpuField,
+        coarse_res: u32,
+        dst_fine: &GpuField,
+        dst_res: u32,
+        weight: f32,
+    ) {
+        let mut u = NodeUniforms::default();
+        u.u = [dst_res, coarse_res, 0, 0];
+        u.p0 = [weight, 0.0, 0.0, 0.0];
+        let ubuf = self.make_uniform_buf(&u);
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pyr-up-delta"),
+            layout: &self.bgl_pyr,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: base_fine.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: coarse_new.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: coarse_orig.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: dst_fine.buffer.as_entire_binding() },
+            ],
+        });
+        self.dispatch(encoder, &self.cs_field_upsample_delta, &bg, dst_res);
+    }
+
+    fn dispatch_upsample_blend(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        fine_mask: &GpuField,
+        coarse_mask: &GpuField,
+        coarse_res: u32,
+        dst_fine: &GpuField,
+        dst_res: u32,
+        fine_w: f32,
+        coarse_w: f32,
+        hi_clamp: f32,
+        dummy: &GpuField,
+    ) {
+        let mut u = NodeUniforms::default();
+        u.u = [dst_res, coarse_res, 0, 0];
+        u.p0 = [fine_w, coarse_w, hi_clamp, 0.0];
+        let ubuf = self.make_uniform_buf(&u);
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pyr-up-blend"),
+            layout: &self.bgl_pyr,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: fine_mask.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: coarse_mask.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: dummy.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: dst_fine.buffer.as_entire_binding() },
+            ],
+        });
+        self.dispatch(encoder, &self.cs_field_upsample_blend, &bg, dst_res);
+    }
+
+    fn dispatch_mask_tonemap(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &GpuField,
+        dst: &GpuField,
+        res: u32,
+        gain: f32,
+        dummy: &GpuField,
+    ) {
+        let mut u = NodeUniforms::default();
+        u.u = [res, 0, 0, 0];
+        u.p0 = [gain, 0.0, 0.0, 0.0];
+        let ubuf = self.make_uniform_buf(&u);
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mask-tonemap"),
+            layout: &self.bgl_pyr,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: src.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: dummy.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: dummy.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: dst.buffer.as_entire_binding() },
+            ],
+        });
+        self.dispatch(encoder, &self.cs_mask_tonemap, &bg, res);
+    }
+
+    fn erosion_pyramid_levels(res: u32) -> Vec<u32> {
+        let mut levels = vec![res];
+        let mut cur = res;
+        while cur >= 256 && levels.len() < 4 {
+            let next = cur / 2;
+            if next < 128 {
+                break;
+            }
+            levels.push(next);
+            cur = next;
+        }
+        levels.reverse();
+        levels
+    }
+
+    fn run_thermal_step_pair(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        ubuf: &wgpu::Buffer,
+        h_src: &GpuField,
+        h_dst: &GpuField,
+        mask: &GpuField,
+        hardness: &GpuField,
+        wetness: &GpuField,
+        flux_c: &wgpu::Buffer,
+        flux_d: &wgpu::Buffer,
+        talus_out: &GpuField,
+        bedrock_out: &GpuField,
+        res: u32,
+    ) {
+        let bg_f = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.bgl_thermal_flux,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: h_src.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: mask.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: hardness.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wetness.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: flux_c.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: flux_d.as_entire_binding() },
+            ],
+        });
+        self.dispatch(encoder, &self.cs_thermal_flux, &bg_f, res);
+
+        let bg_a = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.bgl_thermal_apply,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: h_src.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: flux_c.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: flux_d.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: h_dst.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: talus_out.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: bedrock_out.buffer.as_entire_binding() },
+            ],
+        });
+        self.dispatch(encoder, &self.cs_thermal_apply, &bg_a, res);
     }
 
     pub fn clear_cache(&mut self) {
@@ -616,7 +886,7 @@ impl GpuEngine {
         self.node_cook_ms.clear();
         self.scatter_clouds.clear();
         self.scatter_instances.clear();
-        self.erosion_scratch = None;
+        self.clear_erosion_scratch();
     }
 
     pub fn cache_bytes(&self) -> u64 {
@@ -654,6 +924,9 @@ impl GpuEngine {
             node,
             TerrainNode::HydraulicErosion { .. }
                 | TerrainNode::ThermalErosion { .. }
+                | TerrainNode::StreamPowerErosion { .. }
+                | TerrainNode::WindErosion { .. }
+                | TerrainNode::CoastalErosion { .. }
                 | TerrainNode::ColorErosion { .. }
                 | TerrainNode::RiversLakes { .. }
                 | TerrainNode::Snowfield { .. }
@@ -1028,6 +1301,31 @@ impl GpuEngine {
             }
 
             let node_hash = hasher.finish();
+            let node_title = node.display_title();
+            let base_pct = idx as f32 / total_nodes as f32;
+            let span_pct = 1.0 / total_nodes as f32;
+            let mut last_emit: Option<Instant> = None;
+            let mut sub_prog = |frac: f32| {
+                let f = frac.clamp(0.0, 1.0);
+                let now = Instant::now();
+                let should_emit = match last_emit {
+                    None => true,
+                    Some(prev) => f <= 0.0 || now.duration_since(prev).as_millis() >= 25,
+                };
+                if should_emit {
+                    last_emit = Some(now);
+                    on_progress(EvalProgress {
+                        generation,
+                        current_node: node_title.clone(),
+                        completed_nodes: idx,
+                        total_nodes,
+                        percent: (base_pct + span_pct * f).clamp(0.0, 0.99),
+                        elapsed_ms: start.elapsed().as_secs_f32() * 1000.0,
+                        profile,
+                        cancelled: false,
+                    });
+                }
+            };
 
             let (dispatched, hits, was_cancelled) = self.eval_single_node(
                 scope,
@@ -1046,6 +1344,7 @@ impl GpuEngine {
                 cancel,
                 &mut portal_bus,
                 0,
+                &mut sub_prog,
             );
             if was_cancelled {
                 on_progress(EvalProgress {
@@ -1170,6 +1469,7 @@ impl GpuEngine {
         cancel: &AtomicBool,
         portal_bus: &mut HashMap<String, (u64, GpuField)>,
         depth: u32,
+        on_sub_progress: &mut dyn FnMut(f32),
     ) -> (usize, usize, bool) {
         if cancel.load(Ordering::Relaxed) {
             return (0, 0, true);
@@ -1297,6 +1597,9 @@ impl GpuEngine {
             return (0, 1, false);
         }
 
+        // Report node start immediately before running GPU dispatches or CPU solvers.
+        on_sub_progress(0.0);
+
         if let TerrainNode::Group { def_json, .. } = node {
             if depth >= 8 {
                 return (0, 0, false);
@@ -1381,6 +1684,7 @@ impl GpuEngine {
                     cancel,
                     portal_bus,
                     depth + 1,
+                    &mut |_| {},
                 );
                 if cancelled {
                     return (dispatched_acc, hits_acc, true);
@@ -1866,12 +2170,14 @@ impl GpuEngine {
                     outputs.push((0, out));
                 }
                 TerrainNode::ModifierOp { modifier, mix } => {
+                    on_sub_progress(0.15);
                     let total = (resolution * resolution) as usize;
                     let src = input_fields[0]
                         .as_ref()
                         .map(|b| read_scalar_field(&self.device, &self.queue, b))
                         .unwrap_or_else(|| vec![0.0; total]);
                     let mut out_cpu = src.clone();
+                    on_sub_progress(0.40);
                     apply_inline_modifiers(&mut out_cpu, resolution as usize, std::slice::from_ref(modifier));
                     let m_val = mix.clamp(0.0, 1.0);
                     let mask_cpu = input_fields[1]
@@ -1893,6 +2199,7 @@ impl GpuEngine {
                                 *dst = src[i] + (*dst - src[i]) * m_val;
                             });
                     }
+                    on_sub_progress(0.90);
                     let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "modifier-op");
                     self.queue.write_buffer(&out.buffer, 0, cast_slice(&out_cpu));
                     outputs.push((0, out));
@@ -1947,7 +2254,7 @@ impl GpuEngine {
                         .as_ref()
                         .map(|m| read_scalar_field(&self.device, &self.queue, m));
                     let seeded = derive_node_seed(world_seed, 0, 0, *seed);
-                    let res = simulate_droplet_erosion_with_hardness(
+                    let res = simulate_droplet_erosion_with_progress(
                         &heights_cpu,
                         rain_cpu.as_deref(),
                         hard_cpu.as_deref(),
@@ -1966,6 +2273,7 @@ impl GpuEngine {
                             seed: seeded,
                         },
                         Some(cancel),
+                        |p| on_sub_progress(p),
                     );
                     if cancel.load(Ordering::Relaxed) {
                         return (0, 0, true);
@@ -2003,160 +2311,306 @@ impl GpuEngine {
                     let in_h = input_fields[0].as_ref().unwrap_or(&dummy_s).clone();
                     let has_mask = input_fields[1].is_some();
                     let has_hardness = input_fields[2].is_some();
-                    let rain_mask = input_fields[1].as_ref().unwrap_or(&dummy_s).clone();
-                    let hardness_mask = input_fields[2].as_ref().unwrap_or(&dummy_s).clone();
+                    let rain_mask_full = input_fields[1].as_ref().unwrap_or(&dummy_s).clone();
+                    let hard_mask_full = input_fields[2].as_ref().unwrap_or(&dummy_s).clone();
 
-                    uniform.u[3] = (if has_mask { 1 } else { 0 }) | (if has_hardness { 2 } else { 0 });
-                    uniform.p0 = [*rain_rate, *sediment_capacity, *erosion_rate, *deposition_rate];
-                    uniform.p1 = [*evaporation, *min_slope, *downcutting, *lateral_erosion];
-                    uniform.p2 = [*rock_softness, *suspended_ratio, *strata_strength, *strata_freq];
-                    uniform.stops_pos[0] = [*strata_tilt_deg, 0.0, 0.0, 0.0];
+                    let levels = Self::erosion_pyramid_levels(resolution);
+                    let total_iters = (*iterations).clamp(1, 200);
 
-                    let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "hyd-height");
-                    let out_flow = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "hyd-flow");
-                    let out_wear = self.alloc_field(scope, node_id, 2, resolution, FieldFormat::ScalarF32, "hyd-wear");
-                    let out_dep = self.alloc_field(scope, node_id, 3, resolution, FieldFormat::ScalarF32, "hyd-dep");
-
-                    self.ensure_erosion_scratch(resolution);
-                    let scratch = self.erosion_scratch.as_ref().unwrap();
-                    let ubuf = self.make_uniform_buf(&uniform);
-
-                    // Init state buffers
-                    let bg_init = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("hyd-init"),
-                        layout: &self.bgl_hyd_init,
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 1, resource: in_h.buffer.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 2, resource: out_h.buffer.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 3, resource: scratch.water_a.buffer.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 4, resource: scratch.sed_a.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 5, resource: out_flow.buffer.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 6, resource: scratch.wear_dep.as_entire_binding() },
-                        ],
-                    });
-                    self.dispatch(&mut encoder, &self.cs_hyd_init, &bg_init, resolution);
-
-                    let bg_clear = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("hyd-clear"),
-                        layout: &self.bgl_hyd_clear,
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 1, resource: scratch.flux_a.as_entire_binding() },
-                        ],
-                    });
-                    self.dispatch(&mut encoder, &self.cs_hyd_clear, &bg_clear, resolution);
-
-                    let iters = (*iterations).clamp(1, 200);
-                    let mut h_in_is_out = true;
-
-                    for iter_i in 0..iters {
-                        if iter_i % 8 == 7 && cancel.load(Ordering::Relaxed) {
-                            return (0, 0, true);
-                        }
-                        let (h_src, h_dst) = if h_in_is_out {
-                            (&out_h, &scratch.height_tmp)
+                    // Pre-create scratch pools and downsampled inputs for each pyramid level.
+                    for &lvl in &levels {
+                        self.ensure_erosion_scratch(lvl);
+                    }
+                    let mut lvl_orig: Vec<GpuField> = Vec::with_capacity(levels.len());
+                    let mut lvl_rain: Vec<GpuField> = Vec::with_capacity(levels.len());
+                    let mut lvl_hard: Vec<GpuField> = Vec::with_capacity(levels.len());
+                    for &lvl in &levels {
+                        if lvl == resolution {
+                            lvl_orig.push(in_h.clone());
+                            lvl_rain.push(rain_mask_full.clone());
+                            lvl_hard.push(hard_mask_full.clone());
                         } else {
-                            (&scratch.height_tmp, &out_h)
+                            let d_lvl = self.dummy_scalar_field(lvl);
+                            let h_ds = GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "hyd-orig-ds");
+                            self.dispatch_downsample(&mut encoder, &in_h, resolution, &h_ds, lvl, &d_lvl);
+                            lvl_orig.push(h_ds);
+                            if has_mask {
+                                let r_ds = GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "hyd-rain-ds");
+                                self.dispatch_downsample(&mut encoder, &rain_mask_full, resolution, &r_ds, lvl, &d_lvl);
+                                lvl_rain.push(r_ds);
+                            } else {
+                                lvl_rain.push(d_lvl.clone());
+                            }
+                            if has_hardness {
+                                let hd_ds = GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "hyd-hard-ds");
+                                self.dispatch_downsample(&mut encoder, &hard_mask_full, resolution, &hd_ds, lvl, &d_lvl);
+                                lvl_hard.push(hd_ds);
+                            } else {
+                                lvl_hard.push(d_lvl);
+                            }
+                        }
+                    }
+
+                    let mut prev_h: Option<(u32, GpuField, GpuField)> = None;
+                    let mut prev_masks: Option<(u32, GpuField, GpuField, GpuField)> = None;
+
+                    let mut final_h: Option<GpuField> = None;
+                    let mut final_flow: Option<GpuField> = None;
+                    let mut final_wear: Option<GpuField> = None;
+                    let mut final_dep: Option<GpuField> = None;
+
+                    // Wet-bank lateral thermal slumping preserves crisp dry mesa rims while eliminating spikes.
+                    let wet_drop = (14.0 + lateral_erosion.clamp(0.0, 2.0) * 14.0).clamp(8.0, 40.0);
+                    let thm_str = (0.30 + lateral_erosion.clamp(0.0, 2.0) * 0.28).clamp(0.24, 0.85);
+
+                    for (li, &lvl) in levels.iter().enumerate() {
+                        let is_finest = li + 1 == levels.len();
+                        let d_lvl = self.dummy_scalar_field(lvl);
+
+                        let (cur_h, cur_flow, cur_wear, cur_dep) = if is_finest {
+                            (
+                                self.alloc_field(scope, node_id, 0, lvl, FieldFormat::ScalarF32, "hyd-height"),
+                                self.alloc_field(scope, node_id, 1, lvl, FieldFormat::ScalarF32, "hyd-flow"),
+                                self.alloc_field(scope, node_id, 2, lvl, FieldFormat::ScalarF32, "hyd-wear"),
+                                self.alloc_field(scope, node_id, 3, lvl, FieldFormat::ScalarF32, "hyd-dep"),
+                            )
+                        } else {
+                            (
+                                GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "hyd-h-lvl"),
+                                GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "hyd-flow-lvl"),
+                                GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "hyd-wear-lvl"),
+                                GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "hyd-dep-lvl"),
+                            )
                         };
 
-                        let bg_flux = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: None,
-                            layout: &self.bgl_hyd_flux,
-                            entries: &[
-                                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 1, resource: h_src.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 2, resource: scratch.water_a.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 3, resource: rain_mask.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 4, resource: scratch.flux_a.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 5, resource: scratch.flux_b.as_entire_binding() },
-                            ],
-                        });
-                        self.dispatch(&mut encoder, &self.cs_hyd_flux, &bg_flux, resolution);
+                        let start_h = if let Some((c_res, c_new, c_orig)) = prev_h.take() {
+                            let base_buf = GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "hyd-base-up");
+                            self.dispatch_upsample_delta(&mut encoder, &lvl_orig[li], &c_new, &c_orig, c_res, &base_buf, lvl, 1.0);
+                            base_buf
+                        } else {
+                            lvl_orig[li].clone()
+                        };
 
-                        let bg_water = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: None,
-                            layout: &self.bgl_hyd_water,
-                            entries: &[
-                                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 1, resource: scratch.water_a.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 2, resource: rain_mask.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 3, resource: scratch.flux_b.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 4, resource: scratch.water_b.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 5, resource: scratch.vel.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 6, resource: out_flow.buffer.as_entire_binding() },
-                            ],
-                        });
-                        self.dispatch(&mut encoder, &self.cs_hyd_water, &bg_water, resolution);
+                        let scratch = self.erosion_scratch.get(&lvl).unwrap();
 
-                        let bg_erode = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: None,
-                            layout: &self.bgl_hyd_erode,
+                        let mut lvl_u = uniform;
+                        lvl_u.u[0] = lvl;
+                        lvl_u.u[3] = (if has_mask { 1 } else { 0 }) | (if has_hardness { 2 } else { 0 });
+                        lvl_u.p0 = [*rain_rate, *sediment_capacity, *erosion_rate, *deposition_rate];
+                        lvl_u.p1 = [*evaporation, *min_slope, *downcutting, *lateral_erosion];
+                        lvl_u.p2 = [*rock_softness, *suspended_ratio, *strata_strength, *strata_freq];
+                        lvl_u.stops_pos[0] = [*strata_tilt_deg, 0.0, 0.0, 0.0];
+                        let ubuf = self.make_uniform_buf(&lvl_u);
+
+                        let mut thm_u = NodeUniforms::default();
+                        thm_u.u = [lvl, 0, 0, (if has_hardness { 2 } else { 0 }) | 4];
+                        thm_u.p0 = [43.0, thm_str, 20.0, *strata_strength];
+                        thm_u.p1 = [*strata_freq, *strata_tilt_deg, wet_drop, 0.0];
+                        let thm_ubuf = self.make_uniform_buf(&thm_u);
+
+                        let bg_init = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("hyd-init"),
+                            layout: &self.bgl_hyd_init,
                             entries: &[
                                 wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 1, resource: h_src.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 2, resource: scratch.water_b.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 3, resource: scratch.vel.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 1, resource: start_h.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 2, resource: cur_h.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 3, resource: scratch.water_a.buffer.as_entire_binding() },
                                 wgpu::BindGroupEntry { binding: 4, resource: scratch.sed_a.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 5, resource: hardness_mask.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 6, resource: h_dst.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 7, resource: scratch.sed_b.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 8, resource: scratch.wear_dep.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 5, resource: cur_flow.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 6, resource: scratch.wear_dep.as_entire_binding() },
                             ],
                         });
-                        self.dispatch(&mut encoder, &self.cs_hyd_erode, &bg_erode, resolution);
+                        self.dispatch(&mut encoder, &self.cs_hyd_init, &bg_init, lvl);
 
-                        let bg_adv = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: None,
-                            layout: &self.bgl_hyd_advect,
+                        let bg_clear = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("hyd-clear"),
+                            layout: &self.bgl_hyd_clear,
                             entries: &[
                                 wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 1, resource: scratch.sed_b.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 2, resource: scratch.vel.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 3, resource: scratch.water_b.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 4, resource: scratch.sed_a.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 5, resource: scratch.water_a.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 1, resource: scratch.flux_c_a.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 2, resource: scratch.flux_d_a.as_entire_binding() },
                             ],
                         });
-                        self.dispatch(&mut encoder, &self.cs_hyd_advect, &bg_adv, resolution);
+                        self.dispatch(&mut encoder, &self.cs_hyd_clear, &bg_clear, lvl);
 
-                        // Copy flux_b -> flux_a for next iteration
-                        encoder.copy_buffer_to_buffer(
-                            &scratch.flux_b,
-                            0,
-                            &scratch.flux_a,
-                            0,
-                            (resolution as u64) * (resolution as u64) * 16,
-                        );
-                        h_in_is_out = !h_in_is_out;
+                        let iters_lvl = if levels.len() == 1 {
+                            total_iters
+                        } else if li == 0 {
+                            ((total_iters as f32) * 0.72).ceil().max(8.0) as u32
+                        } else if is_finest {
+                            ((total_iters as f32) * 0.55).ceil().max(8.0) as u32
+                        } else {
+                            ((total_iters as f32) * 0.62).ceil().max(8.0) as u32
+                        };
+
+                        let mut h_in_is_out = true;
+                        let flux_bytes = (lvl as u64) * (lvl as u64) * 16;
+
+                        for iter_i in 0..iters_lvl {
+                            if iter_i % 8 == 7 {
+                                if cancel.load(Ordering::Relaxed) {
+                                    return (0, 0, true);
+                                }
+                                let lf = (li as f32 + (iter_i + 1) as f32 / iters_lvl.max(1) as f32)
+                                    / levels.len().max(1) as f32;
+                                on_sub_progress(lf);
+                            }
+                            let (h_src, h_dst) = if h_in_is_out {
+                                (&cur_h, &scratch.height_tmp)
+                            } else {
+                                (&scratch.height_tmp, &cur_h)
+                            };
+
+                            let bg_flux = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: None,
+                                layout: &self.bgl_hyd_flux,
+                                entries: &[
+                                    wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 1, resource: h_src.buffer.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 2, resource: scratch.water_a.buffer.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 3, resource: lvl_rain[li].buffer.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 4, resource: scratch.flux_c_a.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 5, resource: scratch.flux_d_a.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 6, resource: scratch.flux_c_b.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 7, resource: scratch.flux_d_b.as_entire_binding() },
+                                ],
+                            });
+                            self.dispatch(&mut encoder, &self.cs_hyd_flux, &bg_flux, lvl);
+
+                            let bg_water = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: None,
+                                layout: &self.bgl_hyd_water,
+                                entries: &[
+                                    wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 1, resource: scratch.water_a.buffer.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 2, resource: lvl_rain[li].buffer.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 3, resource: scratch.flux_c_b.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 4, resource: scratch.flux_d_b.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 5, resource: scratch.water_b.buffer.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 6, resource: scratch.vel.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 7, resource: cur_flow.buffer.as_entire_binding() },
+                                ],
+                            });
+                            self.dispatch(&mut encoder, &self.cs_hyd_water, &bg_water, lvl);
+
+                            let bg_erode = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: None,
+                                layout: &self.bgl_hyd_erode,
+                                entries: &[
+                                    wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 1, resource: h_src.buffer.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 2, resource: scratch.water_b.buffer.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 3, resource: scratch.vel.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 4, resource: scratch.sed_a.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 5, resource: lvl_hard[li].buffer.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 6, resource: h_dst.buffer.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 7, resource: scratch.sed_b.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 8, resource: scratch.wear_dep.as_entire_binding() },
+                                ],
+                            });
+                            self.dispatch(&mut encoder, &self.cs_hyd_erode, &bg_erode, lvl);
+
+                            let bg_adv = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: None,
+                                layout: &self.bgl_hyd_advect,
+                                entries: &[
+                                    wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 1, resource: scratch.sed_b.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 2, resource: scratch.vel.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 3, resource: scratch.water_b.buffer.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 4, resource: scratch.sed_a.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 5, resource: scratch.water_a.buffer.as_entire_binding() },
+                                ],
+                            });
+                            self.dispatch(&mut encoder, &self.cs_hyd_advect, &bg_adv, lvl);
+
+                            encoder.copy_buffer_to_buffer(&scratch.flux_c_b, 0, &scratch.flux_c_a, 0, flux_bytes);
+                            encoder.copy_buffer_to_buffer(&scratch.flux_d_b, 0, &scratch.flux_d_a, 0, flux_bytes);
+                            h_in_is_out = !h_in_is_out;
+
+                            // Interleave conservative wet-bank thermal slumping every 2 hydraulic steps.
+                            if iter_i % 2 == 1 {
+                                let (t_src, t_dst) = if h_in_is_out {
+                                    (&cur_h, &scratch.height_tmp)
+                                } else {
+                                    (&scratch.height_tmp, &cur_h)
+                                };
+                                self.run_thermal_step_pair(
+                                    &mut encoder,
+                                    &thm_ubuf,
+                                    t_src,
+                                    t_dst,
+                                    &d_lvl,
+                                    &lvl_hard[li],
+                                    &scratch.water_a,
+                                    &scratch.flux_c_b,
+                                    &scratch.flux_d_b,
+                                    &cur_dep,
+                                    &cur_wear,
+                                    lvl,
+                                );
+                                h_in_is_out = !h_in_is_out;
+                            }
+                        }
+
+                        if !h_in_is_out {
+                            encoder.copy_buffer_to_buffer(
+                                &scratch.height_tmp.buffer,
+                                0,
+                                &cur_h.buffer,
+                                0,
+                                cur_h.byte_len(),
+                            );
+                        }
+
+                        // Tone-map flow/wear/dep cleanly to [0..1].
+                        let flow_tm = GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "hyd-flow-tm");
+                        self.dispatch_mask_tonemap(&mut encoder, &cur_flow, &flow_tm, lvl, 1.4, &d_lvl);
+                        let bg_unpack = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("hyd-unpack"),
+                            layout: &self.bgl_hyd_unpack,
+                            entries: &[
+                                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 1, resource: scratch.wear_dep.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 2, resource: cur_wear.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 3, resource: cur_dep.buffer.as_entire_binding() },
+                            ],
+                        });
+                        self.dispatch(&mut encoder, &self.cs_hyd_unpack, &bg_unpack, lvl);
+
+                        let (out_flow_l, out_wear_l, out_dep_l) = if let Some((c_res, cf, cw, cd)) = prev_masks.take() {
+                            let bf = GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "hyd-bf");
+                            let bw = GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "hyd-bw");
+                            let bd = GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "hyd-bd");
+                            self.dispatch_upsample_blend(&mut encoder, &flow_tm, &cf, c_res, &bf, lvl, 0.65, 0.35, 1.0, &d_lvl);
+                            self.dispatch_upsample_blend(&mut encoder, &cur_wear, &cw, c_res, &bw, lvl, 0.68, 0.32, 1.0, &d_lvl);
+                            self.dispatch_upsample_blend(&mut encoder, &cur_dep, &cd, c_res, &bd, lvl, 0.68, 0.32, 1.0, &d_lvl);
+                            (bf, bw, bd)
+                        } else {
+                            (flow_tm, cur_wear.clone(), cur_dep.clone())
+                        };
+
+                        if is_finest {
+                            encoder.copy_buffer_to_buffer(&out_flow_l.buffer, 0, &cur_flow.buffer, 0, cur_flow.byte_len());
+                            if levels.len() > 1 {
+                                encoder.copy_buffer_to_buffer(&out_wear_l.buffer, 0, &cur_wear.buffer, 0, cur_wear.byte_len());
+                                encoder.copy_buffer_to_buffer(&out_dep_l.buffer, 0, &cur_dep.buffer, 0, cur_dep.byte_len());
+                            }
+                            final_h = Some(cur_h);
+                            final_flow = Some(cur_flow);
+                            final_wear = Some(cur_wear);
+                            final_dep = Some(cur_dep);
+                        } else {
+                            prev_h = Some((lvl, cur_h, start_h));
+                            prev_masks = Some((lvl, out_flow_l, out_wear_l, out_dep_l));
+                        }
                     }
 
-                    if !h_in_is_out {
-                        encoder.copy_buffer_to_buffer(
-                            &scratch.height_tmp.buffer,
-                            0,
-                            &out_h.buffer,
-                            0,
-                            out_h.byte_len(),
-                        );
-                    }
-
-                    let bg_unpack = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("hyd-unpack"),
-                        layout: &self.bgl_hyd_unpack,
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 1, resource: scratch.wear_dep.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 2, resource: out_wear.buffer.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 3, resource: out_dep.buffer.as_entire_binding() },
-                        ],
-                    });
-                    self.dispatch(&mut encoder, &self.cs_hyd_unpack, &bg_unpack, resolution);
-
-                    outputs.push((0, out_h));
-                    outputs.push((1, out_flow));
-                    outputs.push((2, out_wear));
-                    outputs.push((3, out_dep));
+                    outputs.push((0, final_h.unwrap()));
+                    outputs.push((1, final_flow.unwrap()));
+                    outputs.push((2, final_wear.unwrap()));
+                    outputs.push((3, final_dep.unwrap()));
                 }
                 TerrainNode::ThermalErosion {
                     iterations,
@@ -2169,50 +2623,397 @@ impl GpuEngine {
                     let in_h = input_fields[0].as_ref().unwrap_or(&dummy_s).clone();
                     let has_mask = input_fields[1].is_some();
                     let has_hardness = input_fields[2].is_some();
-                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s).clone();
-                    let hardness = input_fields[2].as_ref().unwrap_or(&dummy_s).clone();
-                    uniform.u[3] = (if has_mask { 1 } else { 0 }) | (if has_hardness { 2 } else { 0 });
-                    uniform.p0 = [*talus_angle, *strength, *hardness_repose_boost, *strata_strength];
-                    uniform.p1 = [*strata_freq, 0.0, 0.0, 0.0];
+                    let mask_full = input_fields[1].as_ref().unwrap_or(&dummy_s).clone();
+                    let hard_full = input_fields[2].as_ref().unwrap_or(&dummy_s).clone();
 
-                    let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "thm-height");
-                    let out_talus = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "thm-talus");
-                    let out_bedrock = self.alloc_field(scope, node_id, 2, resolution, FieldFormat::ScalarF32, "thm-bedrock");
-                    let tmp = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::ScalarF32, "thm-tmp");
-                    encoder.clear_buffer(&out_talus.buffer, 0, None);
-                    encoder.clear_buffer(&out_bedrock.buffer, 0, None);
-                    encoder.copy_buffer_to_buffer(&in_h.buffer, 0, &out_h.buffer, 0, out_h.byte_len());
+                    let levels = Self::erosion_pyramid_levels(resolution);
+                    let total_iters = (*iterations).clamp(1, 128);
+                    for &lvl in &levels {
+                        self.ensure_erosion_scratch(lvl);
+                    }
 
-                    let ubuf = self.make_uniform_buf(&uniform);
-                    let iters = (*iterations).clamp(1, 128);
-                    let mut h_in_is_out = true;
-                    for iter_i in 0..iters {
-                        if iter_i % 8 == 7 && cancel.load(Ordering::Relaxed) {
-                            return (0, 0, true);
+                    let mut lvl_orig = Vec::with_capacity(levels.len());
+                    let mut lvl_mask = Vec::with_capacity(levels.len());
+                    let mut lvl_hard = Vec::with_capacity(levels.len());
+                    for &lvl in &levels {
+                        if lvl == resolution {
+                            lvl_orig.push(in_h.clone());
+                            lvl_mask.push(mask_full.clone());
+                            lvl_hard.push(hard_full.clone());
+                        } else {
+                            let d_lvl = self.dummy_scalar_field(lvl);
+                            let h_ds = GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "thm-orig-ds");
+                            self.dispatch_downsample(&mut encoder, &in_h, resolution, &h_ds, lvl, &d_lvl);
+                            lvl_orig.push(h_ds);
+                            if has_mask {
+                                let m_ds = GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "thm-mask-ds");
+                                self.dispatch_downsample(&mut encoder, &mask_full, resolution, &m_ds, lvl, &d_lvl);
+                                lvl_mask.push(m_ds);
+                            } else {
+                                lvl_mask.push(d_lvl.clone());
+                            }
+                            if has_hardness {
+                                let hd_ds = GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "thm-hard-ds");
+                                self.dispatch_downsample(&mut encoder, &hard_full, resolution, &hd_ds, lvl, &d_lvl);
+                                lvl_hard.push(hd_ds);
+                            } else {
+                                lvl_hard.push(d_lvl);
+                            }
                         }
-                        let (src, dst) = if h_in_is_out { (&out_h, &tmp) } else { (&tmp, &out_h) };
-                        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: None,
-                            layout: &self.bgl_thermal,
-                            entries: &[
-                                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 1, resource: src.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 2, resource: mask.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 3, resource: hardness.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 4, resource: dst.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 5, resource: out_talus.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 6, resource: out_bedrock.buffer.as_entire_binding() },
-                            ],
-                        });
-                        self.dispatch(&mut encoder, &self.cs_thermal, &bg, resolution);
-                        h_in_is_out = !h_in_is_out;
                     }
-                    if !h_in_is_out {
-                        encoder.copy_buffer_to_buffer(&tmp.buffer, 0, &out_h.buffer, 0, out_h.byte_len());
+
+                    let mut prev_h: Option<(u32, GpuField, GpuField)> = None;
+                    let mut prev_masks: Option<(u32, GpuField, GpuField)> = None;
+                    let mut out_final = None;
+
+                    for (li, &lvl) in levels.iter().enumerate() {
+                        let is_finest = li + 1 == levels.len();
+                        let d_lvl = self.dummy_scalar_field(lvl);
+
+                        let (cur_h, cur_talus, cur_bedrock) = if is_finest {
+                            (
+                                self.alloc_field(scope, node_id, 0, lvl, FieldFormat::ScalarF32, "thm-height"),
+                                self.alloc_field(scope, node_id, 1, lvl, FieldFormat::ScalarF32, "thm-talus"),
+                                self.alloc_field(scope, node_id, 2, lvl, FieldFormat::ScalarF32, "thm-bedrock"),
+                            )
+                        } else {
+                            (
+                                GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "thm-h-lvl"),
+                                GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "thm-t-lvl"),
+                                GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "thm-b-lvl"),
+                            )
+                        };
+
+                        let start_h = if let Some((c_res, c_new, c_orig)) = prev_h.take() {
+                            let up = GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "thm-up");
+                            self.dispatch_upsample_delta(&mut encoder, &lvl_orig[li], &c_new, &c_orig, c_res, &up, lvl, 1.0);
+                            up
+                        } else {
+                            lvl_orig[li].clone()
+                        };
+
+                        let scratch = self.erosion_scratch.get(&lvl).unwrap();
+                        encoder.clear_buffer(&cur_talus.buffer, 0, None);
+                        encoder.clear_buffer(&cur_bedrock.buffer, 0, None);
+                        encoder.copy_buffer_to_buffer(&start_h.buffer, 0, &cur_h.buffer, 0, cur_h.byte_len());
+
+                        let mut tu = NodeUniforms::default();
+                        tu.u = [lvl, 0, 0, (if has_mask { 1 } else { 0 }) | (if has_hardness { 2 } else { 0 })];
+                        tu.p0 = [*talus_angle, *strength, *hardness_repose_boost, *strata_strength];
+                        tu.p1 = [*strata_freq, 8.0, 0.0, 0.0];
+                        let ubuf = self.make_uniform_buf(&tu);
+
+                        let iters_lvl = if levels.len() == 1 {
+                            total_iters
+                        } else if li == 0 {
+                            ((total_iters as f32) * 0.7).ceil().max(6.0) as u32
+                        } else {
+                            ((total_iters as f32) * 0.55).ceil().max(6.0) as u32
+                        };
+
+                        let mut h_in_is_out = true;
+                        for iter_i in 0..iters_lvl {
+                            if iter_i % 8 == 7 {
+                                if cancel.load(Ordering::Relaxed) {
+                                    return (0, 0, true);
+                                }
+                                let lf = (li as f32 + (iter_i + 1) as f32 / iters_lvl.max(1) as f32)
+                                    / levels.len().max(1) as f32;
+                                on_sub_progress(lf);
+                            }
+                            let (src, dst) = if h_in_is_out {
+                                (&cur_h, &scratch.height_tmp)
+                            } else {
+                                (&scratch.height_tmp, &cur_h)
+                            };
+                            self.run_thermal_step_pair(
+                                &mut encoder,
+                                &ubuf,
+                                src,
+                                dst,
+                                &lvl_mask[li],
+                                &lvl_hard[li],
+                                &d_lvl,
+                                &scratch.flux_c_b,
+                                &scratch.flux_d_b,
+                                &cur_talus,
+                                &cur_bedrock,
+                                lvl,
+                            );
+                            h_in_is_out = !h_in_is_out;
+                        }
+                        if !h_in_is_out {
+                            encoder.copy_buffer_to_buffer(&scratch.height_tmp.buffer, 0, &cur_h.buffer, 0, cur_h.byte_len());
+                        }
+
+                        let t_tm = GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "thm-t-tm");
+                        let b_tm = GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "thm-b-tm");
+                        self.dispatch_mask_tonemap(&mut encoder, &cur_talus, &t_tm, lvl, 14.0, &d_lvl);
+                        self.dispatch_mask_tonemap(&mut encoder, &cur_bedrock, &b_tm, lvl, 16.0, &d_lvl);
+
+                        let (out_t, out_b) = if let Some((c_res, ct, cb)) = prev_masks.take() {
+                            let bt = GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "thm-bt");
+                            let bb = GpuField::create_storage(&self.device, lvl, lvl, FieldFormat::ScalarF32, "thm-bb");
+                            self.dispatch_upsample_blend(&mut encoder, &t_tm, &ct, c_res, &bt, lvl, 0.65, 0.35, 1.0, &d_lvl);
+                            self.dispatch_upsample_blend(&mut encoder, &b_tm, &cb, c_res, &bb, lvl, 0.65, 0.35, 1.0, &d_lvl);
+                            (bt, bb)
+                        } else {
+                            (t_tm, b_tm)
+                        };
+
+                        if is_finest {
+                            encoder.copy_buffer_to_buffer(&out_t.buffer, 0, &cur_talus.buffer, 0, cur_talus.byte_len());
+                            encoder.copy_buffer_to_buffer(&out_b.buffer, 0, &cur_bedrock.buffer, 0, cur_bedrock.byte_len());
+                            out_final = Some((cur_h, cur_talus, cur_bedrock));
+                        } else {
+                            prev_h = Some((lvl, cur_h, start_h));
+                            prev_masks = Some((lvl, out_t, out_b));
+                        }
                     }
+
+                    let (out_h, out_talus, out_bedrock) = out_final.unwrap();
                     outputs.push((0, out_h));
                     outputs.push((1, out_talus));
                     outputs.push((2, out_bedrock));
+                }
+                TerrainNode::StreamPowerErosion {
+                    iterations,
+                    erodibility,
+                    uplift,
+                    area_exponent,
+                    slope_exponent,
+                    talus_angle,
+                    strata_strength,
+                    strata_freq,
+                    alluvial_fill,
+                } => {
+                    let in_h = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let heights_cpu = read_scalar_field(&self.device, &self.queue, in_h);
+                    let rain_cpu = input_fields[1]
+                        .as_ref()
+                        .map(|m| read_scalar_field(&self.device, &self.queue, m));
+                    let hard_cpu = input_fields[2]
+                        .as_ref()
+                        .map(|m| read_scalar_field(&self.device, &self.queue, m));
+                    let res = simulate_stream_power_with_progress(
+                        &heights_cpu,
+                        rain_cpu.as_deref(),
+                        hard_cpu.as_deref(),
+                        resolution as usize,
+                        StreamPowerParams {
+                            iterations: *iterations,
+                            erodibility: *erodibility,
+                            uplift: *uplift,
+                            area_exponent: *area_exponent,
+                            slope_exponent: *slope_exponent,
+                            talus_angle: *talus_angle,
+                            strata_strength: *strata_strength,
+                            strata_freq: *strata_freq,
+                            alluvial_fill: *alluvial_fill,
+                        },
+                        Some(cancel),
+                        |p| on_sub_progress(p),
+                    );
+                    if cancel.load(Ordering::Relaxed) {
+                        return (0, 0, true);
+                    }
+                    let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "spe-h");
+                    let out_d = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "spe-drain");
+                    let out_w = self.alloc_field(scope, node_id, 2, resolution, FieldFormat::ScalarF32, "spe-wear");
+                    let out_dep = self.alloc_field(scope, node_id, 3, resolution, FieldFormat::ScalarF32, "spe-dep");
+                    self.queue.write_buffer(&out_h.buffer, 0, cast_slice(&res.height));
+                    self.queue.write_buffer(&out_d.buffer, 0, cast_slice(&res.drainage));
+                    self.queue.write_buffer(&out_w.buffer, 0, cast_slice(&res.wear));
+                    self.queue.write_buffer(&out_dep.buffer, 0, cast_slice(&res.deposition));
+                    outputs.push((0, out_h));
+                    outputs.push((1, out_d));
+                    outputs.push((2, out_w));
+                    outputs.push((3, out_dep));
+                }
+                TerrainNode::WindErosion {
+                    iterations,
+                    wind_angle,
+                    wind_strength,
+                    abrasion,
+                    suspension,
+                    deposition,
+                    ripple_strength,
+                    repose_angle,
+                } => {
+                    let in_h = input_fields[0].as_ref().unwrap_or(&dummy_s).clone();
+                    let has_mask = input_fields[1].is_some();
+                    let has_hardness = input_fields[2].is_some();
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s).clone();
+                    let hardness = input_fields[2].as_ref().unwrap_or(&dummy_s).clone();
+
+                    self.ensure_erosion_scratch(resolution);
+                    let scratch = self.erosion_scratch.get(&resolution).unwrap();
+
+                    let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "wind-h");
+                    let out_scour = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "wind-scour");
+                    let out_sand = self.alloc_field(scope, node_id, 2, resolution, FieldFormat::ScalarF32, "wind-sand");
+
+                    let mut wu = NodeUniforms::default();
+                    wu.u = [
+                        resolution,
+                        0,
+                        0,
+                        (if has_mask { 1 } else { 0 }) | (if has_hardness { 2 } else { 0 }),
+                    ];
+                    wu.p0 = [wind_angle.to_radians(), *wind_strength, *abrasion, *suspension];
+                    wu.p1 = [*deposition, *ripple_strength, *repose_angle, 0.0];
+                    let w_ubuf = self.make_uniform_buf(&wu);
+
+                    let mut tu = NodeUniforms::default();
+                    tu.u = [resolution, 0, 0, if has_hardness { 2 } else { 0 }];
+                    tu.p0 = [repose_angle.clamp(18.0, 50.0), 0.55, 8.0, 0.0];
+                    tu.p1 = [12.0, 0.0, 0.0, 0.0];
+                    let t_ubuf = self.make_uniform_buf(&tu);
+
+                    let bg_init = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("wind-init"),
+                        layout: &self.bgl_wind_init,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: w_ubuf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: in_h.buffer.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: out_h.buffer.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 3, resource: scratch.sand_a.buffer.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 4, resource: scratch.wear_dep.as_entire_binding() },
+                        ],
+                    });
+                    self.dispatch(&mut encoder, &self.cs_wind_init, &bg_init, resolution);
+
+                    let iters = (*iterations).clamp(1, 128);
+                    let mut h_in_out = true;
+                    let mut s_in_a = true;
+                    for iter_i in 0..iters {
+                        if iter_i % 8 == 7 {
+                            if cancel.load(Ordering::Relaxed) {
+                                return (0, 0, true);
+                            }
+                            on_sub_progress((iter_i + 1) as f32 / iters.max(1) as f32);
+                        }
+                        let (hs, hd) = if h_in_out {
+                            (&out_h, &scratch.height_tmp)
+                        } else {
+                            (&scratch.height_tmp, &out_h)
+                        };
+                        let (ss, sd) = if s_in_a {
+                            (&scratch.sand_a, &scratch.sand_b)
+                        } else {
+                            (&scratch.sand_b, &scratch.sand_a)
+                        };
+                        let bg_step = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: None,
+                            layout: &self.bgl_wind_step,
+                            entries: &[
+                                wgpu::BindGroupEntry { binding: 0, resource: w_ubuf.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 1, resource: hs.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 2, resource: mask.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 3, resource: hardness.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 4, resource: ss.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 5, resource: hd.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 6, resource: sd.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 7, resource: scratch.wear_dep.as_entire_binding() },
+                            ],
+                        });
+                        self.dispatch(&mut encoder, &self.cs_wind_step, &bg_step, resolution);
+                        h_in_out = !h_in_out;
+                        s_in_a = !s_in_a;
+
+                        // Interleave conservative thermal slip-face pass for crisp sand dune faces.
+                        if iter_i % 3 == 2 {
+                            let (ts, td) = if h_in_out {
+                                (&out_h, &scratch.height_tmp)
+                            } else {
+                                (&scratch.height_tmp, &out_h)
+                            };
+                            self.run_thermal_step_pair(
+                                &mut encoder,
+                                &t_ubuf,
+                                ts,
+                                td,
+                                &dummy_s,
+                                &hardness,
+                                &dummy_s,
+                                &scratch.flux_c_b,
+                                &scratch.flux_d_b,
+                                &out_sand,
+                                &out_scour,
+                                resolution,
+                            );
+                            h_in_out = !h_in_out;
+                        }
+                    }
+
+                    let src_fin = if h_in_out { &out_h } else { &scratch.height_tmp };
+                    let dst_fin = if h_in_out { &scratch.height_tmp } else { &out_h };
+                    let bg_fin = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("wind-finalize"),
+                        layout: &self.bgl_wind_finalize,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: w_ubuf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: src_fin.buffer.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: scratch.wear_dep.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 3, resource: dst_fin.buffer.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 4, resource: out_scour.buffer.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 5, resource: out_sand.buffer.as_entire_binding() },
+                        ],
+                    });
+                    self.dispatch(&mut encoder, &self.cs_wind_finalize, &bg_fin, resolution);
+                    if h_in_out {
+                        encoder.copy_buffer_to_buffer(
+                            &scratch.height_tmp.buffer,
+                            0,
+                            &out_h.buffer,
+                            0,
+                            out_h.byte_len(),
+                        );
+                    }
+                    outputs.push((0, out_h));
+                    outputs.push((1, out_scour));
+                    outputs.push((2, out_sand));
+                }
+                TerrainNode::CoastalErosion {
+                    water_level,
+                    wave_strength,
+                    cliff_height,
+                    beach_width,
+                    shelf_depth,
+                    erosion_passes,
+                } => {
+                    let in_h = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let heights_cpu = read_scalar_field(&self.device, &self.queue, in_h);
+                    let mask_cpu = input_fields[1]
+                        .as_ref()
+                        .map(|m| read_scalar_field(&self.device, &self.queue, m));
+                    on_sub_progress(0.15);
+                    let res = simulate_coastal_erosion(
+                        &heights_cpu,
+                        mask_cpu.as_deref(),
+                        resolution as usize,
+                        CoastalParams {
+                            water_level: *water_level,
+                            wave_strength: *wave_strength,
+                            cliff_height: *cliff_height,
+                            beach_width: *beach_width,
+                            shelf_depth: *shelf_depth,
+                            erosion_passes: *erosion_passes,
+                        },
+                    );
+                    on_sub_progress(0.90);
+                    let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "coast-h");
+                    let out_b = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "coast-beach");
+                    let out_c = self.alloc_field(scope, node_id, 2, resolution, FieldFormat::ScalarF32, "coast-cliff");
+                    let out_s = self.alloc_field(scope, node_id, 3, resolution, FieldFormat::ScalarF32, "coast-shoal");
+                    self.queue.write_buffer(&out_h.buffer, 0, cast_slice(&res.height));
+                    self.queue.write_buffer(&out_b.buffer, 0, cast_slice(&res.beach_mask));
+                    self.queue.write_buffer(&out_c.buffer, 0, cast_slice(&res.sea_cliff_mask));
+                    self.queue.write_buffer(&out_s.buffer, 0, cast_slice(&res.shoal_mask));
+                    outputs.push((0, out_h));
+                    outputs.push((1, out_b));
+                    outputs.push((2, out_c));
+                    outputs.push((3, out_s));
                 }
                 TerrainNode::SlopeMask {
                     min_angle,
@@ -2777,13 +3578,27 @@ impl GpuEngine {
 
                     uniform.u[3] = if has_mask { 1 } else { 0 };
                     uniform.p0 = [*rain_rate, *sediment_capacity, *erosion_rate, *deposition_rate];
-                    uniform.p1 = [*evaporation, 0.01, 1.0, 0.25];
-                    uniform.p2 = [0.65, 0.65, 0.0, 12.0];
+                    uniform.p1 = [*evaporation, 0.01, 1.0, 0.30];
+                    uniform.p2 = [0.65, 0.55, 0.0, 12.0];
 
                     let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "ce-height");
                     let out_c = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::RgbaU8Packed, "ce-color");
                     let out_flow = self.alloc_field(scope, node_id, 2, resolution, FieldFormat::ScalarF32, "ce-flow");
-                    let col_tmp = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::RgbaU8Packed, "ce-col-tmp");
+
+                    // High-precision float RGBA ping-pong buffers eliminate 8-bit muddying across iterations.
+                    let col_bytes = ((resolution as u64) * (resolution as u64) * 16).max(16);
+                    let col_f32_a = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("ce-col-f32-a"),
+                        size: col_bytes,
+                        usage: wgpu::BufferUsages::STORAGE,
+                        mapped_at_creation: false,
+                    });
+                    let col_f32_b = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("ce-col-f32-b"),
+                        size: col_bytes,
+                        usage: wgpu::BufferUsages::STORAGE,
+                        mapped_at_creation: false,
+                    });
 
                     let mut adv_uniform = NodeUniforms::default();
                     adv_uniform.u[0] = resolution;
@@ -2791,11 +3606,27 @@ impl GpuEngine {
                     adv_uniform.p1 = [sediment_tint[0], sediment_tint[1], sediment_tint[2], 1.0];
                     let adv_ubuf = self.make_uniform_buf(&adv_uniform);
 
+                    let mut thm_u = NodeUniforms::default();
+                    thm_u.u = [resolution, 0, 0, 4];
+                    thm_u.p0 = [40.0, 0.45, 18.0, 0.0];
+                    thm_u.p1 = [12.0, 8.0, 18.0, 0.0];
+                    let thm_ubuf = self.make_uniform_buf(&thm_u);
+
                     self.ensure_erosion_scratch(resolution);
-                    let scratch = self.erosion_scratch.as_ref().unwrap();
+                    let scratch = self.erosion_scratch.get(&resolution).unwrap();
                     let ubuf = self.make_uniform_buf(&uniform);
 
-                    encoder.copy_buffer_to_buffer(&in_c.buffer, 0, &out_c.buffer, 0, out_c.byte_len());
+                    let bg_unpack_c = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ce-unpack"),
+                        layout: &self.bgl_color_conv,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: adv_ubuf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: in_c.buffer.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: col_f32_a.as_entire_binding() },
+                        ],
+                    });
+                    self.dispatch(&mut encoder, &self.cs_color_unpack, &bg_unpack_c, resolution);
+
                     let bg_init = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: None,
                         layout: &self.bgl_hyd_init,
@@ -2816,17 +3647,25 @@ impl GpuEngine {
                         layout: &self.bgl_hyd_clear,
                         entries: &[
                             wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 1, resource: scratch.flux_a.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: scratch.flux_c_a.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: scratch.flux_d_a.as_entire_binding() },
                         ],
                     });
                     self.dispatch(&mut encoder, &self.cs_hyd_clear, &bg_clear, resolution);
 
+                    let flux_bytes = (resolution as u64) * (resolution as u64) * 16;
                     let iters = (*iterations).clamp(1, 160);
                     let mut h_in_is_out = true;
-                    let mut c_in_is_out = true;
+                    let mut c_in_a = true;
+                    let dummy_talus = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::ScalarF32, "ce-t-dummy");
+                    let dummy_bed = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::ScalarF32, "ce-b-dummy");
+
                     for iter_i in 0..iters {
-                        if iter_i % 8 == 7 && cancel.load(Ordering::Relaxed) {
-                            return (0, 0, true);
+                        if iter_i % 8 == 7 {
+                            if cancel.load(Ordering::Relaxed) {
+                                return (0, 0, true);
+                            }
+                            on_sub_progress((iter_i + 1) as f32 / iters.max(1) as f32);
                         }
                         let (h_src, h_dst) = if h_in_is_out {
                             (&out_h, &scratch.height_tmp)
@@ -2841,8 +3680,10 @@ impl GpuEngine {
                                 wgpu::BindGroupEntry { binding: 1, resource: h_src.buffer.as_entire_binding() },
                                 wgpu::BindGroupEntry { binding: 2, resource: scratch.water_a.buffer.as_entire_binding() },
                                 wgpu::BindGroupEntry { binding: 3, resource: rain_mask.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 4, resource: scratch.flux_a.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 5, resource: scratch.flux_b.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 4, resource: scratch.flux_c_a.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 5, resource: scratch.flux_d_a.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 6, resource: scratch.flux_c_b.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 7, resource: scratch.flux_d_b.as_entire_binding() },
                             ],
                         });
                         self.dispatch(&mut encoder, &self.cs_hyd_flux, &bg_flux, resolution);
@@ -2854,10 +3695,11 @@ impl GpuEngine {
                                 wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
                                 wgpu::BindGroupEntry { binding: 1, resource: scratch.water_a.buffer.as_entire_binding() },
                                 wgpu::BindGroupEntry { binding: 2, resource: rain_mask.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 3, resource: scratch.flux_b.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 4, resource: scratch.water_b.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 5, resource: scratch.vel.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 6, resource: out_flow.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 3, resource: scratch.flux_c_b.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 4, resource: scratch.flux_d_b.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 5, resource: scratch.water_b.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 6, resource: scratch.vel.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 7, resource: out_flow.buffer.as_entire_binding() },
                             ],
                         });
                         self.dispatch(&mut encoder, &self.cs_hyd_water, &bg_water, resolution);
@@ -2879,16 +3721,16 @@ impl GpuEngine {
                         });
                         self.dispatch(&mut encoder, &self.cs_hyd_erode, &bg_erode, resolution);
 
-                        let (c_src, c_dst) = if c_in_is_out { (&out_c, &col_tmp) } else { (&col_tmp, &out_c) };
+                        let (c_src, c_dst) = if c_in_a { (&col_f32_a, &col_f32_b) } else { (&col_f32_b, &col_f32_a) };
                         let bg_adv_col = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                             label: None,
                             layout: &self.bgl_color_advect,
                             entries: &[
                                 wgpu::BindGroupEntry { binding: 0, resource: adv_ubuf.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 1, resource: c_src.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 1, resource: c_src.as_entire_binding() },
                                 wgpu::BindGroupEntry { binding: 2, resource: scratch.vel.as_entire_binding() },
                                 wgpu::BindGroupEntry { binding: 3, resource: scratch.wear_dep.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 4, resource: c_dst.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 4, resource: c_dst.as_entire_binding() },
                             ],
                         });
                         self.dispatch(&mut encoder, &self.cs_color_advect, &bg_adv_col, resolution);
@@ -2906,22 +3748,54 @@ impl GpuEngine {
                             ],
                         });
                         self.dispatch(&mut encoder, &self.cs_hyd_advect, &bg_adv, resolution);
-                        encoder.copy_buffer_to_buffer(
-                            &scratch.flux_b,
-                            0,
-                            &scratch.flux_a,
-                            0,
-                            (resolution as u64) * (resolution as u64) * 16,
-                        );
+                        encoder.copy_buffer_to_buffer(&scratch.flux_c_b, 0, &scratch.flux_c_a, 0, flux_bytes);
+                        encoder.copy_buffer_to_buffer(&scratch.flux_d_b, 0, &scratch.flux_d_a, 0, flux_bytes);
                         h_in_is_out = !h_in_is_out;
-                        c_in_is_out = !c_in_is_out;
+                        c_in_a = !c_in_a;
+
+                        if iter_i % 2 == 1 {
+                            let (ts, td) = if h_in_is_out {
+                                (&out_h, &scratch.height_tmp)
+                            } else {
+                                (&scratch.height_tmp, &out_h)
+                            };
+                            self.run_thermal_step_pair(
+                                &mut encoder,
+                                &thm_ubuf,
+                                ts,
+                                td,
+                                &dummy_s,
+                                &dummy_s,
+                                &scratch.water_a,
+                                &scratch.flux_c_b,
+                                &scratch.flux_d_b,
+                                &dummy_talus,
+                                &dummy_bed,
+                                resolution,
+                            );
+                            h_in_is_out = !h_in_is_out;
+                        }
                     }
                     if !h_in_is_out {
                         encoder.copy_buffer_to_buffer(&scratch.height_tmp.buffer, 0, &out_h.buffer, 0, out_h.byte_len());
                     }
-                    if !c_in_is_out {
-                        encoder.copy_buffer_to_buffer(&col_tmp.buffer, 0, &out_c.buffer, 0, out_c.byte_len());
-                    }
+
+                    let final_col_f32 = if c_in_a { &col_f32_a } else { &col_f32_b };
+                    let bg_pack_c = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ce-pack"),
+                        layout: &self.bgl_color_conv,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: adv_ubuf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: final_col_f32.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: out_c.buffer.as_entire_binding() },
+                        ],
+                    });
+                    self.dispatch(&mut encoder, &self.cs_color_pack, &bg_pack_c, resolution);
+
+                    let flow_tm = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::ScalarF32, "ce-flow-tm");
+                    self.dispatch_mask_tonemap(&mut encoder, &out_flow, &flow_tm, resolution, 1.4, &dummy_s);
+                    encoder.copy_buffer_to_buffer(&flow_tm.buffer, 0, &out_flow.buffer, 0, out_flow.byte_len());
+
                     outputs.push((0, out_h));
                     outputs.push((1, out_c));
                     outputs.push((2, out_flow));
@@ -2937,6 +3811,7 @@ impl GpuEngine {
                 } => {
                     let in_h = input_fields[0].as_ref().unwrap_or(&dummy_s);
                     let heights_cpu = read_scalar_field(&self.device, &self.queue, in_h);
+                    on_sub_progress(0.15);
                     let hydro = solve_hydrology(
                         &heights_cpu,
                         resolution,
@@ -2948,6 +3823,7 @@ impl GpuEngine {
                         *routing,
                         *fill_pits,
                     );
+                    on_sub_progress(0.90);
                     let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "rl-height");
                     let out_r = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "rl-river");
                     let out_l = self.alloc_field(scope, node_id, 2, resolution, FieldFormat::ScalarF32, "rl-lake");
@@ -2986,13 +3862,16 @@ impl GpuEngine {
                     drift_iters,
                     wind_angle,
                 } => {
-                    let in_h = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let in_h = input_fields[0].as_ref().unwrap_or(&dummy_s).clone();
                     let has_mask = input_fields[1].is_some();
-                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s).clone();
 
                     uniform.u[3] = if has_mask { 1 } else { 0 };
                     uniform.p0 = [*altitude, *max_slope, *depth, *wind_angle];
                     let ubuf = self.make_uniform_buf(&uniform);
+
+                    self.ensure_erosion_scratch(resolution);
+                    let scratch = self.erosion_scratch.get(&resolution).unwrap();
 
                     let snow_a = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::ScalarF32, "snow-a");
                     let snow_b = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::ScalarF32, "snow-b");
@@ -3001,7 +3880,7 @@ impl GpuEngine {
 
                     let bg_init = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: None,
-                        layout: &self.bgl_snow_step,
+                        layout: &self.bgl_snow_init,
                         entries: &[
                             wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 1, resource: in_h.buffer.as_entire_binding() },
@@ -3014,21 +3893,38 @@ impl GpuEngine {
                     let iters = (*drift_iters).clamp(0, 64);
                     let mut snow_in_a = true;
                     for iter_i in 0..iters {
-                        if iter_i % 8 == 7 && cancel.load(Ordering::Relaxed) {
-                            return (0, 0, true);
+                        if iter_i % 8 == 7 {
+                            if cancel.load(Ordering::Relaxed) {
+                                return (0, 0, true);
+                            }
+                            on_sub_progress((iter_i + 1) as f32 / iters.max(1) as f32);
                         }
                         let (src, dst) = if snow_in_a { (&snow_a, &snow_b) } else { (&snow_b, &snow_a) };
-                        let bg_rel = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        let bg_flux = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                             label: None,
-                            layout: &self.bgl_snow_step,
+                            layout: &self.bgl_snow_flux,
                             entries: &[
                                 wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
                                 wgpu::BindGroupEntry { binding: 1, resource: in_h.buffer.as_entire_binding() },
                                 wgpu::BindGroupEntry { binding: 2, resource: src.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 3, resource: dst.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 3, resource: scratch.flux_c_b.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 4, resource: scratch.flux_d_b.as_entire_binding() },
                             ],
                         });
-                        self.dispatch(&mut encoder, &self.cs_snow_relax, &bg_rel, resolution);
+                        self.dispatch(&mut encoder, &self.cs_snow_flux, &bg_flux, resolution);
+
+                        let bg_apply = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: None,
+                            layout: &self.bgl_snow_apply,
+                            entries: &[
+                                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 1, resource: src.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 2, resource: scratch.flux_c_b.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 3, resource: scratch.flux_d_b.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 4, resource: dst.buffer.as_entire_binding() },
+                            ],
+                        });
+                        self.dispatch(&mut encoder, &self.cs_snow_apply, &bg_apply, resolution);
                         snow_in_a = !snow_in_a;
                     }
 
@@ -3055,12 +3951,15 @@ impl GpuEngine {
                     carve_strength,
                     ice_thickness,
                 } => {
-                    let in_h = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let in_h = input_fields[0].as_ref().unwrap_or(&dummy_s).clone();
                     let has_mask = input_fields[1].is_some();
-                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s).clone();
                     uniform.u[3] = if has_mask { 1 } else { 0 };
                     uniform.p0 = [*snowline, *flow_rate, *carve_strength, *ice_thickness];
                     let ubuf = self.make_uniform_buf(&uniform);
+
+                    self.ensure_erosion_scratch(resolution);
+                    let scratch = self.erosion_scratch.get(&resolution).unwrap();
 
                     let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "glacier-h");
                     let out_ice = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "glacier-ice");
@@ -3073,24 +3972,43 @@ impl GpuEngine {
                     let iters = (*iterations).clamp(1, 96);
                     let mut in_out = true;
                     for iter_i in 0..iters {
-                        if iter_i % 8 == 7 && cancel.load(Ordering::Relaxed) {
-                            return (0, 0, true);
+                        if iter_i % 8 == 7 {
+                            if cancel.load(Ordering::Relaxed) {
+                                return (0, 0, true);
+                            }
+                            on_sub_progress((iter_i + 1) as f32 / iters.max(1) as f32);
                         }
                         let (hs, hd) = if in_out { (&out_h, &tmp_h) } else { (&tmp_h, &out_h) };
                         let (is, id) = if in_out { (&out_ice, &tmp_ice) } else { (&tmp_ice, &out_ice) };
-                        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        let bg_flux = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                             label: None,
-                            layout: &self.bgl_glacier,
+                            layout: &self.bgl_glacier_flux,
                             entries: &[
                                 wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
                                 wgpu::BindGroupEntry { binding: 1, resource: hs.buffer.as_entire_binding() },
                                 wgpu::BindGroupEntry { binding: 2, resource: is.buffer.as_entire_binding() },
                                 wgpu::BindGroupEntry { binding: 3, resource: mask.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 4, resource: hd.buffer.as_entire_binding() },
-                                wgpu::BindGroupEntry { binding: 5, resource: id.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 4, resource: scratch.flux_c_b.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 5, resource: scratch.flux_d_b.as_entire_binding() },
                             ],
                         });
-                        self.dispatch(&mut encoder, &self.cs_glacier_step, &bg, resolution);
+                        self.dispatch(&mut encoder, &self.cs_glacier_flux, &bg_flux, resolution);
+
+                        let bg_apply = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: None,
+                            layout: &self.bgl_glacier_apply,
+                            entries: &[
+                                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 1, resource: hs.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 2, resource: is.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 3, resource: mask.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 4, resource: scratch.flux_c_b.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 5, resource: scratch.flux_d_b.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 6, resource: hd.buffer.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 7, resource: id.buffer.as_entire_binding() },
+                            ],
+                        });
+                        self.dispatch(&mut encoder, &self.cs_glacier_apply, &bg_apply, resolution);
                         in_out = !in_out;
                     }
                     if !in_out {
@@ -3338,7 +4256,12 @@ impl GpuEngine {
                 if let Some((0, primary)) = outputs.first() {
                     if primary.format == FieldFormat::ScalarF32 {
                         let mut vals = read_scalar_field(&self.device, &self.queue, primary);
-                        apply_inline_modifiers(&mut vals, resolution as usize, modifiers);
+                        let m_len = modifiers.len().max(1) as f32;
+                        for (mi, m) in modifiers.iter().enumerate() {
+                            on_sub_progress(0.55 + 0.35 * (mi as f32 / m_len));
+                            apply_inline_modifiers(&mut vals, resolution as usize, std::slice::from_ref(m));
+                        }
+                        on_sub_progress(0.92);
                         self.queue.write_buffer(&primary.buffer, 0, cast_slice(&vals));
                     }
                 }

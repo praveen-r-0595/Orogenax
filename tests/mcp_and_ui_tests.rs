@@ -2148,3 +2148,140 @@ fn test_right_click_add_node_spawns_at_exact_cursor_pos_even_near_bottom_edge() 
     );
 }
 
+#[test]
+fn test_status_bar_progress_bar_determinate_indeterminate_and_cancel_headless() {
+    use orogenax::ui::chrome::ChromeAction;
+
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        for prog in [Some(("HydraulicErosion", 0.45f32)), Some(("Computing…", -1.0f32))] {
+            let ctx = egui::Context::default();
+            theme::apply_theme(&ctx, mode);
+            let mut status_h = 0.0;
+            let mut actions = Vec::new();
+            let mut out = ctx.run_ui(base_input(0.35, vec![]), |ui| {
+                let state = ChromeState {
+                    doc_title: "Eroded Canyon",
+                    theme_mode: mode,
+                    active_preset: Some(PresetKind::ErodedCanyon),
+                    can_undo: false,
+                    can_redo: false,
+                    can_group: false,
+                    node_count: 8,
+                    wire_count: 9,
+                    selected_count: 1,
+                    sheet_name: "Main",
+                    inspected_label: "Output",
+                    preview_res: 1024,
+                    build_res: 2048,
+                    active_layout: LayoutPreset::SplitGraph3D,
+                    ui_scale_pct: 100,
+                    eval_ms: 42.0,
+                    cache_bytes: 16 * 1024 * 1024,
+                    eval_progress: prog,
+                    status_msg: Some("Ready"),
+                    open_tabs: [true; 7],
+                    detached_tabs: [false; 7],
+                };
+                status_h = chrome::show_status_bar(ui, &state, &mut actions).rect.height();
+            });
+            out.textures_delta.clear();
+            assert!((status_h - 24.0).abs() < 1.5, "Status bar height must stay 24px, got {status_h}");
+            assert!(actions.is_empty());
+        }
+    }
+
+    // Verify clicking the Cancel (X) button next to the progress bar emits ChromeAction::CancelEval.
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, ThemeMode::Dark);
+    let mut out = ctx.run_ui(base_input(0.1, vec![]), |ui| {
+        let state = ChromeState {
+            doc_title: "Eroded Canyon",
+            theme_mode: ThemeMode::Dark,
+            active_preset: Some(PresetKind::ErodedCanyon),
+            can_undo: false,
+            can_redo: false,
+            can_group: false,
+            node_count: 8,
+            wire_count: 9,
+            selected_count: 1,
+            sheet_name: "Main",
+            inspected_label: "Output",
+            preview_res: 1024,
+            build_res: 2048,
+            active_layout: LayoutPreset::SplitGraph3D,
+            ui_scale_pct: 100,
+            eval_ms: 42.0,
+            cache_bytes: 16 * 1024 * 1024,
+            eval_progress: Some(("DropletErosion", 0.55)),
+            status_msg: Some("Ready"),
+            open_tabs: [true; 7],
+            detached_tabs: [false; 7],
+        };
+        let mut actions = Vec::new();
+        chrome::show_status_bar(ui, &state, &mut actions);
+    });
+    out.textures_delta.clear();
+
+    // Locate the "Cancel Evaluation" button via the rendered shapes/text:
+    // status bar sits at y = [696..720] in 1280x720; click on the small X right after the percentage label.
+    let mut found_pct_max_x: Option<f32> = None;
+    let mut status_cy = 708.0;
+    for clipped in &out.shapes {
+        if let egui::epaint::Shape::Text(t) = &clipped.shape {
+            if t.galley.job.text.contains("55%") {
+                let r = egui::Rect::from_min_size(t.pos, t.galley.size());
+                found_pct_max_x = Some(r.right());
+                status_cy = r.center().y;
+            }
+        }
+    }
+    let cancel_pos = pos2(found_pct_max_x.expect("Progress percentage text must render") + 14.0, status_cy);
+    let mut actions = Vec::new();
+    let click_events = vec![
+        egui::Event::PointerMoved(cancel_pos),
+        egui::Event::PointerButton {
+            pos: cancel_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerButton {
+            pos: cancel_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    let mut out2 = ctx.run_ui(base_input(0.2, click_events), |ui| {
+        let state = ChromeState {
+            doc_title: "Eroded Canyon",
+            theme_mode: ThemeMode::Dark,
+            active_preset: Some(PresetKind::ErodedCanyon),
+            can_undo: false,
+            can_redo: false,
+            can_group: false,
+            node_count: 8,
+            wire_count: 9,
+            selected_count: 1,
+            sheet_name: "Main",
+            inspected_label: "Output",
+            preview_res: 1024,
+            build_res: 2048,
+            active_layout: LayoutPreset::SplitGraph3D,
+            ui_scale_pct: 100,
+            eval_ms: 42.0,
+            cache_bytes: 16 * 1024 * 1024,
+            eval_progress: Some(("DropletErosion", 0.55)),
+            status_msg: Some("Ready"),
+            open_tabs: [true; 7],
+            detached_tabs: [false; 7],
+        };
+        chrome::show_status_bar(ui, &state, &mut actions);
+    });
+    out2.textures_delta.clear();
+    assert!(
+        actions.contains(&ChromeAction::CancelEval),
+        "Clicking Cancel (X) next to progress bar must emit ChromeAction::CancelEval (clicked {cancel_pos:?})"
+    );
+}
+

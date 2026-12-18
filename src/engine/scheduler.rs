@@ -107,6 +107,19 @@ impl AsyncComputeScheduler {
                     }
 
                     worker_busy.store(true, Ordering::Release);
+                    let _ = progress_tx.send(EvalProgress {
+                        generation: job.generation,
+                        current_node: "Preparing…".to_string(),
+                        completed_nodes: 0,
+                        total_nodes: 1,
+                        percent: -1.0,
+                        elapsed_ms: 0.0,
+                        profile: job.profile,
+                        cancelled: false,
+                    });
+                    if let Some(ctx) = &job.repaint_ctx {
+                        ctx.request_repaint();
+                    }
                     let resolution = job.resolution_override.unwrap_or_else(|| match job.profile {
                         EvalProfile::Preview => job.doc.preview_res,
                         EvalProfile::Bake => job.doc.build_res,
@@ -129,7 +142,22 @@ impl AsyncComputeScheduler {
                                 }
                             },
                         );
-                        eval_opt.map(|eval| build_job_result(&eng, &job.doc, job.generation, job.profile, eval))
+                        eval_opt.map(|eval| {
+                            let _ = ptx.send(EvalProgress {
+                                generation: job.generation,
+                                current_node: "Updating preview".to_string(),
+                                completed_nodes: 1,
+                                total_nodes: 1,
+                                percent: 0.96,
+                                elapsed_ms: eval.eval_ms,
+                                profile: job.profile,
+                                cancelled: false,
+                            });
+                            if let Some(ctx) = &rctx {
+                                ctx.request_repaint();
+                            }
+                            build_job_result(&eng, &job.doc, job.generation, job.profile, eval)
+                        })
                     };
 
                     worker_busy.store(false, Ordering::Release);

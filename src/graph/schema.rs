@@ -361,6 +361,38 @@ static THERMAL_SCHEMA: &[ParamDescriptor] = &[
     f_range("strata_freq", "Strata Freq", "Rock strata vertical frequency", 2.0, 48.0, 0.5, ""),
 ];
 
+static STREAM_POWER_EROSION_SCHEMA: &[ParamDescriptor] = &[
+    i_range("iterations", "Iterations", "Implicit fluvial incision steps", 1, 64, "iters"),
+    f_range("erodibility", "Erodibility", "Fluvial bedrock incision strength", 0.05, 4.0, 0.05, ""),
+    f_range("uplift", "Uplift", "Tectonic uplift per step", 0.0, 0.05, 0.001, ""),
+    f_range("area_exponent", "Area Exp (m)", "Drainage area concavity exponent", 0.25, 0.85, 0.01, ""),
+    f_range("slope_exponent", "Slope Exp (n)", "Channel slope exponent", 0.75, 1.5, 0.01, ""),
+    f_range("talus_angle", "Talus Angle", "Hillslope angle of repose", 12.0, 65.0, 0.5, "deg"),
+    f_range("strata_strength", "Strata Hardness", "Alternating hard/soft sedimentary beds", 0.0, 1.0, 0.01, ""),
+    f_range("strata_freq", "Strata Freq", "Sedimentary layer frequency", 2.0, 48.0, 0.5, ""),
+    f_range("alluvial_fill", "Alluvial Fill", "Gradual infilling of enclosed basins", 0.0, 1.0, 0.02, ""),
+];
+
+static WIND_EROSION_SCHEMA: &[ParamDescriptor] = &[
+    i_range("iterations", "Iterations", "Wind scour & saltation steps", 4, 128, "iters"),
+    f_range("wind_angle", "Wind Angle", "Prevailing wind direction azimuth", 0.0, 360.0, 1.0, "deg"),
+    f_range("wind_strength", "Wind Strength", "Overall wind speed multiplier", 0.05, 2.0, 0.02, ""),
+    f_range("abrasion", "Abrasion", "Windward rock/sand scouring strength", 0.0, 2.0, 0.02, ""),
+    f_range("suspension", "Suspension", "Airborne sand transport distance", 0.0, 2.0, 0.02, ""),
+    f_range("deposition", "Deposition", "Leeward wind-shadow sand settling", 0.0, 2.0, 0.02, ""),
+    f_range("ripple_strength", "Ripples", "Transverse dune ripple amplitude", 0.0, 1.0, 0.01, ""),
+    f_range("repose_angle", "Slip Face", "Sand dune angle of repose", 20.0, 45.0, 0.5, "deg"),
+];
+
+static COASTAL_EROSION_SCHEMA: &[ParamDescriptor] = &[
+    f_range("water_level", "Water Level", "Normalized sea/lake elevation", -0.2, 0.85, 0.005, ""),
+    f_range("wave_strength", "Wave Strength", "Wave-cut notching & beach grading intensity", 0.0, 2.0, 0.02, ""),
+    f_range("cliff_height", "Cliff Height", "Threshold separating beaches from sea cliffs", 0.02, 0.8, 0.01, ""),
+    f_range("beach_width", "Beach Width", "Shoreline beach/berm width fraction", 0.005, 0.25, 0.002, ""),
+    f_range("shelf_depth", "Shelf Depth", "Shallow offshore shoal depth", 0.01, 0.5, 0.005, ""),
+    i_range("erosion_passes", "Cliff Collapse", "Thermal slump passes for sea cliffs", 1, 24, "iters"),
+];
+
 static SLOPE_MASK_SCHEMA: &[ParamDescriptor] = &[
     f_range("min_angle", "Min Angle", "Minimum slope angle", 0.0, 85.0, 0.5, "deg"),
     f_range("max_angle", "Max Angle", "Maximum slope angle", 5.0, 90.0, 0.5, "deg"),
@@ -796,6 +828,9 @@ impl TerrainNodeMeta for TerrainNode {
             Self::HydraulicErosion { .. } => HYDRAULIC_SCHEMA,
             Self::DropletErosion { .. } => DROPLET_EROSION_SCHEMA,
             Self::ThermalErosion { .. } => THERMAL_SCHEMA,
+            Self::StreamPowerErosion { .. } => STREAM_POWER_EROSION_SCHEMA,
+            Self::WindErosion { .. } => WIND_EROSION_SCHEMA,
+            Self::CoastalErosion { .. } => COASTAL_EROSION_SCHEMA,
             Self::SlopeMask { .. } => SLOPE_MASK_SCHEMA,
             Self::HeightMask { .. } => HEIGHT_MASK_SCHEMA,
             Self::CurvatureMask { .. } => CURVATURE_MASK_SCHEMA,
@@ -1080,6 +1115,32 @@ impl TerrainNodeMeta for TerrainNode {
                 Some(V::Float(*strata_strength))
             }
             (Self::ThermalErosion { strata_freq, .. }, "strata_freq") => Some(V::Float(*strata_freq)),
+
+            (Self::StreamPowerErosion { iterations, .. }, "iterations") => Some(V::Int(*iterations as i64)),
+            (Self::StreamPowerErosion { erodibility, .. }, "erodibility") => Some(V::Float(*erodibility)),
+            (Self::StreamPowerErosion { uplift, .. }, "uplift") => Some(V::Float(*uplift)),
+            (Self::StreamPowerErosion { area_exponent, .. }, "area_exponent") => Some(V::Float(*area_exponent)),
+            (Self::StreamPowerErosion { slope_exponent, .. }, "slope_exponent") => Some(V::Float(*slope_exponent)),
+            (Self::StreamPowerErosion { talus_angle, .. }, "talus_angle") => Some(V::Float(*talus_angle)),
+            (Self::StreamPowerErosion { strata_strength, .. }, "strata_strength") => Some(V::Float(*strata_strength)),
+            (Self::StreamPowerErosion { strata_freq, .. }, "strata_freq") => Some(V::Float(*strata_freq)),
+            (Self::StreamPowerErosion { alluvial_fill, .. }, "alluvial_fill") => Some(V::Float(*alluvial_fill)),
+
+            (Self::WindErosion { iterations, .. }, "iterations") => Some(V::Int(*iterations as i64)),
+            (Self::WindErosion { wind_angle, .. }, "wind_angle") => Some(V::Float(*wind_angle)),
+            (Self::WindErosion { wind_strength, .. }, "wind_strength") => Some(V::Float(*wind_strength)),
+            (Self::WindErosion { abrasion, .. }, "abrasion") => Some(V::Float(*abrasion)),
+            (Self::WindErosion { suspension, .. }, "suspension") => Some(V::Float(*suspension)),
+            (Self::WindErosion { deposition, .. }, "deposition") => Some(V::Float(*deposition)),
+            (Self::WindErosion { ripple_strength, .. }, "ripple_strength") => Some(V::Float(*ripple_strength)),
+            (Self::WindErosion { repose_angle, .. }, "repose_angle") => Some(V::Float(*repose_angle)),
+
+            (Self::CoastalErosion { water_level, .. }, "water_level") => Some(V::Float(*water_level)),
+            (Self::CoastalErosion { wave_strength, .. }, "wave_strength") => Some(V::Float(*wave_strength)),
+            (Self::CoastalErosion { cliff_height, .. }, "cliff_height") => Some(V::Float(*cliff_height)),
+            (Self::CoastalErosion { beach_width, .. }, "beach_width") => Some(V::Float(*beach_width)),
+            (Self::CoastalErosion { shelf_depth, .. }, "shelf_depth") => Some(V::Float(*shelf_depth)),
+            (Self::CoastalErosion { erosion_passes, .. }, "erosion_passes") => Some(V::Int(*erosion_passes as i64)),
 
             (Self::SlopeMask { min_angle, .. }, "min_angle") => Some(V::Float(*min_angle)),
             (Self::SlopeMask { max_angle, .. }, "max_angle") => Some(V::Float(*max_angle)),
@@ -1750,6 +1811,32 @@ impl TerrainNodeMeta for TerrainNode {
             (Self::ThermalErosion { strata_freq, .. }, "strata_freq", V::Float(v)) => {
                 *strata_freq = v
             }
+
+            (Self::StreamPowerErosion { iterations, .. }, "iterations", V::Int(v)) => *iterations = v.max(1) as u32,
+            (Self::StreamPowerErosion { erodibility, .. }, "erodibility", V::Float(v)) => *erodibility = v,
+            (Self::StreamPowerErosion { uplift, .. }, "uplift", V::Float(v)) => *uplift = v,
+            (Self::StreamPowerErosion { area_exponent, .. }, "area_exponent", V::Float(v)) => *area_exponent = v,
+            (Self::StreamPowerErosion { slope_exponent, .. }, "slope_exponent", V::Float(v)) => *slope_exponent = v,
+            (Self::StreamPowerErosion { talus_angle, .. }, "talus_angle", V::Float(v)) => *talus_angle = v,
+            (Self::StreamPowerErosion { strata_strength, .. }, "strata_strength", V::Float(v)) => *strata_strength = v,
+            (Self::StreamPowerErosion { strata_freq, .. }, "strata_freq", V::Float(v)) => *strata_freq = v,
+            (Self::StreamPowerErosion { alluvial_fill, .. }, "alluvial_fill", V::Float(v)) => *alluvial_fill = v,
+
+            (Self::WindErosion { iterations, .. }, "iterations", V::Int(v)) => *iterations = v.max(1) as u32,
+            (Self::WindErosion { wind_angle, .. }, "wind_angle", V::Float(v)) => *wind_angle = v,
+            (Self::WindErosion { wind_strength, .. }, "wind_strength", V::Float(v)) => *wind_strength = v,
+            (Self::WindErosion { abrasion, .. }, "abrasion", V::Float(v)) => *abrasion = v,
+            (Self::WindErosion { suspension, .. }, "suspension", V::Float(v)) => *suspension = v,
+            (Self::WindErosion { deposition, .. }, "deposition", V::Float(v)) => *deposition = v,
+            (Self::WindErosion { ripple_strength, .. }, "ripple_strength", V::Float(v)) => *ripple_strength = v,
+            (Self::WindErosion { repose_angle, .. }, "repose_angle", V::Float(v)) => *repose_angle = v,
+
+            (Self::CoastalErosion { water_level, .. }, "water_level", V::Float(v)) => *water_level = v,
+            (Self::CoastalErosion { wave_strength, .. }, "wave_strength", V::Float(v)) => *wave_strength = v,
+            (Self::CoastalErosion { cliff_height, .. }, "cliff_height", V::Float(v)) => *cliff_height = v,
+            (Self::CoastalErosion { beach_width, .. }, "beach_width", V::Float(v)) => *beach_width = v,
+            (Self::CoastalErosion { shelf_depth, .. }, "shelf_depth", V::Float(v)) => *shelf_depth = v,
+            (Self::CoastalErosion { erosion_passes, .. }, "erosion_passes", V::Int(v)) => *erosion_passes = v.max(1) as u32,
 
             (Self::SlopeMask { min_angle, .. }, "min_angle", V::Float(v)) => *min_angle = v,
             (Self::SlopeMask { max_angle, .. }, "max_angle", V::Float(v)) => *max_angle = v,

@@ -731,14 +731,72 @@ pub fn show_status_bar(
                 );
                 if let Some((node_name, pct)) = state.eval_progress {
                     ui.separator();
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{node_name} {:.0}%",
-                            (pct * 100.0).clamp(0.0, 100.0)
-                        ))
-                        .size(10.5)
-                        .color(p.text_primary),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(node_name)
+                                .size(10.5)
+                                .color(p.text_primary),
+                        )
+                        .truncate(),
                     );
+                    let track_size = Vec2::new(116.0, 6.0);
+                    let (track_rect, _) = ui.allocate_exact_size(track_size, Sense::hover());
+                    let painter = ui.painter();
+                    let radius = CornerRadius::same(3);
+                    painter.rect_filled(track_rect, radius, p.bg_track);
+                    painter.rect_stroke(
+                        track_rect,
+                        radius,
+                        Stroke::new(1.0, p.border_subtle),
+                        egui::StrokeKind::Inside,
+                    );
+                    let t = ui.ctx().input(|i| i.time);
+                    if pct >= 0.0 {
+                        let frac = pct.clamp(0.0, 1.0);
+                        let fill_w = (track_rect.width() * frac).max(if frac > 0.0 { 3.0 } else { 0.0 });
+                        let fill_rect = egui::Rect::from_min_size(
+                            track_rect.min,
+                            Vec2::new(fill_w, track_rect.height()),
+                        );
+                        painter.rect_filled(fill_rect, radius, p.accent);
+                        // Subtle animated sheen sweeping along the active bar while running.
+                        if frac > 0.02 && frac < 0.999 {
+                            let sheen_w = 24.0_f32.min(fill_w);
+                            let travel = (fill_w + sheen_w).max(1.0);
+                            let sx = fill_rect.left() - sheen_w + ((t * 90.0) as f32 % travel);
+                            let sheen_rect = egui::Rect::from_min_size(
+                                pos2(sx, fill_rect.top()),
+                                Vec2::new(sheen_w, fill_rect.height()),
+                            )
+                            .intersect(fill_rect);
+                            if sheen_rect.width() > 1.0 {
+                                painter.rect_filled(
+                                    sheen_rect,
+                                    radius,
+                                    Color32::from_white_alpha(64),
+                                );
+                            }
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("{:>3.0}%", (frac * 100.0).clamp(0.0, 100.0)))
+                                .monospace()
+                                .size(10.5)
+                                .color(p.text_muted),
+                        );
+                    } else {
+                        // Indeterminate sliding capsule.
+                        let seg_w = track_rect.width() * 0.32;
+                        let travel = track_rect.width() + seg_w;
+                        let sx = track_rect.left() - seg_w + ((t * 110.0) as f32 % travel);
+                        let seg_rect = egui::Rect::from_min_size(
+                            pos2(sx, track_rect.top()),
+                            Vec2::new(seg_w, track_rect.height()),
+                        )
+                        .intersect(track_rect);
+                        if seg_rect.width() > 1.0 {
+                            painter.rect_filled(seg_rect, radius, p.accent);
+                        }
+                    }
                     if icons::small_icon_button(ui, Icon::X, false, "Cancel Evaluation").clicked() {
                         actions.push(ChromeAction::CancelEval);
                     }

@@ -379,6 +379,33 @@ pub fn export_game_pack(
                         extra_targets.push(("talus.png", f));
                     }
                 }
+                TerrainNode::StreamPowerErosion { .. } => {
+                    if let Some(f) = engine.get_cached_output(id, 1) {
+                        extra_targets.push(("drainage.png", f));
+                    }
+                    if let Some(f) = engine.get_cached_output(id, 2) {
+                        extra_targets.push(("wear.png", f));
+                    }
+                    if let Some(f) = engine.get_cached_output(id, 3) {
+                        extra_targets.push(("deposition.png", f));
+                    }
+                }
+                TerrainNode::WindErosion { .. } => {
+                    if let Some(f) = engine.get_cached_output(id, 1) {
+                        extra_targets.push(("wind_scour.png", f));
+                    }
+                    if let Some(f) = engine.get_cached_output(id, 2) {
+                        extra_targets.push(("wind_sand.png", f));
+                    }
+                }
+                TerrainNode::CoastalErosion { .. } => {
+                    if let Some(f) = engine.get_cached_output(id, 1) {
+                        extra_targets.push(("beach.png", f));
+                    }
+                    if let Some(f) = engine.get_cached_output(id, 2) {
+                        extra_targets.push(("sea_cliff.png", f));
+                    }
+                }
                 TerrainNode::AmbientOcclusion { .. } => {
                     if let Some(f) = engine.get_cached_output(id, 0) {
                         extra_targets.push(("ao.png", f));

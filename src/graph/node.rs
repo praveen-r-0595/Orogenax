@@ -323,11 +323,11 @@ impl ErosionPreset {
     pub fn params(self) -> Option<(u32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32)> {
         match self {
             Self::Custom => None,
-            Self::Alpine => Some((64, 0.025, 3.8, 0.55, 0.30, 0.015, 0.015, 1.35, 0.25, 0.55, 0.35)),
-            Self::Canyon => Some((80, 0.020, 4.5, 0.65, 0.22, 0.010, 0.010, 1.85, 0.20, 0.70, 0.40)),
-            Self::Badlands => Some((56, 0.030, 3.2, 0.70, 0.35, 0.020, 0.020, 1.40, 0.65, 0.90, 0.45)),
-            Self::GentleRolling => Some((48, 0.018, 2.6, 0.35, 0.50, 0.025, 0.010, 0.70, 0.80, 0.65, 0.75)),
-            Self::Coastal => Some((52, 0.022, 3.0, 0.45, 0.55, 0.018, 0.008, 0.60, 0.95, 0.75, 0.85)),
+            Self::Alpine => Some((48, 0.022, 3.8, 0.50, 0.30, 0.020, 0.010, 1.25, 0.30, 0.60, 0.38)),
+            Self::Canyon => Some((56, 0.020, 4.4, 0.55, 0.24, 0.016, 0.008, 1.60, 0.25, 0.72, 0.42)),
+            Self::Badlands => Some((48, 0.026, 3.4, 0.62, 0.34, 0.022, 0.015, 1.35, 0.55, 0.85, 0.48)),
+            Self::GentleRolling => Some((40, 0.018, 2.6, 0.35, 0.48, 0.025, 0.008, 0.70, 0.70, 0.65, 0.75)),
+            Self::Coastal => Some((44, 0.020, 2.8, 0.42, 0.52, 0.020, 0.006, 0.65, 0.85, 0.72, 0.82)),
         }
     }
 }
@@ -789,6 +789,35 @@ pub enum TerrainNode {
         #[serde(default = "default_strata_freq")]
         strata_freq: f32,
     },
+    StreamPowerErosion {
+        iterations: u32,
+        erodibility: f32,
+        uplift: f32,
+        area_exponent: f32,
+        slope_exponent: f32,
+        talus_angle: f32,
+        strata_strength: f32,
+        strata_freq: f32,
+        alluvial_fill: f32,
+    },
+    WindErosion {
+        iterations: u32,
+        wind_angle: f32,
+        wind_strength: f32,
+        abrasion: f32,
+        suspension: f32,
+        deposition: f32,
+        ripple_strength: f32,
+        repose_angle: f32,
+    },
+    CoastalErosion {
+        water_level: f32,
+        wave_strength: f32,
+        cliff_height: f32,
+        beach_width: f32,
+        shelf_depth: f32,
+        erosion_passes: u32,
+    },
 
     // Data & Masks (9)
     SlopeMask {
@@ -1099,6 +1128,9 @@ impl TerrainNode {
             Self::HydraulicErosion { .. } => "HydraulicErosion",
             Self::DropletErosion { .. } => "DropletErosion",
             Self::ThermalErosion { .. } => "ThermalErosion",
+            Self::StreamPowerErosion { .. } => "StreamPowerErosion",
+            Self::WindErosion { .. } => "WindErosion",
+            Self::CoastalErosion { .. } => "CoastalErosion",
             Self::SlopeMask { .. } => "SlopeMask",
             Self::HeightMask { .. } => "HeightMask",
             Self::CurvatureMask { .. } => "CurvatureMask",
@@ -1178,6 +1210,9 @@ impl TerrainNode {
             Self::HydraulicErosion { .. }
             | Self::DropletErosion { .. }
             | Self::ThermalErosion { .. }
+            | Self::StreamPowerErosion { .. }
+            | Self::WindErosion { .. }
+            | Self::CoastalErosion { .. }
             | Self::ColorErosion { .. }
             | Self::RiversLakes { .. }
             | Self::Snowfield { .. }
@@ -1268,15 +1303,21 @@ impl TerrainNode {
                 p("Flow", SocketType::Mask, true),
                 p("Deposition", SocketType::Mask, true),
             ],
-            Self::HydraulicErosion { .. } | Self::DropletErosion { .. } => vec![
+            Self::HydraulicErosion { .. }
+            | Self::DropletErosion { .. }
+            | Self::StreamPowerErosion { .. } => vec![
                 p("Height", SocketType::Heightfield, false),
                 p("RainMask", SocketType::Mask, true),
                 p("Hardness", SocketType::Mask, true),
             ],
-            Self::ThermalErosion { .. } => vec![
+            Self::ThermalErosion { .. } | Self::WindErosion { .. } => vec![
                 p("Height", SocketType::Heightfield, false),
                 p("Mask", SocketType::Mask, true),
                 p("Hardness", SocketType::Mask, true),
+            ],
+            Self::CoastalErosion { .. } => vec![
+                p("Height", SocketType::Heightfield, false),
+                p("Mask", SocketType::Mask, true),
             ],
             Self::ColorErosion { .. } => vec![
                 p("Height", SocketType::Heightfield, false),
@@ -1424,6 +1465,23 @@ impl TerrainNode {
                 p("Height", SocketType::Heightfield, false),
                 p("Talus", SocketType::Mask, false),
                 p("ExposedBedrock", SocketType::Mask, false),
+            ],
+            Self::StreamPowerErosion { .. } => vec![
+                p("Height", SocketType::Heightfield, false),
+                p("Drainage", SocketType::Mask, false),
+                p("Wear", SocketType::Mask, false),
+                p("Deposition", SocketType::Mask, false),
+            ],
+            Self::WindErosion { .. } => vec![
+                p("Height", SocketType::Heightfield, false),
+                p("Scour", SocketType::Mask, false),
+                p("Sand", SocketType::Mask, false),
+            ],
+            Self::CoastalErosion { .. } => vec![
+                p("Height", SocketType::Heightfield, false),
+                p("Beach", SocketType::Mask, false),
+                p("SeaCliff", SocketType::Mask, false),
+                p("Shoal", SocketType::Mask, false),
             ],
             Self::ColorErosion { .. } => vec![
                 p("Height", SocketType::Heightfield, false),
@@ -1814,6 +1872,61 @@ impl TerrainNode {
                 hardness_repose_boost.to_bits().hash(state);
                 strata_strength.to_bits().hash(state);
                 strata_freq.to_bits().hash(state);
+            }
+            Self::StreamPowerErosion {
+                iterations,
+                erodibility,
+                uplift,
+                area_exponent,
+                slope_exponent,
+                talus_angle,
+                strata_strength,
+                strata_freq,
+                alluvial_fill,
+            } => {
+                iterations.hash(state);
+                erodibility.to_bits().hash(state);
+                uplift.to_bits().hash(state);
+                area_exponent.to_bits().hash(state);
+                slope_exponent.to_bits().hash(state);
+                talus_angle.to_bits().hash(state);
+                strata_strength.to_bits().hash(state);
+                strata_freq.to_bits().hash(state);
+                alluvial_fill.to_bits().hash(state);
+            }
+            Self::WindErosion {
+                iterations,
+                wind_angle,
+                wind_strength,
+                abrasion,
+                suspension,
+                deposition,
+                ripple_strength,
+                repose_angle,
+            } => {
+                iterations.hash(state);
+                wind_angle.to_bits().hash(state);
+                wind_strength.to_bits().hash(state);
+                abrasion.to_bits().hash(state);
+                suspension.to_bits().hash(state);
+                deposition.to_bits().hash(state);
+                ripple_strength.to_bits().hash(state);
+                repose_angle.to_bits().hash(state);
+            }
+            Self::CoastalErosion {
+                water_level,
+                wave_strength,
+                cliff_height,
+                beach_width,
+                shelf_depth,
+                erosion_passes,
+            } => {
+                water_level.to_bits().hash(state);
+                wave_strength.to_bits().hash(state);
+                cliff_height.to_bits().hash(state);
+                beach_width.to_bits().hash(state);
+                shelf_depth.to_bits().hash(state);
+                erosion_passes.hash(state);
             }
             Self::SlopeMask {
                 min_angle,
@@ -2503,12 +2616,50 @@ impl TerrainNode {
 
     pub fn default_thermal() -> Self {
         Self::ThermalErosion {
-            iterations: 24,
+            iterations: 28,
             talus_angle: 34.0,
-            strength: 0.45,
+            strength: 0.50,
             hardness_repose_boost: 25.0,
             strata_strength: 0.0,
             strata_freq: 12.0,
+        }
+    }
+
+    pub fn default_stream_power_erosion() -> Self {
+        Self::StreamPowerErosion {
+            iterations: 16,
+            erodibility: 0.55,
+            uplift: 0.004,
+            area_exponent: 0.50,
+            slope_exponent: 1.00,
+            talus_angle: 36.0,
+            strata_strength: 0.0,
+            strata_freq: 12.0,
+            alluvial_fill: 0.45,
+        }
+    }
+
+    pub fn default_wind_erosion() -> Self {
+        Self::WindErosion {
+            iterations: 36,
+            wind_angle: 35.0,
+            wind_strength: 0.85,
+            abrasion: 0.75,
+            suspension: 0.65,
+            deposition: 0.70,
+            ripple_strength: 0.35,
+            repose_angle: 32.0,
+        }
+    }
+
+    pub fn default_coastal_erosion() -> Self {
+        Self::CoastalErosion {
+            water_level: 0.22,
+            wave_strength: 0.90,
+            cliff_height: 0.22,
+            beach_width: 0.045,
+            shelf_depth: 0.14,
+            erosion_passes: 8,
         }
     }
 
@@ -2923,8 +3074,11 @@ impl TerrainNode {
             NodeCatalogEntry { name: "PoiZone", shortcode: "poi", category: NodeCategory::Modifier, make: Self::default_poi_zone },
             NodeCatalogEntry { name: "HoleMask", shortcode: "hole", category: NodeCategory::Modifier, make: Self::default_hole_mask },
             NodeCatalogEntry { name: "HydraulicErosion", shortcode: "e", category: NodeCategory::Erosion, make: Self::default_hydraulic },
+            NodeCatalogEntry { name: "StreamPowerErosion", shortcode: "spe", category: NodeCategory::Erosion, make: Self::default_stream_power_erosion },
             NodeCatalogEntry { name: "DropletErosion", shortcode: "de", category: NodeCategory::Erosion, make: Self::default_droplet_erosion },
             NodeCatalogEntry { name: "ThermalErosion", shortcode: "t", category: NodeCategory::Erosion, make: Self::default_thermal },
+            NodeCatalogEntry { name: "WindErosion", shortcode: "wind", category: NodeCategory::Erosion, make: Self::default_wind_erosion },
+            NodeCatalogEntry { name: "CoastalErosion", shortcode: "coast", category: NodeCategory::Erosion, make: Self::default_coastal_erosion },
             NodeCatalogEntry { name: "ColorErosion", shortcode: "ce", category: NodeCategory::Erosion, make: Self::default_color_erosion },
             NodeCatalogEntry { name: "RiversLakes", shortcode: "rl", category: NodeCategory::Erosion, make: Self::default_rivers_lakes },
             NodeCatalogEntry { name: "Snowfield", shortcode: "sn", category: NodeCategory::Erosion, make: Self::default_snowfield },

@@ -3622,11 +3622,20 @@ impl eframe::App for MatGenApp {
         } else {
             usize::from(self.doc.selected.is_some())
         };
-        let eval_progress = self
-            .active_progress
-            .as_ref()
-            .filter(|_| self.scheduler.is_busy())
-            .map(|p| (p.current_node.as_str(), p.percent));
+        let is_busy = self.scheduler.is_busy();
+        if is_busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        } else if self.active_progress.is_some() {
+            self.active_progress = None;
+        }
+        let eval_progress = if is_busy {
+            self.active_progress
+                .as_ref()
+                .map(|p| (p.current_node.as_str(), p.percent))
+                .or(Some(("Computing…", -1.0)))
+        } else {
+            None
+        };
         let chrome_state = ChromeState {
             doc_title,
             theme_mode: self.theme_mode,

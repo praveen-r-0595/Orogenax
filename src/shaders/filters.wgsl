@@ -432,3 +432,190 @@ fn cs_mask_utility(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     out_field[idx] = out_v;
 }
+
+fn mod_schlick_bias(x_in: f32, b_in: f32) -> f32 {
+    let x = clamp(x_in, 0.0, 1.0);
+    let b = clamp(b_in, 0.01, 0.99);
+    if (x <= 0.0) { return 0.0; }
+    if (x >= 1.0) { return 1.0; }
+    return pow(x, log(b) / log(0.5));
+}
+
+fn mod_hash2_micro(ix: i32, iy: i32, seed: u32) -> f32 {
+    var x = (bitcast<u32>(ix) * 374761393u + bitcast<u32>(iy) * 668265263u) ^ (seed * 1442695041u);
+    x = (x ^ (x >> 13u)) * 1274126177u;
+    x = x ^ (x >> 16u);
+    return f32(x) * (1.0 / 4294967295.0);
+}
+
+fn mod_vnoise_micro(x: f32, y: f32, seed: u32) -> f32 {
+    let ix = i32(floor(x));
+    let iy = i32(floor(y));
+    let fx = x - f32(ix);
+    let fy = y - f32(iy);
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let a = mod_hash2_micro(ix, iy, seed);
+    let b = mod_hash2_micro(ix + 1, iy, seed);
+    let c = mod_hash2_micro(ix, iy + 1, seed);
+    let d = mod_hash2_micro(ix + 1, iy + 1, seed);
+    return (a + (b - a) * ux) + ((c + (d - c) * ux) - (a + (b - a) * ux)) * uy;
+}
+
+// Fast single-dispatch GPU inline modifier kernel.
+// bindings: in_a = height, in_b = 256-entry spline LUT (for op 8), in_mask = optional mask.
+// uniforms.u = (res, op_id, seed_or_int_param, flags: bit0=has_mask, bit1=bool_a, bit2=bool_b)
+// uniforms.p2.w = mix_val [0..1]
+@compute @workgroup_size(16, 16, 1)
+fn cs_inline_modifier(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let res = uniforms.u.x;
+    if (gid.x >= res || gid.y >= res) { return; }
+    let x = i32(gid.x);
+    let y = i32(gid.y);
+    let idx = gid.y * res + gid.x;
+    let op = uniforms.u.y;
+    let seed = uniforms.u.z;
+    let flags = uniforms.u.w;
+    let has_mask = (flags & 1u) != 0u;
+    let b_a = (flags & 2u) != 0u;
+    let b_b = (flags & 4u) != 0u;
+
+    let orig = in_a[idx];
+    let v = select(0.0, orig, orig == orig); // NaN guard
+    var out_v = v;
+
+    if (op == 0u) {
+        // Clamp { min, max }
+        let lo = min(uniforms.p0.x, uniforms.p0.y);
+        let hi = max(uniforms.p0.x, uniforms.p0.y);
+        out_v = clamp(v, lo, hi);
+    } else if (op == 1u) {
+        // Invert
+        out_v = 1.0 - v;
+    } else if (op == 2u) {
+        // BiasGain { bias, gain }
+        let t = clamp(v, 0.0, 1.0);
+        let g = clamp(uniforms.p0.y, 0.01, 0.99);
+        let biased = mod_schlick_bias(t, uniforms.p0.x);
+        if (biased < 0.5) {
+            out_v = mod_schlick_bias(2.0 * biased, g) * 0.5;
+        } else {
+            out_v = 0.5 + 0.5 * mod_schlick_bias(2.0 * biased - 1.0, 1.0 - g);
+        }
+    } else if (op == 3u) {
+        // Terrace { steps, sharpness }
+        let s = max(f32(seed), 2.0);
+        let sh = clamp(uniforms.p0.x, 0.0, 1.0);
+        let scaled = max(v, 0.0) * s;
+        let base = floor(scaled);
+        let frac = scaled - base;
+        let stepped = (base + pow(frac, 1.0 + sh * 4.0)) / s;
+        out_v = v * (1.0 - sh) + stepped * sh;
+    } else if (op == 4u) {
+        // Sharpen { strength }
+        let st = clamp(uniforms.p0.x, 0.0, 4.0);
+        let avg = (
+            sample_texel(x - 1, y, res) + sample_texel(x + 1, y, res)
+            + sample_texel(x, y - 1, res) + sample_texel(x, y + 1, res)
+        ) * 0.25;
+        out_v = clamp(v + (v - avg) * st, 0.0, 1.5);
+    } else if (op == 5u) {
+        // Flip { flip_x=b_a, flip_y=b_b }
+        let sx = select(gid.x, res - 1u - gid.x, b_a);
+        let sy = select(gid.y, res - 1u - gid.y, b_b);
+        out_v = in_a[sy * res + sx];
+    } else if (op == 6u) {
+        // Curve { gamma, strength }
+        let t = clamp(v, 0.0, 1.5);
+        let g = clamp(uniforms.p0.x, 0.1, 5.0);
+        let s = clamp(uniforms.p0.y, 0.0, 1.0);
+        let curved = pow(max(t, 0.0), g);
+        out_v = t * (1.0 - s) + curved * s;
+    } else if (op == 7u) {
+        // Levels { in_min, in_max, gamma, out_min, out_max }
+        let lo = clamp(uniforms.p0.x, 0.0, 0.99);
+        let hi = clamp(max(uniforms.p0.y, lo + 0.005), 0.005, 1.0);
+        let inv_g = 1.0 / clamp(uniforms.p0.z, 0.1, 4.0);
+        let o0 = uniforms.p0.w;
+        let o1 = uniforms.p1.x;
+        let norm = clamp((v - lo) / (hi - lo), 0.0, 1.0);
+        let mid = pow(norm, inv_g);
+        out_v = clamp(o0 + (o1 - o0) * mid, -1.0, 2.0);
+    } else if (op == 8u) {
+        // SplineCurve (256-entry LUT in in_b)
+        let f = clamp(v, 0.0, 1.0) * 255.0;
+        let i0 = min(u32(floor(f)), 255u);
+        let i1 = min(i0 + 1u, 255u);
+        let frac = f - f32(i0);
+        out_v = mix(in_b[i0], in_b[i1], frac);
+    } else if (op == 9u) {
+        // Contrast { contrast, pivot }
+        let c = clamp(uniforms.p0.x, 0.0, 4.0);
+        let pv = uniforms.p0.y;
+        out_v = clamp((v - pv) * c + pv, 0.0, 1.5);
+    } else if (op == 10u) {
+        // HeightScale { scale, offset }
+        out_v = clamp(v * uniforms.p0.x + uniforms.p0.y, -1.0, 2.0);
+    } else if (op == 11u) {
+        // Fold { threshold, strength }
+        let th = uniforms.p0.x;
+        let s = clamp(uniforms.p0.y, 0.0, 1.0);
+        if (v > th) {
+            let folded = th - (v - th);
+            out_v = clamp(v + (folded - v) * s, 0.0, 1.5);
+        }
+    } else if (op == 12u) {
+        // Abs { pivot, invert=b_a }
+        let pv = uniforms.p0.x;
+        let a = abs(v - pv);
+        out_v = select(clamp(a, 0.0, 1.5), clamp(pv - a, 0.0, 1.5), b_a);
+    } else if (op == 13u) {
+        // Quantize { levels, blend }
+        let l = max(f32(seed), 2.0);
+        let b = clamp(uniforms.p0.x, 0.0, 1.0);
+        let q = round(v * l) / l;
+        out_v = v + (q - v) * b;
+    } else if (op == 14u) {
+        // MicroDetail { amplitude, frequency, seed }
+        let amp = uniforms.p0.x;
+        let freq = max(uniforms.p0.y, 0.5);
+        let denom = max(f32(res) - 1.0, 1.0);
+        let u = f32(gid.x) / denom;
+        let vv = f32(gid.y) / denom;
+        let n1 = mod_vnoise_micro(u * freq, vv * freq, seed) - 0.5;
+        let n2 = mod_vnoise_micro(u * freq * 2.13, vv * freq * 2.13, seed + 97u) - 0.5;
+        let delta = (n1 * 0.65 + n2 * 0.35) * amp * 2.0;
+        out_v = clamp(v + delta, -1.0, 2.0);
+    } else if (op == 15u) {
+        // EdgeFalloff { width, power, radial=b_a }
+        let width = clamp(uniforms.p0.x, 0.01, 0.5);
+        let power = max(uniforms.p0.y, 0.1);
+        let denom = max(f32(res) - 1.0, 1.0);
+        let dx = abs(f32(gid.x) / denom - 0.5) * 2.0;
+        let dy = abs(f32(gid.y) / denom - 0.5) * 2.0;
+        let d = select(max(dx, dy), length(vec2<f32>(dx, dy)), b_a);
+        let start = max(1.0 - width * 2.0, 0.0);
+        let t = clamp((1.0 - d) / max(1.0 - start, 1e-4), 0.0, 1.0);
+        let env = pow(smoothstep(0.0, 1.0, t), power);
+        out_v = v * env;
+    } else if (op == 16u) {
+        // Inflate { strength, radius }
+        let s = clamp(uniforms.p0.x, -1.0, 1.0);
+        let r = i32(clamp(seed, 1u, 8u));
+        let dilate = s > 0.0;
+        let blend = abs(s);
+        if (blend > 1e-4) {
+            var acc = v;
+            for (var dy = -r; dy <= r; dy = dy + 1) {
+                for (var dx = -r; dx <= r; dx = dx + 1) {
+                    let s_val = sample_texel(x + dx, y + dy, res);
+                    acc = select(min(acc, s_val), max(acc, s_val), dilate);
+                }
+            }
+            out_v = v + (acc - v) * blend;
+        }
+    }
+
+    let mix_w = clamp(uniforms.p2.w, 0.0, 1.0) * select(1.0, clamp(in_mask[idx], 0.0, 1.0), has_mask);
+    out_field[idx] = orig + (out_v - orig) * mix_w;
+}

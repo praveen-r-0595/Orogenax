@@ -140,6 +140,9 @@ pub fn estimate_graph_bake_budget(doc: &GraphDoc, settings: &ExportSettings) -> 
                 TerrainNode::HydraulicErosion { .. }
                     | TerrainNode::ThermalErosion { .. }
                     | TerrainNode::DropletErosion { .. }
+                    | TerrainNode::StreamPowerErosion { .. }
+                    | TerrainNode::WindErosion { .. }
+                    | TerrainNode::CoastalErosion { .. }
                     | TerrainNode::ColorErosion { .. }
                     | TerrainNode::RiversLakes { .. }
                     | TerrainNode::AmbientOcclusion { .. }

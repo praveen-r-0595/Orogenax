@@ -312,41 +312,87 @@ pub fn solve_hydrology(
         }
     }
 
-    // Smooth/widen river mask for natural channels
-    let passes = carve_width.clamp(0, 6);
-    for _ in 0..passes {
-        let prev = river_mask.clone();
-        for y in 0..n {
-            for x in 0..n {
-                let mut sum = 0.0f32;
-                let mut cnt = 0.0f32;
-                for dy in -1isize..=1 {
-                    for dx in -1isize..=1 {
-                        let nx = x as isize + dx;
-                        let ny = y as isize + dy;
-                        if nx >= 0 && ny >= 0 && nx < n as isize && ny < n as isize {
-                            let w = if dx == 0 && dy == 0 { 2.0 } else { 1.0 };
-                            sum += prev[(ny as usize) * n + (nx as usize)] * w;
-                            cnt += w;
-                        }
-                    }
+    // Smooth monotonic downhill riverbed + O(N) Felzenszwalb-Huttenlocher 2D Euclidean Distance Transform
+    // propagates nearest river centerline index so channels carve smooth parabolic valleys instead of noisy ditches.
+    let mut river_bed = filled.clone();
+    for &idx in &order {
+        if river_mask[idx] > 0.02 {
+            let depth_scale = 0.55 + 0.65 * norm_accum[idx];
+            let target = (filled[idx] - river_mask[idx].powf(1.1) * carve_depth * depth_scale).clamp(-2.0, 4.0);
+            river_bed[idx] = target;
+        }
+    }
+    // Enforce monotonic downhill riverbed along D8 drainage tree.
+    for &idx in &order {
+        if river_mask[idx] > 0.02 {
+            if let Some(nxt) = d8_next[idx] {
+                if river_mask[nxt] > 0.02 && river_bed[nxt] > river_bed[idx] {
+                    river_bed[nxt] = river_bed[idx];
                 }
-                let avg = sum / cnt.max(1.0);
-                let idx = y * n + x;
-                river_mask[idx] = prev[idx].max(avg * 0.92).clamp(0.0, 1.0);
             }
         }
     }
+    // Gentle 1D downstream smoothing pass removes stair-stepped jumps.
+    let smoothed_bed = {
+        let mut out = river_bed.clone();
+        for &idx in &order {
+            if river_mask[idx] > 0.02 {
+                if let Some(nxt) = d8_next[idx] {
+                    if river_mask[nxt] > 0.02 {
+                        let blended = river_bed[idx] * 0.35 + river_bed[nxt] * 0.65;
+                        out[nxt] = out[nxt].min(blended);
+                    }
+                }
+            }
+        }
+        out
+    };
+    let river_bed = smoothed_bed;
 
+    let (dist_to_river, nearest_river) = euclidean_distance_transform_nearest(n, &river_mask, 0.02);
+
+    let res_scale = (n as f32 / 512.0).max(0.5);
+    let base_half_w = (carve_width as f32 + 1.0) * res_scale;
     let mut carved_heights = heights.to_vec();
-    for i in 0..total {
-        let r = river_mask[i];
-        if r > 1e-4 {
-            let depth_scale = 0.65 + 0.55 * norm_accum[i];
-            carved_heights[i] =
-                (carved_heights[i] - r.powf(1.3) * carve_depth * depth_scale).clamp(-2.0, 4.0);
+    let mut widened_river = river_mask.clone();
+
+    let has_any_river = nearest_river.iter().any(|&v| v != usize::MAX);
+    if has_any_river && carve_depth > 1e-5 {
+        for i in 0..total {
+            let src_idx = nearest_river[i];
+            if src_idx == usize::MAX {
+                continue;
+            }
+            let r_val = river_mask[src_idx];
+            let local_w = (base_half_w * (0.45 + 1.15 * r_val.sqrt())).max(0.75);
+            let outer_w = local_w * 2.65;
+            let d = dist_to_river[i];
+            if d > outer_w {
+                continue;
+            }
+            if d <= local_w {
+                // Smooth parabolic riverbed inside channel bank.
+                let t = (d / local_w).clamp(0.0, 1.0);
+                let bed_blend = 1.0 - t * t;
+                let h_cur = carved_heights[i];
+                let h_tgt = river_bed[src_idx];
+                let carve = (h_cur - h_tgt).max(0.0) * bed_blend;
+                carved_heights[i] = (h_cur - carve).clamp(-2.0, 4.0);
+                widened_river[i] = widened_river[i].max(r_val * (1.0 - t * t * 0.45));
+            } else {
+                // Hermite-blended valley wall & floodplain shoulder.
+                let t = ((d - local_w) / (outer_w - local_w).max(1e-4)).clamp(0.0, 1.0);
+                let s = t * t * (3.0 - 2.0 * t);
+                let wall_blend = 1.0 - s;
+                let h_cur = carved_heights[i];
+                let h_tgt = river_bed[src_idx] + (h_cur - river_bed[src_idx]) * 0.35;
+                if h_cur > h_tgt {
+                    carved_heights[i] = (h_cur - (h_cur - h_tgt) * wall_blend * 0.65).clamp(-2.0, 4.0);
+                }
+            }
         }
     }
+    let river_mask = widened_river;
 
     // Water surface elevation & Shoreline mask
     let mut water_surface_height = carved_heights.clone();
@@ -468,4 +514,122 @@ pub fn solve_hydrology(
         flow_velocity_rgba,
         river_polylines,
     }
+}
+
+/// 1D squared Euclidean distance transform (Felzenszwalb & Huttenlocher 2012) returning `(dist_sq, argmin_index)`.
+fn edt_1d(f: &[f32], src_idx: &[usize], out_d: &mut [f32], out_i: &mut [usize]) {
+    let n = f.len();
+    let mut v = vec![0usize; n];
+    let mut z = vec![0.0f32; n + 1];
+    let mut k = 0usize;
+    let mut initialized = false;
+
+    for q in 0..n {
+        if f[q] >= 1e18 {
+            continue;
+        }
+        if !initialized {
+            v[0] = q;
+            z[0] = f32::NEG_INFINITY;
+            z[1] = f32::INFINITY;
+            k = 0;
+            initialized = true;
+            continue;
+        }
+        loop {
+            let vk = v[k];
+            let s = ((f[q] + (q * q) as f32) - (f[vk] + (vk * vk) as f32))
+                / (2.0 * (q as f32 - vk as f32));
+            if s <= z[k] {
+                if k == 0 {
+                    v[0] = q;
+                    z[1] = f32::INFINITY;
+                    break;
+                }
+                k -= 1;
+            } else {
+                k += 1;
+                v[k] = q;
+                z[k] = s;
+                z[k + 1] = f32::INFINITY;
+                break;
+            }
+        }
+    }
+
+    if !initialized {
+        out_d.fill(1e20);
+        out_i.fill(usize::MAX);
+        return;
+    }
+
+    let mut cur = 0usize;
+    for q in 0..n {
+        while z[cur + 1] < q as f32 {
+            cur += 1;
+        }
+        let vk = v[cur];
+        let diff = q as f32 - vk as f32;
+        out_d[q] = diff * diff + f[vk];
+        out_i[q] = src_idx[vk];
+    }
+}
+
+/// Exact O(N) 2D Euclidean distance transform returning `(distance_px, nearest_seed_idx)`
+/// for all pixels whose value in `mask` exceeds `threshold`.
+pub(crate) fn euclidean_distance_transform_nearest(
+    n: usize,
+    mask: &[f32],
+    threshold: f32,
+) -> (Vec<f32>, Vec<usize>) {
+    let total = n * n;
+    let mut dist = vec![1e20f32; total];
+    let mut nearest = vec![usize::MAX; total];
+    if n == 0 || mask.len() != total {
+        return (dist, nearest);
+    }
+
+    // Pass 1: columns
+    let mut col_f = vec![0.0f32; n];
+    let mut col_src = vec![usize::MAX; n];
+    let mut col_d = vec![0.0f32; n];
+    let mut col_i = vec![usize::MAX; n];
+    for x in 0..n {
+        for y in 0..n {
+            let idx = y * n + x;
+            if mask[idx] > threshold {
+                col_f[y] = 0.0;
+                col_src[y] = idx;
+            } else {
+                col_f[y] = 1e20;
+                col_src[y] = usize::MAX;
+            }
+        }
+        edt_1d(&col_f, &col_src, &mut col_d, &mut col_i);
+        for y in 0..n {
+            let idx = y * n + x;
+            dist[idx] = col_d[y];
+            nearest[idx] = col_i[y];
+        }
+    }
+
+    // Pass 2: rows
+    let mut row_f = vec![0.0f32; n];
+    let mut row_src = vec![usize::MAX; n];
+    let mut row_d = vec![0.0f32; n];
+    let mut row_i = vec![usize::MAX; n];
+    for y in 0..n {
+        let base = y * n;
+        for x in 0..n {
+            row_f[x] = dist[base + x];
+            row_src[x] = nearest[base + x];
+        }
+        edt_1d(&row_f, &row_src, &mut row_d, &mut row_i);
+        for x in 0..n {
+            dist[base + x] = row_d[x].max(0.0).sqrt();
+            nearest[base + x] = row_i[x];
+        }
+    }
+
+    (dist, nearest)
 }

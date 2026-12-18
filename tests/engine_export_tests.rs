@@ -4095,5 +4095,246 @@ fn test_standalone_modifier_nodes_levels_spline_and_mask_gpu() {
     assert_ne!(lvl_vals, crv_vals, "Spline Curve node must further modify heightfield");
 }
 
+fn spike_metrics(h: &[f32], res: usize) -> (f32, f32, usize) {
+    let mut max_lap = 0.0f32;
+    let mut sum_lap = 0.0f32;
+    let mut spike_cnt = 0usize;
+    let mut n = 0usize;
+    for y in 1..(res - 1) {
+        for x in 1..(res - 1) {
+            let i = y * res + x;
+            let avg = 0.25 * (h[i - 1] + h[i + 1] + h[i - res] + h[i + res]);
+            let lap = (h[i] - avg).abs();
+            if lap > max_lap {
+                max_lap = lap;
+            }
+            sum_lap += lap;
+            if lap > 0.045 {
+                spike_cnt += 1;
+            }
+            n += 1;
+        }
+    }
+    (max_lap, sum_lap / (n.max(1) as f32), spike_cnt)
+}
+
+#[test]
+fn test_reworked_hydraulic_no_spikes_on_terraced_canyon_gpu() {
+    use orogenax::core::hash::assert_finite_and_bounded;
+    use orogenax::graph::presets::{build_preset, PresetKind};
+
+    let mut engine = GpuEngine::new_headless().expect("Headless wgpu adapter required");
+    let doc = build_preset(PresetKind::ErodedCanyon);
+    let res = 256u32;
+    engine.evaluate(&doc, res);
+
+    let (warp_id, hyd_id) = {
+        let mut w = None;
+        let mut h = None;
+        for (nid, node) in doc.snarl.node_ids() {
+            if matches!(node, TerrainNode::Warp { .. }) {
+                w = Some(nid);
+            } else if matches!(node, TerrainNode::HydraulicErosion { .. }) {
+                h = Some(nid);
+            }
+        }
+        (w.unwrap(), h.unwrap())
+    };
+
+    let pre = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(warp_id, 0).unwrap());
+    let post = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(hyd_id, 0).unwrap());
+    let flow = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(hyd_id, 1).unwrap());
+    let wear = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(hyd_id, 2).unwrap());
+    let dep = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(hyd_id, 3).unwrap());
+
+    assert_finite_and_bounded(&post, -1.0, 2.5).unwrap();
+    assert_finite_and_bounded(&flow, 0.0, 1.0001).unwrap();
+    assert_finite_and_bounded(&wear, 0.0, 1.0001).unwrap();
+    assert_finite_and_bounded(&dep, 0.0, 1.0001).unwrap();
+
+    let (pre_max_lap, pre_mean_lap, pre_spikes) = spike_metrics(&pre, res as usize);
+    let (post_max_lap, post_mean_lap, post_spikes) = spike_metrics(&post, res as usize);
+    let mean_abs_delta: f32 = pre
+        .iter()
+        .zip(post.iter())
+        .map(|(a, b)| (a - b).abs())
+        .sum::<f32>()
+        / (pre.len() as f32);
+
+    assert!(mean_abs_delta > 0.002, "Hydraulic erosion must meaningfully sculpt canyon (delta={mean_abs_delta})");
+    assert!(
+        post_max_lap <= pre_max_lap * 1.5 + 0.020,
+        "Hydraulic erosion must NOT amplify vertical spikes (pre_max_lap={pre_max_lap}, post_max_lap={post_max_lap})"
+    );
+    assert!(
+        post_spikes <= pre_spikes + 20,
+        "Hydraulic erosion must NOT introduce spike curtains (pre_spikes={pre_spikes}, post_spikes={post_spikes})"
+    );
+    assert!(
+        post_mean_lap <= pre_mean_lap * 1.6 + 0.005,
+        "Mean roughness must stay smooth and geological (pre={pre_mean_lap}, post={post_mean_lap})"
+    );
+    assert!(flow.iter().copied().fold(0.0f32, f32::max) > 0.05, "Flow mask should be rich");
+    assert!(wear.iter().copied().fold(0.0f32, f32::max) > 0.05, "Wear mask should be rich");
+    assert!(dep.iter().copied().fold(0.0f32, f32::max) > 0.05, "Deposition mask should be rich");
+}
+
+#[test]
+fn test_reworked_thermal_mass_conservation_and_no_oscillation_gpu() {
+    use orogenax::core::hash::assert_finite_and_bounded;
+
+    let mut engine = GpuEngine::new_headless().expect("Headless wgpu adapter required");
+    let res = 64u32;
+    let n = res as usize;
+    let mut cliff = vec![0.0f32; n * n];
+    for y in 0..n {
+        for x in 0..n {
+            cliff[y * n + x] = if x < n / 2 { 0.15 } else { 0.85 };
+        }
+    }
+
+    let tmp_path = std::env::temp_dir().join("orogenax_thermal_cliff_test.r16");
+    let r16_bytes: Vec<u8> = cliff
+        .iter()
+        .flat_map(|&v| ((v.clamp(0.0, 1.0) * 65535.0).round() as u16).to_le_bytes())
+        .collect();
+    std::fs::write(&tmp_path, &r16_bytes).unwrap();
+
+    let mut snarl = Snarl::new();
+    let src = snarl.insert_node(
+        pos2(0.0, 0.0),
+        TerrainNode::FileInput {
+            path: tmp_path.to_string_lossy().to_string(),
+            is_color: false,
+            normalize: false,
+            invert: false,
+            r16_size: res,
+        },
+    );
+    let thm = snarl.insert_node(
+        pos2(240.0, 0.0),
+        TerrainNode::ThermalErosion {
+            iterations: 36,
+            talus_angle: 32.0,
+            strength: 0.85,
+            hardness_repose_boost: 0.0,
+            strata_strength: 0.0,
+            strata_freq: 12.0,
+        },
+    );
+    let out = snarl.insert_node(pos2(480.0, 0.0), TerrainNode::Output);
+    snarl.connect(OutPinId { node: src, output: 0 }, InPinId { node: thm, input: 0 });
+    snarl.connect(OutPinId { node: thm, output: 0 }, InPinId { node: out, input: 0 });
+
+    let doc = make_single_sheet_doc(snarl);
+    engine.evaluate(&doc, res);
+
+    let h0 = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(src, 0).unwrap());
+    let h1 = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(thm, 0).unwrap());
+    let _ = std::fs::remove_file(&tmp_path);
+
+    assert_finite_and_bounded(&h1, 0.0, 1.0).unwrap();
+
+    let sum0: f64 = h0.iter().map(|&v| v as f64).sum();
+    let sum1: f64 = h1.iter().map(|&v| v as f64).sum();
+    assert!(
+        (sum0 - sum1).abs() < 1e-2,
+        "2-pass thermal erosion must strictly conserve mass (sum0={sum0}, sum1={sum1})"
+    );
+
+    // Middle row must be monotonically non-decreasing across the cliff (zero oscillation).
+    let row = &h1[(n / 2) * n..(n / 2 + 1) * n];
+    for x in 0..(n - 1) {
+        assert!(
+            row[x + 1] + 1e-4 >= row[x],
+            "Thermal talus profile must be monotonic without checkerboard oscillation at x={x}: {} -> {}",
+            row[x],
+            row[x + 1]
+        );
+    }
+}
+
+#[test]
+fn test_new_erosion_nodes_stream_power_wind_coastal_gpu() {
+    use orogenax::core::hash::{assert_finite_and_bounded, sha256_f32_slice};
+    use orogenax::graph::schema::TerrainNodeMeta;
+    use std::collections::HashSet;
+
+    // Verify catalog shortcode uniqueness across all nodes (including 3 new erosion nodes).
+    let mut codes = HashSet::new();
+    for entry in TerrainNode::catalog() {
+        assert!(codes.insert(entry.shortcode), "Duplicate catalog shortcode: {}", entry.shortcode);
+    }
+    assert!(codes.contains("spe"));
+    assert!(codes.contains("wind"));
+    assert!(codes.contains("coast"));
+
+    // Verify schema round-trip on all 3 new nodes.
+    for node in [
+        TerrainNode::default_stream_power_erosion(),
+        TerrainNode::default_wind_erosion(),
+        TerrainNode::default_coastal_erosion(),
+    ] {
+        let mut copy = node.clone();
+        for p in node.param_schema() {
+            let v = node.get_param(p.key).expect(p.key);
+            assert!(copy.set_param(p.key, v.clone()));
+            assert_eq!(copy.get_param(p.key).as_ref(), Some(&v));
+        }
+    }
+
+    let mut engine = GpuEngine::new_headless().expect("Headless wgpu adapter required");
+    let res = 96u32;
+
+    let build_and_eval = |engine: &mut GpuEngine, erosion_node: TerrainNode| -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Option<Vec<f32>>) {
+        let mut snarl = Snarl::new();
+        let src = snarl.insert_node(pos2(0.0, 0.0), TerrainNode::default_mountain());
+        let er = snarl.insert_node(pos2(240.0, 0.0), erosion_node);
+        let out = snarl.insert_node(pos2(500.0, 0.0), TerrainNode::Output);
+        snarl.connect(OutPinId { node: src, output: 0 }, InPinId { node: er, input: 0 });
+        snarl.connect(OutPinId { node: er, output: 0 }, InPinId { node: out, input: 0 });
+        let doc = make_single_sheet_doc(snarl);
+        engine.clear_cache();
+        engine.evaluate(&doc, res);
+        let base = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(src, 0).unwrap());
+        let h = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(er, 0).unwrap());
+        let m1 = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(er, 1).unwrap());
+        let m2 = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(er, 2).unwrap());
+        let m3 = engine.get_cached_output(er, 3).map(|f| read_scalar_field(&engine.device, &engine.queue, f));
+        assert_finite_and_bounded(&h, -1.5, 3.0).unwrap();
+        assert_finite_and_bounded(&m1, 0.0, 1.0001).unwrap();
+        assert_finite_and_bounded(&m2, 0.0, 1.0001).unwrap();
+        if let Some(ref v3) = m3 {
+            assert_finite_and_bounded(v3, 0.0, 1.0001).unwrap();
+        }
+        (base, h, m1, m2, m3)
+    };
+
+    // 1. StreamPowerErosion
+    let (base, sp_h, sp_drain, sp_wear, sp_dep) =
+        build_and_eval(&mut engine, TerrainNode::default_stream_power_erosion());
+    let (_, sp_h2, _, _, _) =
+        build_and_eval(&mut engine, TerrainNode::default_stream_power_erosion());
+    assert_eq!(sha256_f32_slice(&sp_h), sha256_f32_slice(&sp_h2), "StreamPower must be deterministic");
+    assert_ne!(base, sp_h, "StreamPower must modify terrain");
+    assert!(sp_drain.iter().copied().fold(0.0f32, f32::max) > 0.15, "StreamPower drainage mask must be rich");
+    assert!(sp_wear.iter().copied().fold(0.0f32, f32::max) > 0.05, "StreamPower wear mask must be non-empty");
+    assert!(sp_dep.is_some());
+
+    // 2. WindErosion
+    let (base_w, w_h, w_scour, w_sand, _) =
+        build_and_eval(&mut engine, TerrainNode::default_wind_erosion());
+    assert_ne!(base_w, w_h, "WindErosion must modify terrain");
+    assert!(w_scour.iter().copied().fold(0.0f32, f32::max) > 0.02, "Wind scour mask must be non-empty");
+    assert!(w_sand.iter().copied().fold(0.0f32, f32::max) > 0.02, "Wind sand mask must be non-empty");
+
+    // 3. CoastalErosion
+    let (base_c, c_h, c_beach, c_cliff, c_shoal) =
+        build_and_eval(&mut engine, TerrainNode::default_coastal_erosion());
+    assert_ne!(base_c, c_h, "CoastalErosion must modify terrain");
+    assert!(c_beach.iter().copied().fold(0.0f32, f32::max) > 0.05, "Coastal beach mask must be non-empty");
+    assert!(c_cliff.iter().copied().fold(0.0f32, f32::max) > 0.02 || c_shoal.unwrap().iter().copied().fold(0.0f32, f32::max) > 0.05);
+}
+
 
 

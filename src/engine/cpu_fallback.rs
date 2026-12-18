@@ -178,52 +178,17 @@ pub fn cpu_gaussian_blur(input: &[f32], res: usize, radius: f32, iterations: u32
 
 pub fn cpu_thermal_erosion(input: &[f32], res: usize, iterations: u32, talus_angle_deg: f32, strength: f32) -> Vec<f32> {
     let total = res * res;
-    if res < 2 || input.len() != total {
+    if res < 3 || input.len() != total {
         return input.to_vec();
     }
-    let thresh = talus_angle_deg.clamp(5.0, 80.0).to_radians().tan() / (res as f32 * 0.5).max(1.0);
-    let str_c = strength.clamp(0.0, 1.0);
     let mut cur = input.to_vec();
-    for _ in 0..iterations.clamp(1, 64) {
-        let prev = &cur;
-        let next_rows: Vec<Vec<f32>> = (0..res)
-            .into_par_iter()
-            .map(|y| {
-                let mut row = vec![0.0f32; res];
-                for x in 0..res {
-                    let h = prev[y * res + x];
-                    let mut net = 0.0f32;
-                    for dy in -1isize..=1 {
-                        for dx in -1isize..=1 {
-                            if dx == 0 && dy == 0 {
-                                continue;
-                            }
-                            let nx = x as isize + dx;
-                            let ny = y as isize + dy;
-                            if nx < 0 || ny < 0 || nx >= res as isize || ny >= res as isize {
-                                continue;
-                            }
-                            let dist = if dx != 0 && dy != 0 { 1.414_213_5 } else { 1.0 };
-                            let t = thresh * dist;
-                            let nh = prev[ny as usize * res + nx as usize];
-                            let diff = h - nh;
-                            if diff > t {
-                                net -= (diff - t) * 0.1 * str_c;
-                            } else if -diff > t {
-                                net += (-diff - t) * 0.1 * str_c;
-                            }
-                        }
-                    }
-                    row[x] = (h + net).clamp(-2.0, 4.0);
-                }
-                row
-            })
-            .collect();
-        cur.clear();
-        for r in next_rows {
-            cur.extend_from_slice(&r);
-        }
-    }
+    crate::engine::droplet_erosion::thermal_stabilize_cpu(
+        &mut cur,
+        res,
+        iterations.clamp(1, 96),
+        talus_angle_deg,
+        strength,
+    );
     cur
 }
 
@@ -315,6 +280,106 @@ pub fn cpu_evaluate_heightfield(doc: &GraphDoc, resolution: u32) -> Result<Vec<f
             TerrainNode::ThermalErosion { iterations, talus_angle, strength, .. } => {
                 let a = get_in(0, &cache).unwrap_or_else(|| vec![0.0; total]);
                 cache.insert((nid, 0), cpu_thermal_erosion(&a, n, *iterations, *talus_angle, *strength));
+            }
+            TerrainNode::StreamPowerErosion {
+                iterations,
+                erodibility,
+                uplift,
+                area_exponent,
+                slope_exponent,
+                talus_angle,
+                strata_strength,
+                strata_freq,
+                alluvial_fill,
+            } => {
+                let a = get_in(0, &cache).unwrap_or_else(|| vec![0.0; total]);
+                let r_m = get_in(1, &cache);
+                let h_m = get_in(2, &cache);
+                let out = crate::engine::stream_power::simulate_stream_power(
+                    &a,
+                    r_m.as_deref(),
+                    h_m.as_deref(),
+                    n,
+                    crate::engine::stream_power::StreamPowerParams {
+                        iterations: *iterations,
+                        erodibility: *erodibility,
+                        uplift: *uplift,
+                        area_exponent: *area_exponent,
+                        slope_exponent: *slope_exponent,
+                        talus_angle: *talus_angle,
+                        strata_strength: *strata_strength,
+                        strata_freq: *strata_freq,
+                        alluvial_fill: *alluvial_fill,
+                    },
+                    None,
+                );
+                cache.insert((nid, 0), out.height);
+                cache.insert((nid, 1), out.drainage);
+                cache.insert((nid, 2), out.wear);
+                cache.insert((nid, 3), out.deposition);
+            }
+            TerrainNode::CoastalErosion {
+                water_level,
+                wave_strength,
+                cliff_height,
+                beach_width,
+                shelf_depth,
+                erosion_passes,
+            } => {
+                let a = get_in(0, &cache).unwrap_or_else(|| vec![0.0; total]);
+                let m = get_in(1, &cache);
+                let out = crate::engine::coastal_erosion::simulate_coastal_erosion(
+                    &a,
+                    m.as_deref(),
+                    n,
+                    crate::engine::coastal_erosion::CoastalParams {
+                        water_level: *water_level,
+                        wave_strength: *wave_strength,
+                        cliff_height: *cliff_height,
+                        beach_width: *beach_width,
+                        shelf_depth: *shelf_depth,
+                        erosion_passes: *erosion_passes,
+                    },
+                );
+                cache.insert((nid, 0), out.height);
+                cache.insert((nid, 1), out.beach_mask);
+                cache.insert((nid, 2), out.sea_cliff_mask);
+                cache.insert((nid, 3), out.shoal_mask);
+            }
+            TerrainNode::HydraulicErosion {
+                iterations,
+                sediment_capacity,
+                erosion_rate,
+                downcutting,
+                strata_strength,
+                strata_freq,
+                ..
+            } => {
+                let a = get_in(0, &cache).unwrap_or_else(|| vec![0.0; total]);
+                let r_m = get_in(1, &cache);
+                let h_m = get_in(2, &cache);
+                let out = crate::engine::stream_power::simulate_stream_power(
+                    &a,
+                    r_m.as_deref(),
+                    h_m.as_deref(),
+                    n,
+                    crate::engine::stream_power::StreamPowerParams {
+                        iterations: (*iterations / 4).clamp(4, 24),
+                        erodibility: (*erosion_rate * *downcutting * 1.4).clamp(0.1, 3.0),
+                        uplift: 0.0,
+                        area_exponent: 0.5,
+                        slope_exponent: 1.0,
+                        talus_angle: 36.0,
+                        strata_strength: *strata_strength,
+                        strata_freq: *strata_freq,
+                        alluvial_fill: (sediment_capacity / 10.0).clamp(0.1, 0.7),
+                    },
+                    None,
+                );
+                cache.insert((nid, 0), out.height);
+                cache.insert((nid, 1), out.drainage);
+                cache.insert((nid, 2), out.wear);
+                cache.insert((nid, 3), out.deposition);
             }
             TerrainNode::DropletErosion {
                 droplets,
