@@ -151,6 +151,9 @@ pub struct SnarlCanvasState {
     pub out_pin_screen_pos: HashMap<OutPinId, Pos2>,
     pub in_pin_screen_pos: HashMap<InPinId, Pos2>,
     pub dropped_wire_menu_shown: bool,
+    pub context_menu_screen_pos: Option<Pos2>,
+    pub dropped_wire_screen_pos: Option<Pos2>,
+    pub last_canvas_rect: Rect,
     pub marquee_start: Option<Pos2>,
     pub marquee_current: Option<Pos2>,
     pub marquee_locked_transform: Option<TSTransform>,
@@ -182,6 +185,9 @@ impl Default for SnarlCanvasState {
             out_pin_screen_pos: HashMap::new(),
             in_pin_screen_pos: HashMap::new(),
             dropped_wire_menu_shown: false,
+            context_menu_screen_pos: None,
+            dropped_wire_screen_pos: None,
+            last_canvas_rect: Rect::NOTHING,
             marquee_start: None,
             marquee_current: None,
             marquee_locked_transform: None,
@@ -220,6 +226,17 @@ impl SnarlCanvasState {
             .map(|(&id, r)| (id, r.size() / scale))
             .collect()
     }
+
+    pub fn visible_center_graph_pos(&self, stagger_idx: usize) -> Pos2 {
+        let stagger = ((stagger_idx % 6) as f32) * 24.0;
+        if self.last_canvas_rect.is_positive() {
+            let screen_pt = self.last_canvas_rect.center()
+                + vec2(-80.0 + stagger, -40.0 + stagger * 0.75);
+            self.last_transform.inverse() * screen_pt
+        } else {
+            pos2(240.0 + stagger, 120.0 + stagger * 0.75)
+        }
+    }
 }
 
 fn minimap_rect(canvas_rect: Rect) -> Rect {
@@ -244,23 +261,53 @@ pub fn show_snarl_with_marquee(
     save_macro_requested: &mut Option<NodeId>,
     mut overlays: Option<GraphOverlayData<'_>>,
 ) {
+    let prev_dropped_menu = canvas.dropped_wire_menu_shown;
     canvas.dropped_wire_menu_shown = false;
     canvas.layout_changed = false;
     canvas.active_guides.clear();
     let canvas_rect = ui.available_rect_before_wrap();
+    canvas.last_canvas_rect = canvas_rect;
 
-    let (primary_pressed, primary_down, middle_down, alt_down, shift_down, press_pos, latest_pos) =
-        ui.input(|i| {
-            (
-                i.pointer.primary_pressed(),
-                i.pointer.primary_down(),
-                i.pointer.middle_down(),
-                i.modifiers.alt,
-                i.modifiers.shift,
-                i.pointer.press_origin().or_else(|| i.pointer.interact_pos()),
-                i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()),
-            )
-        });
+    let (
+        primary_pressed,
+        primary_down,
+        primary_released,
+        secondary_pressed,
+        secondary_clicked,
+        middle_down,
+        alt_down,
+        shift_down,
+        press_pos,
+        latest_pos,
+    ) = ui.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+            i.pointer.secondary_pressed(),
+            i.pointer.secondary_clicked(),
+            i.pointer.middle_down(),
+            i.modifiers.alt,
+            i.modifiers.shift,
+            i.pointer.press_origin().or_else(|| i.pointer.interact_pos()),
+            i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()),
+        )
+    });
+
+    if secondary_pressed || secondary_clicked {
+        if let Some(sp) = press_pos.or(latest_pos) {
+            if canvas_rect.contains(sp) {
+                canvas.context_menu_screen_pos = Some(sp);
+            }
+        }
+    }
+    if primary_released && !prev_dropped_menu {
+        if let Some(sp) = latest_pos {
+            if canvas_rect.contains(sp) {
+                canvas.dropped_wire_screen_pos = Some(sp);
+            }
+        }
+    }
 
     let palette = theme::palette_for_ui(ui);
 
@@ -569,6 +616,8 @@ pub fn show_snarl_with_marquee(
         out_pin_screen_pos: &mut canvas.out_pin_screen_pos,
         in_pin_screen_pos: Some(&mut canvas.in_pin_screen_pos),
         dropped_wire_menu_shown: &mut canvas.dropped_wire_menu_shown,
+        context_menu_screen_pos: canvas.context_menu_screen_pos,
+        dropped_wire_screen_pos: canvas.dropped_wire_screen_pos,
         lock_transform: lock_tx
             .map(|t| TSTransform::new(t.translation, t.scaling / crisp_scale)),
         to_global: TSTransform::new(
@@ -1007,6 +1056,8 @@ pub struct TerrainSnarlViewer<'a, 'ov> {
     pub out_pin_screen_pos: &'a mut HashMap<OutPinId, Pos2>,
     pub in_pin_screen_pos: Option<&'a mut HashMap<InPinId, Pos2>>,
     pub dropped_wire_menu_shown: &'a mut bool,
+    pub context_menu_screen_pos: Option<Pos2>,
+    pub dropped_wire_screen_pos: Option<Pos2>,
     pub lock_transform: Option<TSTransform>,
     pub to_global: TSTransform,
     pub crisp_scale: f32,
@@ -1768,18 +1819,27 @@ impl<'a, 'ov> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a, 'ov> {
             NodeCategory::Output,
         ] {
             ui.menu_button(cat.label(), |ui| {
-                for entry in TerrainNode::catalog()
-                    .iter()
-                    .filter(|e| e.category == cat)
-                {
-                    let label = format!("{}  [{}]", entry.name, entry.shortcode);
-                    if ui.button(label).clicked() {
-                        let id = snarl.insert_node(pos, (entry.make)());
-                        self.select_node(id, false);
-                        *self.graph_changed = true;
-                        ui.close();
-                    }
-                }
+                egui::ScrollArea::vertical()
+                    .max_height(400.0)
+                    .id_salt(("graph-menu-cat", cat.label()))
+                    .show(ui, |ui| {
+                        for entry in TerrainNode::catalog()
+                            .iter()
+                            .filter(|e| e.category == cat)
+                        {
+                            let label = format!("{}  [{}]", entry.name, entry.shortcode);
+                            if ui.button(label).clicked() {
+                                let insert_pos = self
+                                    .context_menu_screen_pos
+                                    .map(|sp| self.to_global.inverse() * sp)
+                                    .unwrap_or(pos);
+                                let id = snarl.insert_node(insert_pos, (entry.make)());
+                                self.select_node(id, false);
+                                *self.graph_changed = true;
+                                ui.close();
+                            }
+                        }
+                    });
             });
         }
     }
@@ -1878,7 +1938,11 @@ impl<'a, 'ov> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a, 'ov> {
 
         if let Some(make_fn) = chosen {
             let new_node = make_fn();
-            let new_id = snarl.insert_node(pos, new_node);
+            let insert_pos = self
+                .dropped_wire_screen_pos
+                .map(|sp| self.to_global.inverse() * sp)
+                .unwrap_or(pos);
+            let new_id = snarl.insert_node(insert_pos, new_node);
             if Self::is_reroute(snarl, new_id) {
                 if let Some(sock) = src_socket {
                     propagate_reroute_socket(snarl, new_id, sock);

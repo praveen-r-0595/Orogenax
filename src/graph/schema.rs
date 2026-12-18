@@ -751,6 +751,16 @@ static BIOME_COMPOSER_SCHEMA: &[ParamDescriptor] = &[
     f_range("coast_level", "Coast Level", "Coastal biome elevation reference", 0.0, 0.4, 0.01, ""),
 ];
 
+static MODIFIER_OP_SCHEMA: &[ParamDescriptor] = &[f_range(
+    "mix",
+    "Mix",
+    "Blend strength between original and modified height (multiplied by optional Mask)",
+    0.0,
+    1.0,
+    0.01,
+    "",
+)];
+
 static EMPTY_SCHEMA: &[ParamDescriptor] = &[];
 
 impl TerrainNodeMeta for TerrainNode {
@@ -782,6 +792,7 @@ impl TerrainNodeMeta for TerrainNode {
             Self::Clamp { .. } => CLAMP_SCHEMA,
             Self::Blur { .. } => BLUR_SCHEMA,
             Self::Transform { .. } => TRANSFORM_SCHEMA,
+            Self::ModifierOp { .. } => MODIFIER_OP_SCHEMA,
             Self::HydraulicErosion { .. } => HYDRAULIC_SCHEMA,
             Self::DropletErosion { .. } => DROPLET_EROSION_SCHEMA,
             Self::ThermalErosion { .. } => THERMAL_SCHEMA,
@@ -1279,6 +1290,8 @@ impl TerrainNodeMeta for TerrainNode {
             (Self::HoleMask { threshold, .. }, "threshold") => Some(V::Float(*threshold)),
             (Self::HoleMask { invert, .. }, "invert") => Some(V::Bool(*invert)),
             (Self::HoleMask { feather, .. }, "feather") => Some(V::Float(*feather)),
+
+            (Self::ModifierOp { mix, .. }, "mix") => Some(V::Float(*mix)),
 
             (Self::DistanceField { threshold, .. }, "threshold") => Some(V::Float(*threshold)),
             (Self::DistanceField { max_distance_m, .. }, "max_distance_m") => {
@@ -1999,6 +2012,8 @@ impl TerrainNodeMeta for TerrainNode {
             (Self::HoleMask { threshold, .. }, "threshold", V::Float(v)) => *threshold = v,
             (Self::HoleMask { invert, .. }, "invert", V::Bool(v)) => *invert = v,
             (Self::HoleMask { feather, .. }, "feather", V::Float(v)) => *feather = v,
+
+            (Self::ModifierOp { mix, .. }, "mix", V::Float(v)) => *mix = v.clamp(0.0, 1.0),
 
             (Self::DistanceField { threshold, .. }, "threshold", V::Float(v)) => *threshold = v,
             (Self::DistanceField { max_distance_m, .. }, "max_distance_m", V::Float(v)) => {

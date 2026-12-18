@@ -1,0 +1,345 @@
+{
+  "schema_version": 2,
+  "app_version": "0.1.0",
+  "graph": {
+    "snarl": {
+      "nodes": {
+        "0": {
+          "value": {
+            "Perlin": {
+              "scale": 2.2,
+              "octaves": 9,
+              "persistence": 0.47693485,
+              "lacunarity": 2.0528731,
+              "seed": 88,
+              "offset": [
+                0.0,
+                0.0
+              ]
+            }
+          },
+          "pos": {
+            "x": 272.0,
+            "y": 65.0
+          },
+          "open": true
+        },
+        "1": {
+          "value": {
+            "Blur": {
+              "radius": 1.5440615,
+              "iterations": 9
+            }
+          },
+          "pos": {
+            "x": 402.8438,
+            "y": 64.25
+          },
+          "open": true
+        },
+        "2": {
+          "value": {
+            "Combine": {
+              "mode": "Multiply",
+              "ratio": 0.50191575,
+              "smoothness": 1.0
+            }
+          },
+          "pos": {
+            "x": 886.50696,
+            "y": 143.43997
+          },
+          "open": true
+        },
+        "3": {
+          "value": "Output",
+          "pos": {
+            "x": 1136.0,
+            "y": 65.0
+          },
+          "open": true
+        },
+        "4": {
+          "value": {
+            "Perlin": {
+              "scale": 3.0,
+              "octaves": 6,
+              "persistence": 0.5,
+              "lacunarity": 2.05,
+              "seed": 42,
+              "offset": [
+                0.0,
+                0.0
+              ]
+            }
+          },
+          "pos": {
+            "x": 452.23444,
+            "y": 166.00002
+          },
+          "open": true
+        },
+        "5": {
+          "value": {
+            "Clamp": {
+              "min": 0.26819918,
+              "max": 0.6896552,
+              "normalize": false,
+              "invert": false,
+              "bias": 0.5,
+              "gain": 0.5
+            }
+          },
+          "pos": {
+            "x": 528.0,
+            "y": 63.500008
+          },
+          "open": true
+        },
+        "6": {
+          "value": {
+            "PoiZone": {
+              "shape_radial": true,
+              "center": [
+                0.5,
+                0.5
+              ],
+              "radius": 0.15509577,
+              "vertices": [
+                [
+                  0.35,
+                  0.35
+                ],
+                [
+                  0.65,
+                  0.35
+                ],
+                [
+                  0.68,
+                  0.65
+                ],
+                [
+                  0.32,
+                  0.62
+                ]
+              ],
+              "blend_mode": "LowerPlateau",
+              "target_height": 0.35,
+              "falloff": 0.18045974,
+              "noise_breakup": 0.2,
+              "seed": 33068
+            }
+          },
+          "pos": {
+            "x": 710.4164,
+            "y": 64.1267
+          },
+          "open": true
+        }
+      },
+      "wires": [
+        {
+          "out_pin": {
+            "node": 6,
+            "output": 0
+          },
+          "in_pin": {
+            "node": 2,
+            "input": 0
+          }
+        },
+        {
+          "out_pin": {
+            "node": 1,
+            "output": 0
+          },
+          "in_pin": {
+            "node": 5,
+            "input": 0
+          }
+        },
+        {
+          "out_pin": {
+            "node": 4,
+            "output": 0
+          },
+          "in_pin": {
+            "node": 2,
+            "input": 1
+          }
+        },
+        {
+          "out_pin": {
+            "node": 0,
+            "output": 0
+          },
+          "in_pin": {
+            "node": 1,
+            "input": 0
+          }
+        },
+        {
+          "out_pin": {
+            "node": 2,
+            "output": 0
+          },
+          "in_pin": {
+            "node": 3,
+            "input": 0
+          }
+        },
+        {
+          "out_pin": {
+            "node": 5,
+            "output": 0
+          },
+          "in_pin": {
+            "node": 6,
+            "input": 0
+          }
+        }
+      ]
+    },
+    "selected": 2,
+    "inspected": [
+      3,
+      0
+    ],
+    "preview_res": 4096,
+    "build_res": 2048,
+    "extra_sheets": [],
+    "active_sheet": 0,
+    "inspected_sheet": 0,
+    "world_bounds": {
+      "origin_xz_m": [
+        0.0,
+        0.0
+      ],
+      "size_xz_m": [
+        2048.0,
+        2048.0
+      ],
+      "min_y_m": 0.0,
+      "max_y_m": 512.0,
+      "halo_px": 0
+    },
+    "world_seed": 5715718044610609496,
+    "node_flags": {
+      "0:0": {
+        "bypassed": false,
+        "frozen": false,
+        "mark_export": false,
+        "custom_color": null,
+        "modifiers": [
+          "AutoLevel",
+          {
+            "Terrace": {
+              "steps": 8,
+              "sharpness": 0.6
+            }
+          }
+        ]
+      },
+      "0:2": {
+        "bypassed": false,
+        "frozen": false,
+        "mark_export": false,
+        "custom_color": null,
+        "modifiers": []
+      },
+      "0:3": {
+        "bypassed": false,
+        "frozen": false,
+        "mark_export": false,
+        "custom_color": null,
+        "modifiers": [
+          {
+            "Clamp": {
+              "min": 0.0,
+              "max": 6.86
+            }
+          }
+        ]
+      }
+    },
+    "compare_node": null,
+    "backdrops": [],
+    "meta": {
+      "variables": {},
+      "param_exprs": {},
+      "graph_bookmarks": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    }
+  },
+  "camera": {
+    "yaw": 1.36,
+    "pitch": 0.47300017,
+    "distance": 0.90318626,
+    "target": [
+      0.0,
+      0.18,
+      0.0
+    ],
+    "fov_y_rad": 0.7853982,
+    "bookmarks": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "export_settings": {
+    "resolution": 8192,
+    "world_size_meters": 2048.0,
+    "height_scale_meters": 420.0,
+    "normal_convention": "OpenGL",
+    "r16_endian": "LittleEndian",
+    "normalize_heightmap": true,
+    "normalize_splatmap": true,
+    "export_png16": true,
+    "export_r16": true,
+    "export_exr32": true,
+    "export_tiff32": false,
+    "export_normal": true,
+    "export_world_normal": false,
+    "export_albedo": true,
+    "export_splatmap": true,
+    "export_splat_tga": false,
+    "export_splat_raw": false,
+    "export_extra_masks": true,
+    "export_cavity": false,
+    "export_curvature": false,
+    "export_flow_rg": false,
+    "export_biome_id": false,
+    "export_physmat_id": false,
+    "export_scatter": true,
+    "export_obj": true,
+    "export_glb": true,
+    "mesh_lod": 256,
+    "engine_preset": "Custom",
+    "mesh_mode": "AdaptiveQuadtree",
+    "mesh_error_threshold": 0.35,
+    "mesh_skirt_depth_m": 8.0,
+    "export_mesh_lods": true,
+    "export_collision_mesh": false,
+    "bake_vertex_colors": false,
+    "export_water_meshes": false,
+    "export_minimap": false,
+    "minimap_tile_levels": 2
+  },
+  "theme_mode": "Dark"
+}

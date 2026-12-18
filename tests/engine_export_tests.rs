@@ -3933,4 +3933,167 @@ fn test_diorama_skirt_mesh_watertight_and_env_presets_render() {
     );
 }
 
+#[test]
+fn test_extended_inline_modifiers_levels_spline_and_mute() {
+    use orogenax::core::hash::assert_finite_and_bounded;
+    use orogenax::graph::modifiers::{apply_inline_modifiers, eval_spline_curve, InlineModifier};
+
+    // 1. Verify monotone cubic Hermite spline curve stays bounded and exact at control points
+    let s_curve = [[0.0, 0.0], [0.3, 0.15], [0.7, 0.85], [1.0, 1.0]];
+    assert!((eval_spline_curve(&s_curve, 0.0) - 0.0).abs() < 1e-5);
+    assert!((eval_spline_curve(&s_curve, 0.3) - 0.15).abs() < 1e-4);
+    assert!((eval_spline_curve(&s_curve, 0.7) - 0.85).abs() < 1e-4);
+    assert!((eval_spline_curve(&s_curve, 1.0) - 1.0).abs() < 1e-5);
+    let mut prev = -1.0f32;
+    for i in 0..=40 {
+        let y = eval_spline_curve(&s_curve, i as f32 / 40.0);
+        assert!(y >= prev - 1e-5 && (0.0..=1.0).contains(&y));
+        prev = y;
+    }
+
+    // 2. Verify catalog has all 21 modifiers and serde roundtrips cleanly
+    let cat = InlineModifier::catalog();
+    assert_eq!(cat.len(), 21);
+    let all_mods: Vec<InlineModifier> = cat.iter().map(|(_, _, m)| m.clone()).collect();
+    let json = serde_json::to_string(&all_mods).expect("serialize InlineModifier catalog");
+    let decoded: Vec<InlineModifier> =
+        serde_json::from_str(&json).expect("deserialize InlineModifier catalog");
+    assert_eq!(all_mods, decoded);
+
+    // 3. Apply every new modifier individually on a synthetic ramp and assert finite/effective output
+    let res = 32usize;
+    let base: Vec<f32> = (0..res * res)
+        .map(|i| i as f32 / (res * res - 1) as f32)
+        .collect();
+    for (_, _, m) in &cat {
+        let mut buf = base.clone();
+        apply_inline_modifiers(&mut buf, res, std::slice::from_ref(m));
+        assert_finite_and_bounded(&buf, -1.0, 2.5).unwrap();
+    }
+
+    // Levels output remapping check
+    let mut lvl = base.clone();
+    apply_inline_modifiers(
+        &mut lvl,
+        res,
+        &[InlineModifier::Levels {
+            in_min: 0.2,
+            in_max: 0.8,
+            gamma: 1.0,
+            out_min: 0.1,
+            out_max: 0.9,
+        }],
+    );
+    assert!((lvl[0] - 0.1).abs() < 1e-4);
+    assert!((lvl[lvl.len() - 1] - 0.9).abs() < 1e-4);
+
+    // 4. Verify NodeFlags::active_modifiers() muting inside GPU evaluation
+    let mut engine = GpuEngine::new_headless().expect("Headless wgpu adapter required");
+    let mut snarl = Snarl::new();
+    let p = snarl.insert_node(pos2(0.0, 0.0), TerrainNode::default_perlin());
+    let out = snarl.insert_node(pos2(220.0, 0.0), TerrainNode::Output);
+    snarl.connect(OutPinId { node: p, output: 0 }, InPinId { node: out, input: 0 });
+    let mut doc = make_single_sheet_doc(snarl);
+
+    engine.evaluate(&doc, 64);
+    let orig = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(p, 0).unwrap());
+
+    let flags = doc.node_flags_mut(0, p);
+    flags.modifiers = vec![InlineModifier::Invert];
+    flags.modifier_muted = vec![true];
+    assert!(flags.active_modifiers().is_empty());
+    engine.evaluate(&doc, 64);
+    let muted_vals = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(p, 0).unwrap());
+    assert_eq!(orig, muted_vals, "Muted modifier must not alter GPU node output");
+
+    doc.node_flags_mut(0, p).modifier_muted = vec![false];
+    doc.node_flags_mut(0, p).modifiers.push(InlineModifier::SplineCurve {
+        points: s_curve.to_vec(),
+    });
+    engine.evaluate(&doc, 64);
+    let active_vals = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(p, 0).unwrap());
+    assert_ne!(orig, active_vals, "Active Invert + SplineCurve must alter GPU output");
+}
+
+#[test]
+fn test_standalone_modifier_nodes_levels_spline_and_mask_gpu() {
+    use std::collections::HashSet;
+    use orogenax::graph::modifiers::InlineModifier;
+    use orogenax::graph::node::NodeCategory;
+
+    // 1. All catalog entries must have unique shortcodes, and standalone modifiers must sit under Modifier
+    let catalog = TerrainNode::catalog();
+    let mut shortcodes = HashSet::new();
+    for e in catalog {
+        assert!(
+            shortcodes.insert(e.shortcode),
+            "Duplicate catalog shortcode '{}' on '{}'",
+            e.shortcode,
+            e.name
+        );
+    }
+    let has_levels = catalog
+        .iter()
+        .any(|e| e.name == "Levels" && e.category == NodeCategory::Modifier);
+    let has_spline = catalog
+        .iter()
+        .any(|e| e.name == "Spline Curve" && e.category == NodeCategory::Modifier);
+    assert!(has_levels, "Levels must appear in Modifier catalog");
+    assert!(has_spline, "Spline Curve must appear in Modifier catalog");
+
+    // 2. Evaluate Mountain -> Levels -> Spline Curve (with Mix + Mask) on GPU
+    let mut engine = GpuEngine::new_headless().expect("Headless wgpu adapter required");
+    let mut snarl = Snarl::new();
+    let mtn = snarl.insert_node(pos2(0.0, 0.0), TerrainNode::default_mountain());
+    let mask = snarl.insert_node(pos2(0.0, 180.0), TerrainNode::default_height_mask());
+    let lvl = snarl.insert_node(
+        pos2(240.0, 0.0),
+        TerrainNode::ModifierOp {
+            modifier: InlineModifier::Levels {
+                in_min: 0.15,
+                in_max: 0.85,
+                gamma: 1.4,
+                out_min: 0.05,
+                out_max: 0.95,
+            },
+            mix: 0.85,
+        },
+    );
+    let crv = snarl.insert_node(
+        pos2(480.0, 0.0),
+        TerrainNode::ModifierOp {
+            modifier: InlineModifier::SplineCurve {
+                points: vec![[0.0, 0.0], [0.35, 0.15], [0.65, 0.85], [1.0, 1.0]],
+            },
+            mix: 1.0,
+        },
+    );
+    let out = snarl.insert_node(pos2(720.0, 0.0), TerrainNode::Output);
+
+    snarl.connect(OutPinId { node: mtn, output: 0 }, InPinId { node: mask, input: 0 });
+    snarl.connect(OutPinId { node: mtn, output: 0 }, InPinId { node: lvl, input: 0 });
+    snarl.connect(OutPinId { node: mask, output: 0 }, InPinId { node: lvl, input: 1 });
+    snarl.connect(OutPinId { node: lvl, output: 0 }, InPinId { node: crv, input: 0 });
+    snarl.connect(OutPinId { node: crv, output: 0 }, InPinId { node: out, input: 0 });
+
+    let doc = make_single_sheet_doc(snarl);
+    engine.evaluate(&doc, 64);
+
+    let mtn_vals = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(mtn, 0).unwrap());
+    let lvl_vals = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(lvl, 0).unwrap());
+    let crv_vals = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(crv, 0).unwrap());
+
+    assert!(
+        lvl_vals.iter().all(|v| v.is_finite() && (-0.5..=2.0).contains(v)),
+        "Masked Levels values must stay finite and bounded"
+    );
+    assert!(
+        crv_vals.iter().all(|v| v.is_finite() && (-0.5..=2.0).contains(v)),
+        "Spline Curve values must stay finite and bounded"
+    );
+    assert_ne!(mtn_vals, lvl_vals, "Masked Levels node must modify heightfield");
+    assert_ne!(lvl_vals, crv_vals, "Spline Curve node must further modify heightfield");
+}
+
+
 

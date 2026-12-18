@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, ColorImage, Vec2};
-use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
+use egui_dock::{DockArea, DockState, NodeIndex, NodePath, SurfaceIndex, TabViewer};
 use egui_flex::{item, Flex, FlexAlign};
 use egui_snarl::ui::SnarlStyle;
 use egui_snarl::NodeId;
@@ -27,15 +27,18 @@ use crate::graph::presets::{build_preset, PresetKind};
 use crate::graph::viewer::{show_snarl_with_marquee, GraphOverlayData, SnarlCanvasState};
 use crate::graph::{
     collapse_to_group, expand_group, instantiate_macro, GraphBackdrop, GraphBookmark, GraphDoc,
-    HistoryStack, InlineModifier, MacroDef,
+    HistoryStack, MacroDef,
 };
 use crate::graph::schema::{ParamKind, ParamValue, TerrainNodeMeta};
 use crate::mcp::{execute_tool, ControlBridge, ControlRequest, ToolContext};
 use crate::ui::chrome::{self, ChromeAction, ChromeState};
 use crate::ui::export_dialog::{show_export_dialog, ExportDialogState};
 use crate::ui::icons::{self, Icon};
-use crate::ui::inspector::{show_inspector_pane, show_preview_pane, InspectorAction, Preview2D};
+use crate::ui::inspector::{
+    show_inspector_pane_with_footer, show_preview_pane, InspectorAction, Preview2D,
+};
 use crate::ui::library::{show_material_slots_browser, show_node_library, NodeLibraryState};
+use crate::ui::modifiers_ui::show_modifiers_section;
 use crate::ui::seed_explorer::{
     generate_seed_mutations, populate_seed_explorer_textures, show_seed_explorer_window,
     SeedExplorerAction, SeedExplorerState,
@@ -80,15 +83,28 @@ impl StudioTab {
         }
     }
 
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::Viewport3D => Icon::Monitor,
+            Self::NodeGraph => Icon::Workflow,
+            Self::NodeLibrary => Icon::Shapes,
+            Self::Inspector => Icon::Sliders,
+            Self::Preview2D => Icon::Image,
+            Self::Outliner => Icon::Layers,
+            Self::ExportPanel => Icon::Download,
+        }
+    }
+
     pub fn tab_title(self, p: &theme::StudioPalette) -> egui::WidgetText {
-        let (icon, name) = match self {
-            Self::Viewport3D => (Icon::Monitor, "3D"),
-            Self::NodeGraph => (Icon::Workflow, "Graph"),
-            Self::NodeLibrary => (Icon::Shapes, "Nodes"),
-            Self::Inspector => (Icon::Sliders, "Inspector"),
-            Self::Preview2D => (Icon::Image, "2D"),
-            Self::Outliner => (Icon::Layers, "Scene"),
-            Self::ExportPanel => (Icon::Download, "Export"),
+        let icon = self.icon();
+        let name = match self {
+            Self::Viewport3D => "3D",
+            Self::NodeGraph => "Graph",
+            Self::NodeLibrary => "Nodes",
+            Self::Inspector => "Inspector",
+            Self::Preview2D => "2D",
+            Self::Outliner => "Scene",
+            Self::ExportPanel => "Export",
         };
         let (fam, ch) = icons::glyph(icon);
         let mut job = egui::text::LayoutJob::default();
@@ -119,14 +135,40 @@ pub enum LayoutPreset {
     SplitGraph3D,
     FullGraph,
     ViewportFocus,
+    SideBySide,
+    SculptLookdev,
+    CompactSingle,
 }
 
 impl LayoutPreset {
+    pub const ALL: &'static [LayoutPreset] = &[
+        LayoutPreset::SplitGraph3D,
+        LayoutPreset::FullGraph,
+        LayoutPreset::ViewportFocus,
+        LayoutPreset::SideBySide,
+        LayoutPreset::SculptLookdev,
+        LayoutPreset::CompactSingle,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::SplitGraph3D => "Split Graph + 3D",
             Self::FullGraph => "Full Graph Focus",
             Self::ViewportFocus => "Viewport + Inspector",
+            Self::SideBySide => "Side by Side",
+            Self::SculptLookdev => "Sculpt & Lookdev",
+            Self::CompactSingle => "Tabbed Fullscreen",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::SplitGraph3D => "Split 3D",
+            Self::FullGraph => "Full Graph",
+            Self::ViewportFocus => "Viewport",
+            Self::SideBySide => "Side-by-Side",
+            Self::SculptLookdev => "Lookdev",
+            Self::CompactSingle => "Compact",
         }
     }
 }
@@ -185,6 +227,56 @@ pub fn build_dock_layout(preset: LayoutPreset) -> DockState<StudioTab> {
             );
             dock
         }
+        LayoutPreset::SideBySide => {
+            let mut dock = DockState::new(vec![StudioTab::Viewport3D]);
+            let surface = dock.main_surface_mut();
+            let [center, _lib] = surface.split_left(
+                NodeIndex::root(),
+                0.15,
+                vec![StudioTab::NodeLibrary, StudioTab::Outliner],
+            );
+            let [mid, _right] = surface.split_right(
+                center,
+                0.78,
+                vec![
+                    StudioTab::Inspector,
+                    StudioTab::Preview2D,
+                    StudioTab::ExportPanel,
+                ],
+            );
+            let [_vp, _graph] = surface.split_right(mid, 0.46, vec![StudioTab::NodeGraph]);
+            dock
+        }
+        LayoutPreset::SculptLookdev => {
+            let mut dock = DockState::new(vec![StudioTab::Viewport3D]);
+            let surface = dock.main_surface_mut();
+            let [rest, _insp] = surface.split_left(NodeIndex::root(), 0.23, vec![StudioTab::Inspector]);
+            let [_vp, prev] = surface.split_right(rest, 0.62, vec![StudioTab::Preview2D]);
+            let [_prev, _bottom] = surface.split_below(
+                prev,
+                0.48,
+                vec![
+                    StudioTab::NodeGraph,
+                    StudioTab::NodeLibrary,
+                    StudioTab::Outliner,
+                    StudioTab::ExportPanel,
+                ],
+            );
+            dock
+        }
+        LayoutPreset::CompactSingle => {
+            let mut dock = DockState::new(vec![
+                StudioTab::Viewport3D,
+                StudioTab::NodeGraph,
+                StudioTab::Preview2D,
+                StudioTab::ExportPanel,
+            ]);
+            let surface = dock.main_surface_mut();
+            let [_main, right] = surface.split_right(NodeIndex::root(), 0.76, vec![StudioTab::Inspector]);
+            let [_insp, _lib] =
+                surface.split_below(right, 0.66, vec![StudioTab::NodeLibrary, StudioTab::Outliner]);
+            dock
+        }
     }
 }
 
@@ -197,6 +289,7 @@ struct MatGenTabViewer<'a> {
     ctx: &'a egui::Context,
     frame: &'a mut eframe::Frame,
     has_preview_tab: bool,
+    pending_detach: Option<StudioTab>,
 }
 
 impl<'a> TabViewer for MatGenTabViewer<'a> {
@@ -215,6 +308,28 @@ impl<'a> TabViewer for MatGenTabViewer<'a> {
         !matches!(tab, StudioTab::Viewport3D | StudioTab::NodeGraph)
     }
 
+    fn context_menu(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab, _path: NodePath) {
+        let t = *tab;
+        let p = theme::palette(self.app.theme_mode);
+        if icons::icon_text_button(
+            ui,
+            Icon::ExternalLink,
+            "Undock to Window",
+            false,
+            "Move this panel into its own OS window (supports second monitors)",
+        )
+        .clicked()
+        {
+            self.pending_detach = Some(t);
+            ui.close();
+        }
+        ui.label(
+            egui::RichText::new("Drag window to any monitor")
+                .size(10.0)
+                .color(p.text_muted),
+        );
+    }
+
     fn tab_style_override(
         &self,
         tab: &Self::Tab,
@@ -230,15 +345,20 @@ impl<'a> TabViewer for MatGenTabViewer<'a> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
-        match tab {
-            StudioTab::Viewport3D => self.app.show_viewport_pane(ui, self.ctx, self.frame),
-            StudioTab::NodeGraph => self.app.show_graph_pane(ui),
-            StudioTab::NodeLibrary => self.app.show_library_pane(ui),
-            StudioTab::Inspector => self.app.show_inspector_dock_pane(ui, !self.has_preview_tab),
-            StudioTab::Preview2D => show_preview_pane(ui, &self.app.preview_2d),
-            StudioTab::Outliner => self.app.show_outliner_pane(ui),
-            StudioTab::ExportPanel => self.app.show_export_dock_pane(ui),
-        }
+        self.app
+            .show_tab_content(ui, self.ctx, self.frame, *tab, self.has_preview_tab);
+    }
+}
+
+fn detached_window_default_size(tab: StudioTab) -> [f32; 2] {
+    match tab {
+        StudioTab::Viewport3D => [960.0, 620.0],
+        StudioTab::NodeGraph => [980.0, 620.0],
+        StudioTab::Inspector => [360.0, 720.0],
+        StudioTab::Preview2D => [460.0, 480.0],
+        StudioTab::NodeLibrary => [320.0, 640.0],
+        StudioTab::Outliner => [340.0, 560.0],
+        StudioTab::ExportPanel => [400.0, 560.0],
     }
 }
 
@@ -258,6 +378,9 @@ pub struct MatGenApp {
     preview_2d: Preview2D,
     export_dialog: ExportDialogState,
     dock_state: DockState<StudioTab>,
+    detached_tabs: Vec<StudioTab>,
+    active_layout: LayoutPreset,
+    ui_scale_pct: u16,
     library_state: NodeLibraryState,
     canvas: SnarlCanvasState,
     drag_undo_doc: Option<GraphDoc>,
@@ -311,6 +434,7 @@ impl MatGenApp {
         control: Option<ControlBridge>,
     ) -> Self {
         let initial_theme = ThemeMode::Dark;
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         theme::apply_theme(&cc.egui_ctx, initial_theme);
 
         if let Some(ref bridge) = control {
@@ -357,6 +481,9 @@ impl MatGenApp {
             preview_2d: Preview2D::default(),
             export_dialog: ExportDialogState::default(),
             dock_state: default_dock_state(),
+            detached_tabs: Vec::new(),
+            active_layout: LayoutPreset::SplitGraph3D,
+            ui_scale_pct: 100,
             library_state: NodeLibraryState::default(),
             canvas: SnarlCanvasState::default(),
             drag_undo_doc: None,
@@ -441,6 +568,197 @@ impl MatGenApp {
         ctx.request_repaint();
     }
 
+    fn set_ui_scale(&mut self, ctx: &egui::Context, pct: u16) {
+        let clamped = pct.clamp(75, 200);
+        self.ui_scale_pct = clamped;
+        ctx.set_zoom_factor(clamped as f32 / 100.0);
+        self.status_msg = Some(format!("UI Scale: {clamped}%"));
+        ctx.request_repaint();
+    }
+
+    fn main_dock_tab_count(&self) -> usize {
+        self.dock_state
+            .main_surface()
+            .iter()
+            .map(|n| n.tabs_count())
+            .sum()
+    }
+
+    fn show_tab_content(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        frame: &mut eframe::Frame,
+        tab: StudioTab,
+        has_preview_tab: bool,
+    ) {
+        match tab {
+            StudioTab::Viewport3D => self.show_viewport_pane(ui, ctx, frame),
+            StudioTab::NodeGraph => self.show_graph_pane(ui),
+            StudioTab::NodeLibrary => self.show_library_pane(ui),
+            StudioTab::Inspector => self.show_inspector_dock_pane(ui, !has_preview_tab),
+            StudioTab::Preview2D => show_preview_pane(ui, &self.preview_2d),
+            StudioTab::Outliner => self.show_outliner_pane(ui),
+            StudioTab::ExportPanel => self.show_export_dock_pane(ui),
+        }
+    }
+
+    fn detach_tab(&mut self, tab: StudioTab) {
+        if self.detached_tabs.contains(&tab) {
+            return;
+        }
+        if self.main_dock_tab_count() <= 1 {
+            self.status_msg = Some("Cannot undock the last remaining main panel".to_string());
+            return;
+        }
+        if let Some(path) = self.dock_state.find_tab(&tab) {
+            self.dock_state.remove_tab(path);
+        }
+        self.detached_tabs.push(tab);
+        self.status_msg = Some(format!(
+            "Undocked {} to window (drag to any monitor)",
+            tab.label()
+        ));
+    }
+
+    fn redock_tab(&mut self, tab: StudioTab) {
+        self.detached_tabs.retain(|&t| t != tab);
+        if self.dock_state.find_tab(&tab).is_none() {
+            self.dock_state.push_to_focused_leaf(tab);
+        }
+        self.status_msg = Some(format!("Docked {} back into main window", tab.label()));
+    }
+
+    fn redock_all_tabs(&mut self) {
+        let to_dock: Vec<StudioTab> = self.detached_tabs.drain(..).collect();
+        if to_dock.is_empty() {
+            return;
+        }
+        for tab in to_dock {
+            if self.dock_state.find_tab(&tab).is_none() {
+                self.dock_state.push_to_focused_leaf(tab);
+            }
+        }
+        self.status_msg = Some("Docked all windows back into main window".to_string());
+    }
+
+    /// Promotes any floating egui_dock sub-windows created by dragging a tab out of a dock leaf
+    /// into native OS viewports so users can drag them onto a second monitor.
+    fn promote_floating_dock_surfaces_to_os_windows(&mut self) {
+        let floating_indices: Vec<SurfaceIndex> = self
+            .dock_state
+            .iter_surfaces_indexed()
+            .filter_map(|(idx, surface)| {
+                if idx != SurfaceIndex::main() && matches!(surface, egui_dock::Surface::Window(_, _))
+                {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for s_idx in floating_indices {
+            if let Some(surface) = self.dock_state.remove_surface(s_idx) {
+                let tabs: Vec<StudioTab> = surface.iter_all_tabs().map(|(_, &t)| t).collect();
+                for tab in tabs {
+                    if self.main_dock_tab_count() == 0 {
+                        self.dock_state.push_to_first_leaf(tab);
+                    } else if !self.detached_tabs.contains(&tab) {
+                        self.detached_tabs.push(tab);
+                        self.status_msg = Some(format!(
+                            "Undocked {} to window (drag to any monitor)",
+                            tab.label()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn show_detached_windows(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.detached_tabs.is_empty() {
+            return;
+        }
+        let tabs = self.detached_tabs.clone();
+        let has_preview_tab = self.dock_state.find_tab(&StudioTab::Preview2D).is_some()
+            || self.detached_tabs.contains(&StudioTab::Preview2D);
+        let mut to_redock: Vec<StudioTab> = Vec::new();
+        let mode = self.theme_mode;
+        let p = theme::palette(mode);
+
+        for tab in tabs {
+            let vp_id = egui::ViewportId::from_hash_of(("orogenax-detached-tab", tab));
+            let builder = egui::ViewportBuilder::default()
+                .with_title(format!("Orogenax — {}", tab.label()))
+                .with_inner_size(detached_window_default_size(tab))
+                .with_min_inner_size([260.0, 240.0]);
+            ctx.show_viewport_immediate(vp_id, builder, |vp_ui, _class| {
+                let vp_ctx = vp_ui.ctx().clone();
+                if vp_ctx.input(|i| i.viewport().close_requested()) {
+                    to_redock.push(tab);
+                    return;
+                }
+                theme::apply_theme(&vp_ctx, mode);
+                egui::Panel::top(("detached-bar", tab))
+                    .exact_size(28.0)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(p.bg_chrome)
+                            .inner_margin(egui::Margin::symmetric(10, 0)),
+                    )
+                    .show(vp_ui, |ui| {
+                        let r = ui.max_rect();
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(icons::rich(tab.icon(), 12.5, p.text_muted));
+                            ui.label(
+                                egui::RichText::new(tab.label())
+                                    .font(icons::semibold_font_id(11.5))
+                                    .color(p.text_primary),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if icons::icon_text_button(
+                                    ui,
+                                    Icon::ArrowDownLeft,
+                                    "Dock",
+                                    false,
+                                    "Dock panel back into main window",
+                                )
+                                .clicked()
+                                {
+                                    to_redock.push(tab);
+                                }
+                            });
+                        });
+                        ui.painter().hline(
+                            r.x_range(),
+                            r.bottom(),
+                            egui::Stroke::new(1.0, p.border_subtle),
+                        );
+                    });
+
+                let body_margin = if matches!(tab, StudioTab::Viewport3D | StudioTab::NodeGraph) {
+                    egui::Margin::ZERO
+                } else {
+                    egui::Margin::same(12)
+                };
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(p.bg_surface)
+                            .inner_margin(body_margin),
+                    )
+                    .show(vp_ui, |ui| {
+                        self.show_tab_content(ui, &vp_ctx, frame, tab, has_preview_tab);
+                    });
+            });
+        }
+
+        for tab in to_redock {
+            self.redock_tab(tab);
+        }
+    }
+
     fn process_control_requests(&mut self, ctx: &egui::Context) {
         let requests: Vec<ControlRequest> = match &self.control {
             Some(bridge) => bridge.rx.try_iter().collect(),
@@ -492,6 +810,7 @@ impl MatGenApp {
         self.preview_2d.max_m = res.preview_max_m;
         self.preview_2d.mem_bytes = res.preview_mem_bytes;
         self.preview_2d.slope_hist = res.slope_hist;
+        self.preview_2d.elev_hist = res.elev_hist;
         self.inspected_fields = (res.insp_h, res.insp_c, res.insp_m);
         self.compare_height = res.compare_h;
         self.hole_mask = res.hole_h;
@@ -876,7 +1195,9 @@ impl MatGenApp {
                     self.status_msg = Some(format!("Theme: {} Mode", mode.label()));
                 }
                 ChromeAction::ToggleTab(tab) => {
-                    if let Some(tab_path) = self.dock_state.find_tab(&tab) {
+                    if self.detached_tabs.contains(&tab) {
+                        self.redock_tab(tab);
+                    } else if let Some(tab_path) = self.dock_state.find_tab(&tab) {
                         if !matches!(tab, StudioTab::Viewport3D | StudioTab::NodeGraph) {
                             self.dock_state.remove_tab(tab_path);
                         }
@@ -884,11 +1205,32 @@ impl MatGenApp {
                         self.dock_state.push_to_focused_leaf(tab);
                     }
                 }
+                ChromeAction::DetachTab(tab) => self.detach_tab(tab),
+                ChromeAction::RedockTab(tab) => self.redock_tab(tab),
+                ChromeAction::RedockAllTabs => self.redock_all_tabs(),
                 ChromeAction::SetLayoutPreset(preset) => {
+                    self.active_layout = preset;
                     self.dock_state = build_dock_layout(preset);
+                    // Keep detached OS windows on secondary monitors intact when switching main layout
+                    for &dtab in &self.detached_tabs {
+                        if self.main_dock_tab_count() <= 1 {
+                            break;
+                        }
+                        if let Some(path) = self.dock_state.find_tab(&dtab) {
+                            self.dock_state.remove_tab(path);
+                        }
+                    }
                     self.status_msg = Some(format!("Layout: {}", preset.label()));
                 }
-                ChromeAction::ResetLayout => self.dock_state = default_dock_state(),
+                ChromeAction::ResetLayout => {
+                    self.detached_tabs.clear();
+                    self.active_layout = LayoutPreset::SplitGraph3D;
+                    self.dock_state = default_dock_state();
+                    self.status_msg = Some("Layout: Reset to Default".to_string());
+                }
+                ChromeAction::SetUiScalePct(pct) => {
+                    self.set_ui_scale(ctx, pct);
+                }
                 ChromeAction::ResetCamera => self.camera.reset(),
                 ChromeAction::SetPreviewRes(res) => {
                     self.doc.preview_res = res;
@@ -1050,6 +1392,24 @@ impl MatGenApp {
             if i.modifiers.ctrl && i.key_pressed(egui::Key::O) {
                 do_open = true;
             }
+            if i.modifiers.ctrl && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
+                let next = [75u16, 85, 90, 100, 110, 125, 150, 175, 200]
+                    .into_iter()
+                    .find(|&p| p > self.ui_scale_pct)
+                    .unwrap_or(200);
+                self.set_ui_scale(ctx, next);
+            }
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::Minus) {
+                let prev = [75u16, 85, 90, 100, 110, 125, 150, 175, 200]
+                    .into_iter()
+                    .rev()
+                    .find(|&p| p < self.ui_scale_pct)
+                    .unwrap_or(75);
+                self.set_ui_scale(ctx, prev);
+            }
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::Num0) {
+                self.set_ui_scale(ctx, 100);
+            }
         });
 
         if do_save {
@@ -1193,12 +1553,18 @@ impl MatGenApp {
                 (true, "Materials", "LookDev PBR Material Slots"),
             ] {
                 let active = self.library_state.show_materials_tab == is_mat;
-                let text = egui::RichText::new(label)
-                    .size(11.5)
-                    .color(if active { p.text_primary } else { p.text_muted });
+                let text = if active {
+                    egui::RichText::new(label)
+                        .font(icons::semibold_font_id(11.5))
+                        .color(p.text_primary)
+                } else {
+                    egui::RichText::new(label)
+                        .size(11.5)
+                        .color(p.text_muted)
+                };
                 let resp = ui
                     .add(
-                        egui::Button::new(if active { text.strong() } else { text })
+                        egui::Button::new(text)
                             .fill(if active { p.bg_elevated } else { egui::Color32::TRANSPARENT })
                             .stroke(egui::Stroke::NONE)
                             .corner_radius(egui::CornerRadius::same(5)),
@@ -1216,8 +1582,9 @@ impl MatGenApp {
         }
         if let Some(entry) = show_node_library(ui, &mut self.library_state) {
             let before = self.doc.clone();
-            let offset = (self.doc.active_snarl().node_ids().count() as f32) * 28.0;
-            let pos = egui::pos2(220.0 + (offset % 320.0), 80.0 + (offset % 180.0));
+            let pos = self
+                .canvas
+                .visible_center_graph_pos(self.doc.active_snarl().node_ids().count());
             let id = self.doc.active_snarl_mut().insert_node(pos, (entry.make)());
             self.history.push_discrete(before);
             self.selected_set.clear();
@@ -1231,123 +1598,19 @@ impl MatGenApp {
     fn show_inspector_dock_pane(&mut self, ui: &mut egui::Ui, include_inline_preview: bool) {
         let before_doc = self.doc.clone();
         let portal_names = self.doc.all_portal_out_names();
+        let sheet = self.doc.active_sheet;
         let sel = self.doc.selected;
         let scatter_count = sel.and_then(|id| {
             self.engine.try_lock().ok().and_then(|eng| {
-                eng.get_scatter_points(self.doc.active_sheet, id)
+                eng.get_scatter_points(sheet, id)
                     .map(|s| s.len())
-                    .or_else(|| {
-                        eng.get_scatter_instances(self.doc.active_sheet, id)
-                            .map(|s| s.len())
-                    })
+                    .or_else(|| eng.get_scatter_instances(sheet, id).map(|s| s.len()))
             })
         });
-        let node_mut = sel.and_then(|id| self.doc.active_snarl_mut().get_node_mut(id));
-        let insp_out = show_inspector_pane(
-            ui,
-            sel,
-            node_mut,
-            &portal_names,
-            scatter_count,
-            if include_inline_preview {
-                Some(&self.preview_2d)
-            } else {
-                None
-            },
-        );
-        if insp_out.params_changed {
-            self.history.record_continuous(&before_doc);
-            self.dirty_eval = true;
-        }
-        if let Some((nid, pid)) = insp_out.inspect_requested {
-            if !self.vp_settings.lock_preview {
-                self.doc.inspected_sheet = self.doc.active_sheet;
-                self.doc.inspected = Some((nid, pid));
-                self.dirty_eval = true;
-            }
-        }
-        if let Some(action) = insp_out.action {
-            self.handle_group_action(action, ui.ctx());
-        }
 
-        if let Some(sel_id) = sel {
-            let sheet = self.doc.active_sheet;
-            let mod_count = self.doc.node_flags(sheet, sel_id).modifiers.len();
-            ui.add_space(6.0);
-            egui::CollapsingHeader::new(format!("Modifiers ({mod_count})"))
-                .id_salt(("inspector-mods", sel_id))
-                .default_open(mod_count > 0)
-                .show(ui, |ui| {
-                    ui.menu_button("+ Add Modifier", |ui| {
-                        let choices: [(&str, InlineModifier); 6] = [
-                            ("Clamp", InlineModifier::Clamp { min: 0.0, max: 1.0 }),
-                            ("AutoLevel", InlineModifier::AutoLevel),
-                            ("Invert", InlineModifier::Invert),
-                            ("Terrace", InlineModifier::Terrace { steps: 8, sharpness: 0.6 }),
-                            ("Smooth", InlineModifier::Smooth { radius: 2 }),
-                            ("Drop to Floor", InlineModifier::DropToFloor),
-                        ];
-                        for (lbl, item) in choices {
-                            if ui.button(lbl).clicked() {
-                                let before = self.doc.clone();
-                                self.doc.node_flags_mut(sheet, sel_id).modifiers.push(item);
-                                self.history.push_discrete(before);
-                                self.dirty_eval = true;
-                                ui.close();
-                            }
-                        }
-                    });
-                    let mut mods = self.doc.node_flags(sheet, sel_id).modifiers;
-                    let mut mod_changed = false;
-                    let mut remove_mod = None;
-                    for (idx, m) in mods.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(m.label());
-                            match m {
-                                InlineModifier::Clamp { min, max } => {
-                                    mod_changed |=
-                                        ui.add(egui::DragValue::new(min).speed(0.01)).changed();
-                                    mod_changed |=
-                                        ui.add(egui::DragValue::new(max).speed(0.01)).changed();
-                                }
-                                InlineModifier::Terrace { steps, sharpness } => {
-                                    mod_changed |=
-                                        ui.add(egui::DragValue::new(steps).range(2..=32)).changed();
-                                    mod_changed |= ui
-                                        .add(
-                                            egui::DragValue::new(sharpness)
-                                                .range(0.0..=1.0)
-                                                .speed(0.02),
-                                        )
-                                        .changed();
-                                }
-                                InlineModifier::Smooth { radius } => {
-                                    mod_changed |=
-                                        ui.add(egui::DragValue::new(radius).range(1..=6)).changed();
-                                }
-                                _ => {}
-                            }
-                            if icons::small_icon_button(ui, Icon::X, false, "Remove Modifier")
-                                .clicked()
-                            {
-                                remove_mod = Some(idx);
-                            }
-                        });
-                    }
-                    if let Some(rm) = remove_mod {
-                        mods.remove(rm);
-                        mod_changed = true;
-                    }
-                    if mod_changed {
-                        let before = self.doc.clone();
-                        self.doc.node_flags_mut(sheet, sel_id).modifiers = mods;
-                        self.history.push_discrete(before);
-                        self.dirty_eval = true;
-                    }
-                });
-
-            // Parameter Expressions (`fx`)
-            let numeric_keys: Vec<(&'static str, &'static str)> = self
+        let (mut mods, mut mod_muted, numeric_keys, mut expr_entries) = if let Some(sel_id) = sel {
+            let flags = self.doc.node_flags(sheet, sel_id);
+            let nkeys: Vec<(&'static str, &'static str)> = self
                 .doc
                 .snarl_at(sheet)
                 .and_then(|s| s.get_node(sel_id))
@@ -1364,41 +1627,126 @@ impl MatGenApp {
                         .collect()
                 })
                 .unwrap_or_default();
-            if !numeric_keys.is_empty() {
-                let active_exprs = numeric_keys
-                    .iter()
-                    .filter(|(pkey, _)| {
-                        self.doc
-                            .meta
-                            .param_exprs
-                            .contains_key(&crate::graph::expr::expr_key(sheet, sel_id, pkey))
-                    })
-                    .count();
-                egui::CollapsingHeader::new(format!("Expressions ({active_exprs})"))
-                    .id_salt(("inspector-fx", sel_id))
-                    .default_open(active_exprs > 0)
-                    .show(ui, |ui| {
-                        let mut expr_changed = false;
-                        for (pkey, plabel) in numeric_keys {
-                            let fkey = crate::graph::expr::expr_key(sheet, sel_id, pkey);
-                            let mut val =
-                                self.doc.meta.param_exprs.get(&fkey).cloned().unwrap_or_default();
-                            ui.horizontal(|ui| {
-                                ui.label(format!("{plabel} ="));
-                                if ui.text_edit_singleline(&mut val).changed() {
-                                    if val.trim().is_empty() {
-                                        self.doc.meta.param_exprs.remove(&fkey);
-                                    } else {
-                                        self.doc.meta.param_exprs.insert(fkey, val);
+            let exprs: Vec<(String, &'static str, String)> = nkeys
+                .iter()
+                .map(|&(pkey, plabel)| {
+                    let fkey = crate::graph::expr::expr_key(sheet, sel_id, pkey);
+                    let val = self
+                        .doc
+                        .meta
+                        .param_exprs
+                        .get(&fkey)
+                        .cloned()
+                        .unwrap_or_default();
+                    (fkey, plabel, val)
+                })
+                .collect();
+            (flags.modifiers, flags.modifier_muted, nkeys, exprs)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
+
+        let mut mod_changed = false;
+        let mut expr_changed = false;
+
+        let node_mut = sel.and_then(|id| self.doc.active_snarl_mut().get_node_mut(id));
+        let insp_out = show_inspector_pane_with_footer(
+            ui,
+            sel,
+            node_mut,
+            &portal_names,
+            scatter_count,
+            if include_inline_preview {
+                Some(&self.preview_2d)
+            } else {
+                None
+            },
+            Some(&self.preview_2d.elev_hist),
+            |ui| {
+                if let Some(sel_id) = sel {
+                    mod_changed = show_modifiers_section(
+                        ui,
+                        sel_id,
+                        &mut mods,
+                        &mut mod_muted,
+                        Some(&self.preview_2d.elev_hist),
+                    );
+
+                    if !numeric_keys.is_empty() {
+                        ui.add_space(10.0);
+                        let p = theme::palette_for_ui(ui);
+                        let div_r = ui.available_rect_before_wrap();
+                        ui.painter().hline(
+                            div_r.x_range(),
+                            div_r.top(),
+                            egui::Stroke::new(1.0, p.border_subtle),
+                        );
+                        ui.add_space(6.0);
+                        let active_exprs =
+                            expr_entries.iter().filter(|(_, _, v)| !v.trim().is_empty()).count();
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new(format!("EXPRESSIONS ({active_exprs})"))
+                                .font(icons::semibold_font_id(10.0))
+                                .color(p.text_muted),
+                        )
+                        .id_salt(("inspector-fx", sel_id))
+                        .default_open(active_exprs > 0)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            for (_, plabel, val) in expr_entries.iter_mut() {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("{plabel} ="))
+                                            .size(11.5)
+                                            .color(p.text_muted),
+                                    );
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(val)
+                                                .desired_width(f32::INFINITY),
+                                        )
+                                        .changed()
+                                    {
+                                        expr_changed = true;
                                     }
-                                    expr_changed = true;
-                                }
-                            });
-                        }
-                        if expr_changed {
-                            self.dirty_eval = true;
-                        }
-                    });
+                                });
+                            }
+                        });
+                    }
+                }
+            },
+        );
+        if insp_out.params_changed {
+            self.history.record_continuous(&before_doc);
+            self.dirty_eval = true;
+        }
+        if let Some((nid, pid)) = insp_out.inspect_requested {
+            if !self.vp_settings.lock_preview {
+                self.doc.inspected_sheet = sheet;
+                self.doc.inspected = Some((nid, pid));
+                self.dirty_eval = true;
+            }
+        }
+        if let Some(action) = insp_out.action {
+            self.handle_group_action(action, ui.ctx());
+        }
+        if let Some(sel_id) = sel {
+            if mod_changed {
+                let flags = self.doc.node_flags_mut(sheet, sel_id);
+                flags.modifiers = mods;
+                flags.modifier_muted = mod_muted;
+                self.history.record_continuous(&before_doc);
+                self.dirty_eval = true;
+            }
+            if expr_changed {
+                for (fkey, _, val) in expr_entries {
+                    if val.trim().is_empty() {
+                        self.doc.meta.param_exprs.remove(&fkey);
+                    } else {
+                        self.doc.meta.param_exprs.insert(fkey, val);
+                    }
+                }
+                self.dirty_eval = true;
             }
         }
     }
@@ -1684,12 +2032,12 @@ impl MatGenApp {
         let (time_sec, stable_dt) = ui.input(|i| (i.time as f32, i.stable_dt));
         self.vp_settings.elapsed_sec = time_sec;
         if self.vp_settings.water_enabled {
-            ctx.request_repaint();
+            ui.ctx().request_repaint();
         }
         self.viewport.set_mesh_quality(self.vp_settings.mesh_quality);
 
         let avail = ui.available_size();
-        let ppp = ctx.pixels_per_point();
+        let ppp = ui.ctx().pixels_per_point();
         let px_w = ((avail.x * ppp) as u32).max(64);
         let px_h = ((avail.y * ppp) as u32).max(64);
 
@@ -3257,8 +3605,10 @@ impl eframe::App for MatGenApp {
         self.handle_shortcuts(&ctx);
 
         let mut open_tabs = [false; 7];
+        let mut detached_tabs_flags = [false; 7];
         for (idx, tab) in StudioTab::ALL.iter().enumerate() {
             open_tabs[idx] = self.dock_state.find_tab(tab).is_some();
+            detached_tabs_flags[idx] = self.detached_tabs.contains(tab);
         }
         let doc_title = self
             .active_preset
@@ -3291,11 +3641,14 @@ impl eframe::App for MatGenApp {
             inspected_label: &self.preview_2d.source_label,
             preview_res: self.doc.preview_res,
             build_res: self.doc.build_res,
+            active_layout: self.active_layout,
+            ui_scale_pct: self.ui_scale_pct,
             eval_ms: self.last_eval_ms,
             cache_bytes: self.cache_bytes,
             eval_progress,
             status_msg: self.status_msg.as_deref(),
             open_tabs,
+            detached_tabs: detached_tabs_flags,
         };
 
         let mut chrome_actions = Vec::new();
@@ -3319,17 +3672,20 @@ impl eframe::App for MatGenApp {
 
         // Dockable Workspace (egui_dock)
         let palette = theme::palette(self.theme_mode);
+        let mut pending_detach: Option<StudioTab> = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(palette.bg_base))
             .show(ui, |ui| {
                 let style = theme::dock_style(ui.style(), self.theme_mode);
-                let has_preview_tab = self.dock_state.find_tab(&StudioTab::Preview2D).is_some();
+                let has_preview_tab = self.dock_state.find_tab(&StudioTab::Preview2D).is_some()
+                    || self.detached_tabs.contains(&StudioTab::Preview2D);
                 let mut dock_state = std::mem::replace(&mut self.dock_state, DockState::new(vec![]));
                 let mut tab_viewer = MatGenTabViewer {
                     app: self,
                     ctx: &ctx,
                     frame,
                     has_preview_tab,
+                    pending_detach: None,
                 };
                 DockArea::new(&mut dock_state)
                     .style(style)
@@ -3337,8 +3693,14 @@ impl eframe::App for MatGenApp {
                     .show_leaf_close_all_buttons(false)
                     .show_close_buttons(false)
                     .show_inside(ui, &mut tab_viewer);
+                pending_detach = tab_viewer.pending_detach;
                 self.dock_state = dock_state;
             });
+        if let Some(tab) = pending_detach {
+            self.detach_tab(tab);
+        }
+        self.promote_floating_dock_surfaces_to_os_windows();
+        self.show_detached_windows(&ctx, frame);
 
         // Quick-Add Search Window
         if self.quick_add_open {
@@ -3367,11 +3729,13 @@ impl eframe::App for MatGenApp {
                             let label = format!("{}  [{}]  —  {}", entry.name, entry.shortcode, entry.category.label());
                             if ui.button(label).clicked() {
                                 let before = self.doc.clone();
-                                let offset = (self.doc.active_snarl().node_ids().count() as f32) * 28.0;
-                                let id = self.doc.active_snarl_mut().insert_node(
-                                    egui::pos2(220.0 + (offset % 320.0), 80.0 + (offset % 180.0)),
-                                    (entry.make)(),
+                                let pos = self.canvas.visible_center_graph_pos(
+                                    self.doc.active_snarl().node_ids().count(),
                                 );
+                                let id = self
+                                    .doc
+                                    .active_snarl_mut()
+                                    .insert_node(pos, (entry.make)());
                                 self.history.push_discrete(before);
                                 self.selected_set.clear();
                                 self.selected_set.insert(id);
@@ -3401,18 +3765,49 @@ impl eframe::App for MatGenApp {
                     let q = self.command_palette_query.trim().to_lowercase();
                     ui.separator();
                     egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                        for preset in [
-                            LayoutPreset::SplitGraph3D,
-                            LayoutPreset::FullGraph,
-                            LayoutPreset::ViewportFocus,
-                        ] {
+                        for &preset in LayoutPreset::ALL {
                             let label = format!("Layout: {}", preset.label());
                             if (q.is_empty() || label.to_lowercase().contains(&q))
                                 && ui.button(label).clicked()
                             {
+                                self.active_layout = preset;
                                 self.dock_state = build_dock_layout(preset);
                                 close_after = true;
                             }
+                        }
+                        for pct in [85u16, 100, 125, 150] {
+                            let label = format!("Tools: UI Scale {pct}%");
+                            if (q.is_empty() || label.to_lowercase().contains(&q))
+                                && ui.button(label).clicked()
+                            {
+                                self.set_ui_scale(&ctx, pct);
+                                close_after = true;
+                            }
+                        }
+                        for tab in StudioTab::ALL {
+                            let is_det = self.detached_tabs.contains(&tab);
+                            let label = if is_det {
+                                format!("Window: Dock {}", tab.label())
+                            } else {
+                                format!("Window: Undock {}", tab.label())
+                            };
+                            if (q.is_empty() || label.to_lowercase().contains(&q))
+                                && ui.button(label).clicked()
+                            {
+                                if is_det {
+                                    self.redock_tab(tab);
+                                } else {
+                                    self.detach_tab(tab);
+                                }
+                                close_after = true;
+                            }
+                        }
+                        if !self.detached_tabs.is_empty()
+                            && (q.is_empty() || "window: dock all windows".contains(&q))
+                            && ui.button("Window: Dock All Windows").clicked()
+                        {
+                            self.redock_all_tabs();
+                            close_after = true;
                         }
                         for mode in ShadingMode::ALL {
                             let label = format!("Shading: {}", mode.label());
@@ -3487,15 +3882,13 @@ impl eframe::App for MatGenApp {
                                 && ui.button(label).clicked()
                             {
                                 let before = self.doc.clone();
-                                let offset =
-                                    (self.doc.active_snarl().node_ids().count() as f32) * 28.0;
-                                let id = self.doc.active_snarl_mut().insert_node(
-                                    egui::pos2(
-                                        220.0 + (offset % 320.0),
-                                        80.0 + (offset % 180.0),
-                                    ),
-                                    (entry.make)(),
+                                let pos = self.canvas.visible_center_graph_pos(
+                                    self.doc.active_snarl().node_ids().count(),
                                 );
+                                let id = self
+                                    .doc
+                                    .active_snarl_mut()
+                                    .insert_node(pos, (entry.make)());
                                 self.history.push_discrete(before);
                                 self.selected_set.clear();
                                 self.selected_set.insert(id);

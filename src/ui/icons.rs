@@ -86,6 +86,12 @@ pub enum Icon {
     Play,
     Pause,
     Compass,
+    ChevronUp,
+    ChevronDown,
+    ChevronRight,
+    Copy,
+    ExternalLink,
+    ArrowDownLeft,
 }
 
 impl Icon {
@@ -165,6 +171,12 @@ impl Icon {
         Icon::Play,
         Icon::Pause,
         Icon::Compass,
+        Icon::ChevronUp,
+        Icon::ChevronDown,
+        Icon::ChevronRight,
+        Icon::Copy,
+        Icon::ExternalLink,
+        Icon::ArrowDownLeft,
     ];
 
     pub const fn lucide_name(self) -> &'static str {
@@ -244,6 +256,12 @@ impl Icon {
             Icon::Play => "play",
             Icon::Pause => "pause",
             Icon::Compass => "compass",
+            Icon::ChevronUp => "chevron-up",
+            Icon::ChevronDown => "chevron-down",
+            Icon::ChevronRight => "chevron-right",
+            Icon::Copy => "copy",
+            Icon::ExternalLink => "external-link",
+            Icon::ArrowDownLeft => "arrow-down-left",
         }
     }
 }

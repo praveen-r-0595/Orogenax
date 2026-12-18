@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::{WorldBounds, DEFAULT_WORLD_SEED};
 pub use history::HistoryStack;
 pub use macro_def::{collapse_to_group, expand_group, instantiate_macro, MacroDef};
-pub use modifiers::{apply_inline_modifiers, InlineModifier};
+pub use modifiers::{apply_inline_modifiers, eval_spline_curve, InlineModifier, ModifierCategory};
 pub use node::*;
 pub use presets::PresetKind;
 
@@ -49,6 +49,18 @@ pub struct NodeFlags {
     pub mark_export: bool,
     pub custom_color: Option<[u8; 3]>,
     pub modifiers: Vec<InlineModifier>,
+    pub modifier_muted: Vec<bool>,
+}
+
+impl NodeFlags {
+    pub fn active_modifiers(&self) -> Vec<InlineModifier> {
+        self.modifiers
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.modifier_muted.get(*i).copied().unwrap_or(false))
+            .map(|(_, m)| m.clone())
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

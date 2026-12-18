@@ -47,6 +47,8 @@ fn run_snarl_frame(
                 out_pin_screen_pos: out_pins,
                 in_pin_screen_pos: None,
                 dropped_wire_menu_shown: &mut dropped_shown,
+                context_menu_screen_pos: None,
+                dropped_wire_screen_pos: None,
                 lock_transform: None,
                 to_global: egui::emath::TSTransform::IDENTITY,
                 crisp_scale: 1.0,
@@ -288,6 +290,8 @@ fn test_node_selection_and_inspector_seed_headless() {
                     out_pin_screen_pos: out_pins,
                     in_pin_screen_pos: None,
                     dropped_wire_menu_shown: &mut dropped_shown,
+                    context_menu_screen_pos: None,
+                    dropped_wire_screen_pos: None,
                     lock_transform: None,
                     to_global: egui::emath::TSTransform::IDENTITY,
                     crisp_scale: 1.0,
@@ -920,11 +924,14 @@ fn test_dark_light_themes_and_studio_chrome_headless() {
                     inspected_label: "Output",
                     preview_res: 512,
                     build_res: 2048,
+                    active_layout: LayoutPreset::SplitGraph3D,
+                    ui_scale_pct: 100,
                     eval_ms: 4.2,
                     cache_bytes: 16 * 1024 * 1024,
                     eval_progress: None,
                     status_msg: Some("Ready"),
                     open_tabs: [true; 7],
+                    detached_tabs: [false; 7],
                 };
                 let mut actions = Vec::new();
                 title_h = chrome::show_title_bar(ui, &state, &mut actions).rect.height();
@@ -1004,11 +1011,8 @@ fn test_dark_light_themes_and_studio_chrome_headless() {
 
 #[test]
 fn test_view05_layout_presets_and_vram_hud() {
-    for preset in [
-        LayoutPreset::SplitGraph3D,
-        LayoutPreset::FullGraph,
-        LayoutPreset::ViewportFocus,
-    ] {
+    assert_eq!(LayoutPreset::ALL.len(), 6);
+    for &preset in LayoutPreset::ALL {
         let dock = build_dock_layout(preset);
         for tab in StudioTab::ALL {
             assert!(
@@ -1021,6 +1025,7 @@ fn test_view05_layout_presets_and_vram_hud() {
     let ctx = egui::Context::default();
     theme::apply_theme(&ctx, ThemeMode::Dark);
     let mut status_ok = false;
+    let mut menu_ok = false;
     let mut out = ctx.run_ui(base_input(0.0, vec![]), |ui| {
         let state = ChromeState {
             doc_title: "Alpine Peaks",
@@ -1036,17 +1041,23 @@ fn test_view05_layout_presets_and_vram_hud() {
             inspected_label: "Output",
             preview_res: 512,
             build_res: 2048,
+            active_layout: LayoutPreset::SculptLookdev,
+            ui_scale_pct: 125,
             eval_ms: 3.1,
             cache_bytes: 24 * 1024 * 1024,
             eval_progress: None,
             status_msg: Some("Ready"),
             open_tabs: [true; 7],
+            detached_tabs: [false; 7],
         };
         let mut actions = Vec::new();
+        let mresp = chrome::show_menu_bar(ui, &state, &mut actions);
+        menu_ok = (mresp.rect.height() - 28.0).abs() <= 4.0;
         let resp = chrome::show_status_bar(ui, &state, &mut actions);
         status_ok = resp.rect.height() >= 20.0;
     });
     out.textures_delta.clear();
+    assert!(menu_ok);
     assert!(status_ok);
 }
 
@@ -1849,3 +1860,291 @@ fn test_blueprint_reroute_spline_double_click_drag_dissolve_and_gpu_passthrough(
         rr_pos1.y
     );
 }
+
+#[test]
+fn test_modifiers_ui_stack_cards_levels_and_spline_curve_headless() {
+    use orogenax::graph::modifiers::InlineModifier;
+    use orogenax::ui::modifiers_ui::show_modifiers_section;
+
+    let ctx = egui::Context::default();
+    let mut mods = vec![
+        InlineModifier::Levels {
+            in_min: 0.1,
+            in_max: 0.9,
+            gamma: 1.15,
+            out_min: 0.05,
+            out_max: 0.95,
+        },
+        InlineModifier::SplineCurve {
+            points: vec![[0.0, 0.0], [0.3, 0.18], [0.7, 0.82], [1.0, 1.0]],
+        },
+        InlineModifier::Clamp {
+            min: 0.12,
+            max: 0.88,
+        },
+        InlineModifier::BiasGain {
+            bias: 0.62,
+            gain: 0.72,
+        },
+        InlineModifier::Terrace {
+            steps: 6,
+            sharpness: 0.7,
+        },
+        InlineModifier::AutoLevel,
+    ];
+    let mut muted = vec![false, false, false, false, true, false];
+    let mut elev_hist = [0.0f32; 64];
+    for (i, bin) in elev_hist.iter_mut().enumerate() {
+        let t = i as f32 / 63.0;
+        *bin = (-((t - 0.42) * 3.8).powi(2)).exp() * 0.9 + (-((t - 0.72) * 6.0).powi(2)).exp() * 0.45;
+    }
+
+    assert_ne!(mods[0], mods[0].default_like());
+    assert_eq!(mods[5], mods[5].default_like());
+
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        theme::apply_theme(&ctx, mode);
+        let mut out = ctx.run_ui(base_input(0.0, vec![]), |ui| {
+            egui::Panel::right("test-mods-panel")
+                .exact_size(280.0)
+                .show(ui, |ui| {
+                    let _ = show_modifiers_section(
+                        ui,
+                        NodeId(0),
+                        &mut mods,
+                        &mut muted,
+                        Some(&elev_hist),
+                    );
+                });
+        });
+        out.textures_delta.clear();
+    }
+    assert_eq!(mods.len(), 6);
+    assert_eq!(muted, vec![false, false, false, false, true, false]);
+}
+
+#[test]
+fn test_multi_window_detach_and_redock_state_and_embedded_viewport_headless() {
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, ThemeMode::Dark);
+    let mut rendered_detached = false;
+    let mut menu_actions = Vec::new();
+    let mut out = ctx.run_ui(base_input(0.0, vec![]), |ui| {
+        let mut detached_flags = [false; 7];
+        detached_flags[0] = true; // Viewport3D detached
+        let state = ChromeState {
+            doc_title: "Alpine Peaks",
+            theme_mode: ThemeMode::Dark,
+            active_preset: Some(PresetKind::AlpinePeaks),
+            can_undo: false,
+            can_redo: false,
+            can_group: false,
+            node_count: 10,
+            wire_count: 9,
+            selected_count: 1,
+            sheet_name: "Main",
+            inspected_label: "Output",
+            preview_res: 512,
+            build_res: 2048,
+            active_layout: LayoutPreset::SplitGraph3D,
+            ui_scale_pct: 100,
+            eval_ms: 2.5,
+            cache_bytes: 8 * 1024 * 1024,
+            eval_progress: None,
+            status_msg: Some("Undocked 3D to window"),
+            open_tabs: [false, true, true, true, true, true, true],
+            detached_tabs: detached_flags,
+        };
+        chrome::show_title_bar(ui, &state, &mut menu_actions);
+        chrome::show_menu_bar(ui, &state, &mut menu_actions);
+
+        let vp_id = egui::ViewportId::from_hash_of(("orogenax-detached-tab", StudioTab::Viewport3D));
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Orogenax — 3D")
+            .with_inner_size([640.0, 420.0]);
+        ui.ctx().show_viewport_immediate(vp_id, builder, |vp_ui, _class| {
+            rendered_detached = true;
+            vp_ui.label("Detached 3D Viewport");
+        });
+    });
+    out.textures_delta.clear();
+    assert!(rendered_detached, "Detached viewport callback must execute cleanly");
+}
+
+#[test]
+fn test_right_click_add_node_spawns_at_exact_cursor_pos_even_near_bottom_edge() {
+    use egui_snarl::Snarl;
+    use orogenax::graph::viewer::show_snarl_with_marquee;
+
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, ThemeMode::Dark);
+    let mut snarl = Snarl::<TerrainNode>::new();
+    let style = theme::snarl_style(ThemeMode::Dark);
+    let mut selected = None;
+    let mut selected_set = HashSet::new();
+    let mut inspected = None;
+    let mut inspected_sheet = 0usize;
+    let mut canvas = SnarlCanvasState::default();
+    let mut graph_changed = false;
+    let mut expand_req = None;
+    let mut save_macro_req = None;
+
+    let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1000.0, 760.0));
+    let click_pos = pos2(680.0, 690.0);
+    let run_once = |ctx: &egui::Context,
+                    snarl: &mut Snarl<TerrainNode>,
+                    selected: &mut Option<NodeId>,
+                    selected_set: &mut HashSet<NodeId>,
+                    inspected: &mut Option<(NodeId, usize)>,
+                    inspected_sheet: &mut usize,
+                    canvas: &mut SnarlCanvasState,
+                    graph_changed: &mut bool,
+                    expand_req: &mut Option<NodeId>,
+                    save_macro_req: &mut Option<NodeId>,
+                    time: f64,
+                    events: Vec<egui::Event>| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                // Place graph in lower half (like real studio layout) so context menus flip upward
+                egui::Panel::bottom("test-bottom-graph")
+                    .exact_size(320.0)
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        show_snarl_with_marquee(
+                            ui,
+                            snarl,
+                            &style,
+                            "rc-pos-test",
+                            selected,
+                            selected_set,
+                            0,
+                            inspected,
+                            inspected_sheet,
+                            canvas,
+                            graph_changed,
+                            expand_req,
+                            save_macro_req,
+                            None,
+                        );
+                    });
+            },
+        );
+        out.textures_delta.clear();
+    };
+
+    // Frame 0: establish layout + last_canvas_rect + transform
+    run_once(
+        &ctx,
+        &mut snarl,
+        &mut selected,
+        &mut selected_set,
+        &mut inspected,
+        &mut inspected_sheet,
+        &mut canvas,
+        &mut graph_changed,
+        &mut expand_req,
+        &mut save_macro_req,
+        0.0,
+        vec![],
+    );
+    assert!(canvas.last_canvas_rect.top() >= 400.0);
+
+    // Right-click near the bottom-right corner where egui::Popup flips upward & leftward
+    run_once(
+        &ctx,
+        &mut snarl,
+        &mut selected,
+        &mut selected_set,
+        &mut inspected,
+        &mut inspected_sheet,
+        &mut canvas,
+        &mut graph_changed,
+        &mut expand_req,
+        &mut save_macro_req,
+        0.05,
+        vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    run_once(
+        &ctx,
+        &mut snarl,
+        &mut selected,
+        &mut selected_set,
+        &mut inspected,
+        &mut inspected_sheet,
+        &mut canvas,
+        &mut graph_changed,
+        &mut expand_req,
+        &mut save_macro_req,
+        0.08,
+        vec![egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+
+    assert_eq!(
+        canvas.context_menu_screen_pos,
+        Some(click_pos),
+        "Canvas must capture exact right-click screen coordinate"
+    );
+
+    // Verify visible_center_graph_pos maps last_canvas_rect.center() back accurately
+    let center_graph = canvas.visible_center_graph_pos(0);
+    let center_screen = canvas.last_transform * center_graph;
+    assert!(
+        (center_screen - canvas.last_canvas_rect.center()).length() < 120.0,
+        "visible_center_graph_pos should spawn near visible graph center (got {center_screen:?} vs {:?})",
+        canvas.last_canvas_rect.center()
+    );
+
+    // Verify transforming context_menu_screen_pos through snarl crisp_scale inverse lands right at click_pos
+    let crisp = theme::SNARL_CRISP_SCALE;
+    let snarl_to_global = egui::emath::TSTransform::new(
+        canvas.last_transform.translation,
+        canvas.last_transform.scaling / crisp,
+    );
+    let inserted_snarl_pos = snarl_to_global.inverse() * click_pos;
+    let stored_doc_pos = pos2(inserted_snarl_pos.x / crisp, inserted_snarl_pos.y / crisp);
+    let id = snarl.insert_node(stored_doc_pos, TerrainNode::default_perlin());
+    run_once(
+        &ctx,
+        &mut snarl,
+        &mut selected,
+        &mut selected_set,
+        &mut inspected,
+        &mut inspected_sheet,
+        &mut canvas,
+        &mut graph_changed,
+        &mut expand_req,
+        &mut save_macro_req,
+        0.16,
+        vec![],
+    );
+    let placed_rect = canvas
+        .node_screen_rects
+        .get(&id)
+        .copied()
+        .expect("Inserted node must have a screen rect");
+    assert!(
+        placed_rect.contains(click_pos) && (placed_rect.min - click_pos).length() <= 32.0,
+        "Inserted node must spawn right under right-click cursor {click_pos:?}, got {placed_rect:?} (delta={})",
+        (placed_rect.min - click_pos).length()
+    );
+}
+

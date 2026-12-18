@@ -982,7 +982,8 @@ impl GpuEngine {
             doc.world_seed.hash(&mut hasher);
             doc.world_bounds.hash_into(&mut hasher);
             flags.bypassed.hash(&mut hasher);
-            for m in &flags.modifiers {
+            let active_mods = flags.active_modifiers();
+            for m in &active_mods {
                 m.hash_into(&mut hasher);
             }
             node.hash_params(&mut hasher);
@@ -1035,7 +1036,7 @@ impl GpuEngine {
                 node_hash,
                 flags.bypassed,
                 flags.frozen,
-                &flags.modifiers,
+                &active_mods,
                 tick,
                 &input_fields,
                 &input_hashes,
@@ -1862,6 +1863,38 @@ impl GpuEngine {
                         self.run_filter(&mut encoder, &self.cs_blur_h, &uniform, src, &dummy_s, &dummy_s, &tmp, resolution);
                         self.run_filter(&mut encoder, &self.cs_blur_v, &uniform, &tmp, &dummy_s, &dummy_s, &out, resolution);
                     }
+                    outputs.push((0, out));
+                }
+                TerrainNode::ModifierOp { modifier, mix } => {
+                    let total = (resolution * resolution) as usize;
+                    let src = input_fields[0]
+                        .as_ref()
+                        .map(|b| read_scalar_field(&self.device, &self.queue, b))
+                        .unwrap_or_else(|| vec![0.0; total]);
+                    let mut out_cpu = src.clone();
+                    apply_inline_modifiers(&mut out_cpu, resolution as usize, std::slice::from_ref(modifier));
+                    let m_val = mix.clamp(0.0, 1.0);
+                    let mask_cpu = input_fields[1]
+                        .as_ref()
+                        .map(|b| read_scalar_field(&self.device, &self.queue, b));
+                    if let Some(mask) = mask_cpu {
+                        out_cpu
+                            .par_iter_mut()
+                            .enumerate()
+                            .for_each(|(i, dst)| {
+                                let w = m_val * mask[i].clamp(0.0, 1.0);
+                                *dst = src[i] + (*dst - src[i]) * w;
+                            });
+                    } else if m_val < 0.9999 {
+                        out_cpu
+                            .par_iter_mut()
+                            .enumerate()
+                            .for_each(|(i, dst)| {
+                                *dst = src[i] + (*dst - src[i]) * m_val;
+                            });
+                    }
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "modifier-op");
+                    self.queue.write_buffer(&out.buffer, 0, cast_slice(&out_cpu));
                     outputs.push((0, out));
                 }
                 TerrainNode::Transform {

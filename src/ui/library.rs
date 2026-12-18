@@ -29,15 +29,24 @@ pub fn show_node_library(
     let p = theme::palette_for_ui(ui);
     let mut clicked = None;
 
-    ui.horizontal(|ui| {
-        ui.label(icons::rich(Icon::Search, 13.0, p.text_muted));
-        ui.add(
-            egui::TextEdit::singleline(&mut state.query)
-                .hint_text("Search nodes...")
-                .desired_width(f32::INFINITY),
-        );
-    });
-    ui.add_space(7.0);
+    egui::Frame::NONE
+        .fill(p.bg_base)
+        .stroke(Stroke::new(1.0, p.border_subtle))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(icons::rich(Icon::Search, 12.5, p.text_muted));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.query)
+                        .frame(egui::Frame::NONE)
+                        .hint_text("Search nodes...")
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        });
+    ui.add_space(8.0);
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
@@ -132,14 +141,14 @@ pub fn show_node_library(
                     egui::pos2(rect.left() + 28.0, rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     entry.name,
-                    egui::FontId::proportional(11.8),
+                    egui::FontId::proportional(11.5),
                     if hovered { Color32::WHITE } else { p.text_primary },
                 );
                 painter.text(
                     egui::pos2(rect.right() - 8.0, rect.center().y),
                     egui::Align2::RIGHT_CENTER,
                     entry.shortcode,
-                    egui::FontId::monospace(9.5),
+                    egui::FontId::monospace(10.0),
                     p.text_muted.gamma_multiply(if hovered { 0.95 } else { 0.72 }),
                 );
 
@@ -162,8 +171,7 @@ pub fn show_material_slots_browser(
     let p = theme::palette_for_ui(ui);
     ui.label(
         egui::RichText::new("LOOKDEV PBR MATERIAL SLOTS")
-            .monospace()
-            .size(11.0)
+            .font(icons::semibold_font_id(10.0))
             .color(p.text_muted),
     );
     ui.horizontal(|ui| {
@@ -200,7 +208,7 @@ pub fn show_material_slots_browser(
                         ("AO", &mut slot.ao_path),
                     ] {
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(lbl).size(11.0));
+                            ui.label(egui::RichText::new(lbl).size(11.5));
                             ui.add(
                                 egui::TextEdit::singleline(field)
                                     .hint_text("Procedural fallback")

@@ -20,6 +20,12 @@ fn shading_short(mode: ShadingMode) -> &'static str {
     }
 }
 
+fn vp_divider(ui: &mut egui::Ui, color: egui::Color32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), egui::Sense::hover());
+    ui.painter()
+        .vline(r.center().x, r.y_range(), egui::Stroke::new(1.0, color));
+}
+
 pub fn show_viewport_bar(
     ui: &mut egui::Ui,
     settings: &mut ViewportSettings,
@@ -49,6 +55,8 @@ pub fn show_viewport_bar(
                     .response
                     .on_hover_text("Shading Mode");
             });
+
+            flex.add_ui(item(), |ui| vp_divider(ui, p.border_subtle));
 
             // 2. Camera Mode + Quick Views & Lens Popover
             flex.add_ui(item(), |ui| {
@@ -86,9 +94,8 @@ pub fn show_viewport_bar(
                         .show(|ui| {
                             ui.set_min_width(210.0);
                             ui.label(
-                                egui::RichText::new("Quick Views")
-                                    .size(11.0)
-                                    .strong()
+                                egui::RichText::new("QUICK VIEWS")
+                                    .font(icons::semibold_font_id(10.0))
                                     .color(p.text_muted),
                             );
                             ui.horizontal(|ui| {
@@ -137,6 +144,8 @@ pub fn show_viewport_bar(
                 });
             });
 
+            flex.add_ui(item(), |ui| vp_divider(ui, p.border_subtle));
+
             // 3. Environment, Sky, Lighting & Mesh Quality Popover
             flex.add_ui(item(), |ui| {
                 let env_id = ui.make_persistent_id("vp-env-popup");
@@ -153,9 +162,8 @@ pub fn show_viewport_bar(
                     .show(|ui| {
                         ui.set_min_width(248.0);
                         ui.label(
-                            egui::RichText::new("Sky & Lighting Preset")
-                                .size(11.0)
-                                .strong()
+                            egui::RichText::new("SKY & LIGHTING PRESET")
+                                .font(icons::semibold_font_id(10.0))
                                 .color(p.text_muted),
                         );
                         ui.horizontal_wrapped(|ui| {
@@ -215,9 +223,8 @@ pub fn show_viewport_bar(
                         });
                         ui.separator();
                         ui.label(
-                            egui::RichText::new("Viewport Mesh Density")
-                                .size(11.0)
-                                .strong()
+                            egui::RichText::new("VIEWPORT MESH DENSITY")
+                                .font(icons::semibold_font_id(10.0))
                                 .color(p.text_muted),
                         );
                         ui.horizontal(|ui| {
@@ -252,6 +259,8 @@ pub fn show_viewport_bar(
                     }
                 });
             });
+
+            flex.add_ui(item(), |ui| vp_divider(ui, p.border_subtle));
 
             // 5. Diagnostic & QA Overlays Popover
             flex.add_ui(item(), |ui| {
@@ -301,9 +310,8 @@ pub fn show_viewport_bar(
                         ui.checkbox(&mut settings.show_scatter_proxies, "3D Scatter Proxies");
                         ui.separator();
                         ui.label(
-                            egui::RichText::new("Scale Reference Prop")
-                                .size(11.0)
-                                .strong()
+                            egui::RichText::new("SCALE REFERENCE PROP")
+                                .font(icons::semibold_font_id(10.0))
                                 .color(p.text_muted),
                         );
                         ui.horizontal_wrapped(|ui| {

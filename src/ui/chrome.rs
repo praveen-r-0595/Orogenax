@@ -30,8 +30,12 @@ pub enum ChromeAction {
     OpenTemplates,
     SetTheme(ThemeMode),
     ToggleTab(StudioTab),
+    DetachTab(StudioTab),
+    RedockTab(StudioTab),
+    RedockAllTabs,
     SetLayoutPreset(LayoutPreset),
     ResetLayout,
+    SetUiScalePct(u16),
     ResetCamera,
     SetPreviewRes(u32),
     SetBuildRes(u32),
@@ -52,11 +56,20 @@ pub struct ChromeState<'a> {
     pub inspected_label: &'a str,
     pub preview_res: u32,
     pub build_res: u32,
+    pub active_layout: LayoutPreset,
+    pub ui_scale_pct: u16,
     pub eval_ms: f32,
     pub cache_bytes: u64,
     pub eval_progress: Option<(&'a str, f32)>,
     pub status_msg: Option<&'a str>,
     pub open_tabs: [bool; 7],
+    pub detached_tabs: [bool; 7],
+}
+
+fn bar_divider(ui: &mut egui::Ui, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+    ui.painter()
+        .vline(r.center().x, r.y_range(), Stroke::new(1.0, color));
 }
 
 fn draw_mountain_mark(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
@@ -158,8 +171,7 @@ pub fn show_title_bar(
                 ui.add_space(7.0);
                 ui.label(
                     egui::RichText::new("Orogenax")
-                        .strong()
-                        .size(13.0)
+                        .font(icons::semibold_font_id(12.5))
                         .color(p.text_primary),
                 );
                 ui.add_space(6.0);
@@ -196,6 +208,26 @@ pub fn show_title_bar(
                         }
 
                         ui.add_space(6.0);
+                        let detached_count = state.detached_tabs.iter().filter(|&&d| d).count();
+                        if detached_count > 0 {
+                            let label = if detached_count == 1 {
+                                "1 Window".to_string()
+                            } else {
+                                format!("{detached_count} Windows")
+                            };
+                            if icons::icon_text_button(
+                                ui,
+                                Icon::ArrowDownLeft,
+                                &label,
+                                false,
+                                "Dock all detached windows back into main window",
+                            )
+                            .clicked()
+                            {
+                                actions.push(ChromeAction::RedockAllTabs);
+                            }
+                            ui.add_space(4.0);
+                        }
                         let (theme_icon, tip) = match state.theme_mode {
                             ThemeMode::Dark => (Icon::Sun, "Switch to Light Theme"),
                             ThemeMode::Light => (Icon::Moon, "Switch to Dark Theme"),
@@ -359,7 +391,11 @@ pub fn show_menu_bar(
                 });
 
                 ui.menu_button("View", |ui| {
-                    ui.label(egui::RichText::new("Theme").size(11.0).color(p.text_muted));
+                    ui.label(
+                        egui::RichText::new("THEME")
+                            .font(icons::semibold_font_id(10.0))
+                            .color(p.text_muted),
+                    );
                     for mode in [ThemeMode::Dark, ThemeMode::Light] {
                         if ui
                             .radio(state.theme_mode == mode, format!("{} Mode", mode.label()))
@@ -370,7 +406,11 @@ pub fn show_menu_bar(
                         }
                     }
                     ui.separator();
-                    ui.label(egui::RichText::new("Panels").size(11.0).color(p.text_muted));
+                    ui.label(
+                        egui::RichText::new("PANELS")
+                            .font(icons::semibold_font_id(10.0))
+                            .color(p.text_muted),
+                    );
                     for (idx, tab) in StudioTab::ALL.iter().enumerate() {
                         let mut open = state.open_tabs[idx];
                         if ui.checkbox(&mut open, tab.label()).changed() {
@@ -378,13 +418,34 @@ pub fn show_menu_bar(
                         }
                     }
                     ui.separator();
+                    let any_detached = state.detached_tabs.iter().any(|&d| d);
+                    ui.menu_button("Undock to Window", |ui| {
+                        for (idx, tab) in StudioTab::ALL.iter().enumerate() {
+                            let mut detached = state.detached_tabs[idx];
+                            if ui.checkbox(&mut detached, tab.label()).changed() {
+                                if detached {
+                                    actions.push(ChromeAction::DetachTab(*tab));
+                                } else {
+                                    actions.push(ChromeAction::RedockTab(*tab));
+                                }
+                            }
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(any_detached, egui::Button::new("Dock All Windows Back"))
+                            .clicked()
+                        {
+                            actions.push(ChromeAction::RedockAllTabs);
+                            ui.close();
+                        }
+                    });
+                    ui.separator();
                     ui.menu_button("Layout Presets", |ui| {
-                        for preset in [
-                            LayoutPreset::SplitGraph3D,
-                            LayoutPreset::FullGraph,
-                            LayoutPreset::ViewportFocus,
-                        ] {
-                            if ui.button(preset.label()).clicked() {
+                        for &preset in LayoutPreset::ALL {
+                            if ui
+                                .radio(state.active_layout == preset, preset.label())
+                                .clicked()
+                            {
                                 actions.push(ChromeAction::SetLayoutPreset(preset));
                                 ui.close();
                             }
@@ -392,6 +453,73 @@ pub fn show_menu_bar(
                     });
                     if ui.button("Reset Studio Layout").clicked() {
                         actions.push(ChromeAction::ResetLayout);
+                        ui.close();
+                    }
+                    if ui.button("Reset 3D Camera  (F)").clicked() {
+                        actions.push(ChromeAction::ResetCamera);
+                        ui.close();
+                    }
+                });
+
+                ui.menu_button("Tools", |ui| {
+                    ui.menu_button(format!("UI Scaling ({}%)", state.ui_scale_pct), |ui| {
+                        let stops: [u16; 9] = [75, 85, 90, 100, 110, 125, 150, 175, 200];
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if ui.button(" - ").on_hover_text("Decrease UI Scale (Ctrl+-)").clicked() {
+                                let prev = stops
+                                    .iter()
+                                    .copied()
+                                    .rev()
+                                    .find(|&s| s < state.ui_scale_pct)
+                                    .unwrap_or(75);
+                                actions.push(ChromeAction::SetUiScalePct(prev));
+                            }
+                            if ui.button("100%").on_hover_text("Reset UI Scale (Ctrl+0)").clicked() {
+                                actions.push(ChromeAction::SetUiScalePct(100));
+                            }
+                            if ui.button(" + ").on_hover_text("Increase UI Scale (Ctrl+=)").clicked() {
+                                let next = stops
+                                    .iter()
+                                    .copied()
+                                    .find(|&s| s > state.ui_scale_pct)
+                                    .unwrap_or(200);
+                                actions.push(ChromeAction::SetUiScalePct(next));
+                            }
+                        });
+                        ui.add_space(2.0);
+                        let mut pct = state.ui_scale_pct;
+                        if ui
+                            .add(egui::Slider::new(&mut pct, 75..=200).suffix("%"))
+                            .changed()
+                        {
+                            actions.push(ChromeAction::SetUiScalePct(pct));
+                        }
+                        ui.separator();
+                        for &stop in &stops {
+                            let label = if stop == 100 {
+                                "100% (Default)".to_string()
+                            } else {
+                                format!("{stop}%")
+                            };
+                            if ui.radio(state.ui_scale_pct == stop, label).clicked() {
+                                actions.push(ChromeAction::SetUiScalePct(stop));
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.separator();
+                    if ui.button("Command Palette...  (Ctrl+K)").clicked() {
+                        actions.push(ChromeAction::OpenCommandPalette);
+                        ui.close();
+                    }
+                    if ui.button("Template Gallery...").clicked() {
+                        actions.push(ChromeAction::OpenTemplates);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Clear GPU Cache & Re-evaluate").clicked() {
+                        actions.push(ChromeAction::ClearCache);
                         ui.close();
                     }
                     if ui.button("Reset 3D Camera  (F)").clicked() {
@@ -467,6 +595,10 @@ pub fn show_menu_bar(
                         actions.push(ChromeAction::OpenExport);
                     }
 
+                    ui.add_space(3.0);
+                    bar_divider(ui, p.border_subtle);
+                    ui.add_space(3.0);
+
                     let mut build_res = state.build_res;
                     egui::ComboBox::from_id_salt("menu-build-res")
                         .width(48.0)
@@ -512,6 +644,38 @@ pub fn show_menu_bar(
                         .on_hover_text("Viewport Preview Resolution (up to 4K)");
                     ui.label(icons::rich(Icon::Eye, 12.5, p.text_muted))
                         .on_hover_text("Preview Resolution");
+
+                    ui.add_space(3.0);
+                    bar_divider(ui, p.border_subtle);
+                    ui.add_space(3.0);
+
+                    let mut layout = state.active_layout;
+                    egui::ComboBox::from_id_salt("menu-layout-preset")
+                        .width(102.0)
+                        .selected_text(layout.short_label())
+                        .show_ui(ui, |ui| {
+                            for &preset in LayoutPreset::ALL {
+                                if ui
+                                    .selectable_value(&mut layout, preset, preset.label())
+                                    .changed()
+                                {
+                                    actions.push(ChromeAction::SetLayoutPreset(preset));
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Reset Default Layout").clicked() {
+                                actions.push(ChromeAction::ResetLayout);
+                                ui.close();
+                            }
+                        })
+                        .response
+                        .on_hover_text("Workspace Layout Preset");
+                    ui.label(icons::rich(Icon::LayoutGrid, 12.5, p.text_muted))
+                        .on_hover_text("Workspace Layout");
+
+                    ui.add_space(3.0);
+                    bar_divider(ui, p.border_subtle);
+                    ui.add_space(3.0);
 
                     if icons::icon_button_enabled(ui, state.can_redo, Icon::Redo, false, "Redo (Ctrl+Y)")
                         .clicked()
@@ -562,7 +726,7 @@ pub fn show_status_bar(
                 let status_text = state.status_msg.unwrap_or("Ready");
                 ui.label(
                     egui::RichText::new(status_text)
-                        .size(11.0)
+                        .size(10.5)
                         .color(p.text_primary),
                 );
                 if let Some((node_name, pct)) = state.eval_progress {
@@ -572,7 +736,7 @@ pub fn show_status_bar(
                             "{node_name} {:.0}%",
                             (pct * 100.0).clamp(0.0, 100.0)
                         ))
-                        .size(11.0)
+                        .size(10.5)
                         .color(p.text_primary),
                     );
                     if icons::small_icon_button(ui, Icon::X, false, "Cancel Evaluation").clicked() {
@@ -582,7 +746,7 @@ pub fn show_status_bar(
                 ui.separator();
                 ui.label(
                     egui::RichText::new(state.sheet_name)
-                        .size(11.0)
+                        .size(10.5)
                         .color(p.text_muted),
                 )
                 .on_hover_text("Active Graph Sheet");

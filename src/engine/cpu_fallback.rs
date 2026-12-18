@@ -445,6 +445,27 @@ pub fn cpu_evaluate_heightfield(doc: &GraphDoc, resolution: u32) -> Result<Vec<f
                 cache.insert((nid, 1), m);
                 cache.insert((nid, 2), d);
             }
+            TerrainNode::ModifierOp { modifier, mix } => {
+                let src = get_in(0, &cache).unwrap_or_else(|| vec![0.0; total]);
+                let mut out = src.clone();
+                crate::graph::modifiers::apply_inline_modifiers(
+                    &mut out,
+                    n,
+                    std::slice::from_ref(modifier),
+                );
+                let m_val = mix.clamp(0.0, 1.0);
+                if let Some(mask) = get_in(1, &cache) {
+                    for i in 0..total {
+                        let w = m_val * mask[i].clamp(0.0, 1.0);
+                        out[i] = src[i] + (out[i] - src[i]) * w;
+                    }
+                } else if m_val < 0.9999 {
+                    for i in 0..total {
+                        out[i] = src[i] + (out[i] - src[i]) * m_val;
+                    }
+                }
+                cache.insert((nid, 0), out);
+            }
             _ => {
                 // Fallback pass-through or neutral scalar on unsupported CPU nodes
                 let fallback = get_in(0, &cache).unwrap_or_else(|| vec![0.25; total]);

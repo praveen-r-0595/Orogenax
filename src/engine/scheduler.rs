@@ -34,6 +34,7 @@ pub struct ComputeJobResult {
     pub preview_max_m: f32,
     pub preview_mem_bytes: u64,
     pub slope_hist: [f32; 16],
+    pub elev_hist: [f32; 64],
     pub node_cook_ms: HashMap<(usize, NodeId), f32>,
     pub node_thumbs: HashMap<(usize, NodeId), Vec<u8>>,
     pub non_finite_nodes: HashSet<(usize, NodeId)>,
@@ -314,6 +315,28 @@ fn build_job_result(
         }
     }
 
+    let mut elev_hist = [0.0f32; 64];
+    if !raycast_heights.is_empty() {
+        let mut counts = [0u32; 64];
+        for &v in &raycast_heights {
+            if v.is_finite() {
+                let bin = (v.clamp(0.0, 0.9999) * 64.0) as usize;
+                counts[bin.min(63)] += 1;
+            }
+        }
+        let peak = counts[1..63]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(counts[0] / 2)
+            .max(counts[63] / 2)
+            .max(1) as f32;
+        for i in 0..64 {
+            elev_hist[i] = (counts[i] as f32 / peak).min(1.0);
+        }
+    }
+
     if let Some(field) = preview_field {
         let w = field.width as usize;
         match field.format {
@@ -496,6 +519,7 @@ fn build_job_result(
         preview_max_m,
         preview_mem_bytes,
         slope_hist,
+        elev_hist,
         node_cook_ms,
         node_thumbs,
         non_finite_nodes,

@@ -119,50 +119,50 @@ pub struct StudioPalette {
 }
 
 pub const DARK_PALETTE: StudioPalette = StudioPalette {
-    bg_chrome: Color32::from_rgb(14, 14, 14),
-    bg_menu: Color32::from_rgb(22, 22, 22),
-    bg_base: Color32::from_rgb(18, 18, 18),
-    bg_canvas: Color32::from_rgb(15, 15, 15),
-    bg_surface: Color32::from_rgb(26, 26, 26),
-    bg_card: Color32::from_rgb(33, 33, 33),
-    bg_elevated: Color32::from_rgb(42, 42, 42),
-    bg_track: Color32::from_rgb(58, 58, 58),
-    bg_hover: Color32::from_rgb(72, 72, 72),
-    bg_active: Color32::from_rgb(92, 92, 92),
-    border_subtle: Color32::from_rgb(48, 48, 48),
-    border_strong: Color32::from_rgb(86, 86, 86),
-    accent: Color32::from_rgb(224, 224, 224),
-    accent_primary: Color32::from_rgb(236, 236, 236),
-    text_on_primary: Color32::from_rgb(16, 16, 16),
-    selection_fill: Color32::from_rgb(120, 120, 120),
+    bg_chrome: Color32::from_rgb(13, 13, 13),
+    bg_menu: Color32::from_rgb(19, 19, 19),
+    bg_base: Color32::from_rgb(16, 16, 16),
+    bg_canvas: Color32::from_rgb(14, 14, 14),
+    bg_surface: Color32::from_rgb(22, 22, 22),
+    bg_card: Color32::from_rgb(27, 27, 27),
+    bg_elevated: Color32::from_rgb(34, 34, 34),
+    bg_track: Color32::from_rgb(48, 48, 48),
+    bg_hover: Color32::from_rgb(54, 54, 54),
+    bg_active: Color32::from_rgb(72, 72, 72),
+    border_subtle: Color32::from_rgb(40, 40, 40),
+    border_strong: Color32::from_rgb(70, 70, 70),
+    accent: Color32::from_rgb(228, 228, 228),
+    accent_primary: Color32::from_rgb(238, 238, 238),
+    text_on_primary: Color32::from_rgb(14, 14, 14),
+    selection_fill: Color32::from_rgb(108, 108, 108),
     accent_fill: Color32::from_rgba_premultiplied(28, 28, 28, 28),
-    grid_line: Color32::from_rgb(30, 30, 30),
-    text_primary: Color32::from_rgb(235, 235, 235),
-    text_muted: Color32::from_rgb(150, 150, 150),
+    grid_line: Color32::from_rgb(28, 28, 28),
+    text_primary: Color32::from_rgb(237, 237, 237),
+    text_muted: Color32::from_rgb(146, 146, 146),
     danger_hover: Color32::from_rgb(196, 43, 28),
 };
 
 pub const LIGHT_PALETTE: StudioPalette = StudioPalette {
-    bg_chrome: Color32::from_rgb(228, 228, 228),
-    bg_menu: Color32::from_rgb(238, 238, 238),
-    bg_base: Color32::from_rgb(232, 232, 232),
-    bg_canvas: Color32::from_rgb(240, 240, 240),
-    bg_surface: Color32::from_rgb(247, 247, 247),
+    bg_chrome: Color32::from_rgb(235, 235, 235),
+    bg_menu: Color32::from_rgb(243, 243, 243),
+    bg_base: Color32::from_rgb(238, 238, 238),
+    bg_canvas: Color32::from_rgb(244, 244, 244),
+    bg_surface: Color32::from_rgb(250, 250, 250),
     bg_card: Color32::from_rgb(255, 255, 255),
-    bg_elevated: Color32::from_rgb(239, 239, 239),
-    bg_track: Color32::from_rgb(206, 206, 206),
-    bg_hover: Color32::from_rgb(218, 218, 218),
-    bg_active: Color32::from_rgb(194, 194, 194),
-    border_subtle: Color32::from_rgb(210, 210, 210),
-    border_strong: Color32::from_rgb(142, 142, 142),
-    accent: Color32::from_rgb(38, 38, 38),
-    accent_primary: Color32::from_rgb(28, 28, 28),
+    bg_elevated: Color32::from_rgb(242, 242, 242),
+    bg_track: Color32::from_rgb(212, 212, 212),
+    bg_hover: Color32::from_rgb(226, 226, 226),
+    bg_active: Color32::from_rgb(204, 204, 204),
+    border_subtle: Color32::from_rgb(218, 218, 218),
+    border_strong: Color32::from_rgb(162, 162, 162),
+    accent: Color32::from_rgb(36, 36, 36),
+    accent_primary: Color32::from_rgb(24, 24, 24),
     text_on_primary: Color32::from_rgb(255, 255, 255),
     selection_fill: Color32::from_rgb(90, 90, 90),
     accent_fill: Color32::from_rgba_premultiplied(0, 0, 0, 22),
-    grid_line: Color32::from_rgb(220, 220, 220),
-    text_primary: Color32::from_rgb(24, 24, 24),
-    text_muted: Color32::from_rgb(104, 104, 104),
+    grid_line: Color32::from_rgb(224, 224, 224),
+    text_primary: Color32::from_rgb(22, 22, 22),
+    text_muted: Color32::from_rgb(106, 106, 106),
     danger_hover: Color32::from_rgb(196, 43, 28),
 };
 
@@ -205,7 +205,24 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
 
     visuals.window_stroke = Stroke::new(1.0, p.border_subtle);
     visuals.window_corner_radius = CornerRadius::same(8);
-    visuals.menu_corner_radius = CornerRadius::same(8);
+    visuals.menu_corner_radius = CornerRadius::same(7);
+    let (popup_alpha, win_alpha) = if mode == ThemeMode::Dark {
+        (95, 130)
+    } else {
+        (26, 36)
+    };
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
+        color: Color32::from_black_alpha(popup_alpha),
+    };
+    visuals.window_shadow = egui::epaint::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_black_alpha(win_alpha),
+    };
 
     let cr = CornerRadius::same(5);
     visuals.widgets.noninteractive.bg_fill = p.bg_surface;
@@ -247,8 +264,28 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
 
     ctx.style_mut_of(egui_theme, |style| {
         style.interaction.selectable_labels = false;
-        style.spacing.item_spacing = Vec2::new(8.0, 7.0);
-        style.spacing.button_padding = Vec2::new(10.0, 5.0);
+        style.text_styles.insert(
+            egui::TextStyle::Heading,
+            crate::ui::icons::semibold_font_id(14.0),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Body,
+            egui::FontId::proportional(11.5),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Button,
+            egui::FontId::proportional(11.5),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Monospace,
+            egui::FontId::monospace(10.5),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Small,
+            egui::FontId::proportional(10.0),
+        );
+        style.spacing.item_spacing = Vec2::new(7.0, 6.0);
+        style.spacing.button_padding = Vec2::new(9.0, 4.5);
         style.spacing.window_margin = Margin::same(12);
         style.spacing.menu_margin = Margin::same(6);
         style.spacing.interact_size.y = 24.0;
@@ -269,19 +306,19 @@ pub fn dock_style(egui_style: &egui::Style, mode: ThemeMode) -> egui_dock::Style
     style.main_surface_border_stroke = Stroke::NONE;
     style.main_surface_border_rounding = CornerRadius::ZERO;
 
-    style.separator.width = 1.5;
+    style.separator.width = 1.0;
     style.separator.extra_interact_width = 4.0;
     style.separator.color_idle = p.border_subtle;
     style.separator.color_hovered = p.accent;
     style.separator.color_dragged = p.accent;
 
-    style.tab_bar.bg_fill = p.bg_base;
-    style.tab_bar.height = 31.0;
-    style.tab_bar.inner_margin = Margin::symmetric(10, 0);
+    style.tab_bar.bg_fill = p.bg_chrome;
+    style.tab_bar.height = 30.0;
+    style.tab_bar.inner_margin = Margin::symmetric(6, 0);
     style.tab_bar.hline_color = p.border_subtle;
     style.tab_bar.corner_radius = CornerRadius::ZERO;
 
-    style.tab.spacing = 6.0;
+    style.tab.spacing = 2.0;
     style.tab.hline_below_active_tab_name = false;
     style.tab.tab_body.bg_fill = p.bg_surface;
     style.tab.tab_body.stroke = Stroke::NONE;
@@ -305,12 +342,12 @@ pub fn dock_style(egui_style: &egui::Style, mode: ThemeMode) -> egui_dock::Style
     style.tab.hovered.corner_radius = tab_cr;
 
     style.tab.active.bg_fill = p.bg_surface;
-    style.tab.active.outline_color = Color32::TRANSPARENT;
+    style.tab.active.outline_color = p.border_subtle;
     style.tab.active.text_color = p.text_primary;
     style.tab.active.corner_radius = tab_cr;
 
     style.tab.focused = style.tab.active.clone();
-    style.tab.focused.outline_color = Color32::TRANSPARENT;
+    style.tab.focused.outline_color = p.border_subtle;
     style.tab.active_with_kb_focus = style.tab.focused.clone();
     style.tab.focused_with_kb_focus = style.tab.focused.clone();
     style.tab.inactive_with_kb_focus = style.tab.inactive.clone();
@@ -401,7 +438,11 @@ pub fn section_card<R>(
     ui.vertical(|ui| {
         ui.set_width(ui.available_width());
         if !title.is_empty() {
-            ui.label(egui::RichText::new(title).strong().size(10.5).color(p.text_muted));
+            ui.label(
+                egui::RichText::new(title)
+                    .font(crate::ui::icons::semibold_font_id(10.0))
+                    .color(p.text_muted),
+            );
             ui.add_space(6.0);
         }
         add_contents(ui)
@@ -417,7 +458,7 @@ pub fn pill_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Respon
         (p.bg_elevated, Stroke::new(1.0, p.border_subtle), p.text_primary)
     };
     ui.add(
-        egui::Button::new(egui::RichText::new(label).size(12.0).color(text_col))
+        egui::Button::new(egui::RichText::new(label).size(11.5).color(text_col))
             .fill(fill)
             .stroke(stroke)
             .corner_radius(CornerRadius::same(14)),
@@ -427,9 +468,13 @@ pub fn pill_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Respon
 pub fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let p = palette_for_ui(ui);
     ui.add(
-        egui::Button::new(egui::RichText::new(label).strong().color(p.text_on_primary))
-            .fill(p.accent_primary)
-            .stroke(Stroke::new(1.0, p.border_strong))
-            .corner_radius(CornerRadius::same(6)),
+        egui::Button::new(
+            egui::RichText::new(label)
+                .font(crate::ui::icons::semibold_font_id(11.5))
+                .color(p.text_on_primary),
+        )
+        .fill(p.accent_primary)
+        .stroke(Stroke::new(1.0, p.border_strong))
+        .corner_radius(CornerRadius::same(6)),
     )
 }

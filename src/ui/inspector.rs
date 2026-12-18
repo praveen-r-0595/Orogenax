@@ -15,6 +15,7 @@ pub struct Preview2D {
     pub max_m: f32,
     pub mem_bytes: u64,
     pub slope_hist: [f32; 16],
+    pub elev_hist: [f32; 64],
     pub source_label: String,
     pub last_hash: u64,
 }
@@ -29,6 +30,7 @@ impl Default for Preview2D {
             max_m: 512.0,
             mem_bytes: 0,
             slope_hist: [0.0; 16],
+            elev_hist: [0.0; 64],
             source_label: "None".to_string(),
             last_hash: 0,
         }
@@ -55,6 +57,28 @@ pub fn show_inspector_pane(
     portal_names: &[(String, SocketType)],
     scatter_count: Option<usize>,
     preview: Option<&Preview2D>,
+) -> InspectorOutput {
+    show_inspector_pane_with_footer(
+        ui,
+        selected,
+        node,
+        portal_names,
+        scatter_count,
+        preview,
+        preview.map(|p| &p.elev_hist),
+        |_| {},
+    )
+}
+
+pub fn show_inspector_pane_with_footer(
+    ui: &mut egui::Ui,
+    selected: Option<NodeId>,
+    node: Option<&mut TerrainNode>,
+    portal_names: &[(String, SocketType)],
+    scatter_count: Option<usize>,
+    preview: Option<&Preview2D>,
+    elev_hist: Option<&[f32; 64]>,
+    add_footer: impl FnOnce(&mut egui::Ui),
 ) -> InspectorOutput {
     icons::ensure_icon_fonts(ui.ctx());
     let mut out = InspectorOutput {
@@ -85,7 +109,7 @@ pub fn show_inspector_pane(
             .on_hover_text(cat.label());
         ui.label(
             egui::RichText::new(node.title())
-                .font(icons::semibold_font_id(14.5))
+                .font(icons::semibold_font_id(14.0))
                 .color(p.text_primary),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -113,7 +137,36 @@ pub fn show_inspector_pane(
         .show(ui, |ui| {
             let (changed, action) = theme::section_card(ui, "PARAMETERS", |ui| {
                 ui.spacing_mut().item_spacing.y = 7.0;
-                let mut changed = draw_schema_params(ui, node);
+                let mut changed = false;
+                if let TerrainNode::ModifierOp { modifier, .. } = node {
+                    let body_id = ui.make_persistent_id(("standalone-mod-body", node_id));
+                    changed |= crate::ui::modifiers_ui::draw_modifier_body(
+                        ui, body_id, modifier, elev_hist,
+                    );
+                    let def_mod = modifier.default_like();
+                    if modifier.has_params() && *modifier != def_mod {
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if icons::icon_text_button(
+                                    ui,
+                                    Icon::RotateCcw,
+                                    "Reset",
+                                    false,
+                                    "Reset Modifier Parameters",
+                                )
+                                .clicked()
+                                {
+                                    *modifier = def_mod;
+                                    changed = true;
+                                }
+                            });
+                        });
+                    }
+                    if modifier.has_params() {
+                        ui.add_space(4.0);
+                    }
+                }
+                changed |= draw_schema_params(ui, node);
                 let (extra_changed, action) =
                     draw_node_extras(ui, node_id, node, portal_names, scatter_count);
                 changed |= extra_changed;
@@ -129,6 +182,8 @@ pub fn show_inspector_pane(
                 ui.add_space(10.0);
                 show_preview_block(ui, p);
             }
+            ui.add_space(12.0);
+            add_footer(ui);
         });
 
     out
@@ -161,7 +216,11 @@ pub fn show_preview_pane(ui: &mut egui::Ui, preview: &Preview2D) {
         .gap(egui::Vec2::new(6.0, 4.0))
         .show(ui, |flex| {
             flex.add_ui(item(), |ui| {
-                ui.strong(&preview.source_label);
+                ui.label(
+                    egui::RichText::new(&preview.source_label)
+                        .font(icons::semibold_font_id(11.5))
+                        .color(p.text_primary),
+                );
             });
             flex.add_ui(item().grow(1.0), |_| {});
             flex.add_ui(item(), |ui| {
@@ -246,7 +305,7 @@ fn format_studio_float(v: f32, span: f32, unit: &str) -> String {
     }
 }
 
-fn param_row_layout<R>(
+pub(crate) fn param_row_layout<R>(
     ui: &mut egui::Ui,
     label: &str,
     tooltip: &str,
@@ -259,12 +318,13 @@ fn param_row_layout<R>(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let (lrect, lresp) = ui.allocate_exact_size(egui::vec2(label_w, 24.0), egui::Sense::hover());
+        let lbl_g = ((p.text_primary.r() as u16 * 2 + p.text_muted.r() as u16 * 3) / 5) as u8;
         ui.painter_at(lrect).text(
             egui::pos2(lrect.left(), lrect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
             egui::FontId::proportional(11.5),
-            p.text_muted,
+            egui::Color32::from_gray(lbl_g),
         );
         if !tooltip.is_empty() {
             lresp.on_hover_text(tooltip);
@@ -274,7 +334,7 @@ fn param_row_layout<R>(
     .inner
 }
 
-fn studio_float_slider(
+pub(crate) fn studio_float_slider(
     ui: &mut egui::Ui,
     id_salt: &str,
     label: &str,
@@ -334,17 +394,35 @@ fn studio_float_slider(
             egui::StrokeKind::Inside,
         );
         if frac > 0.002 {
+            let fill_w = ((rect.width() - 2.0) * frac).max(2.0);
             let fill_rect = egui::Rect::from_min_size(
                 rect.min + egui::vec2(1.0, 1.0),
-                egui::vec2(((rect.width() - 2.0) * frac).max(2.0), rect.height() - 2.0),
+                egui::vec2(fill_w, rect.height() - 2.0),
             );
-            painter.rect_filled(fill_rect, 3.0, if active { p.bg_active } else { p.bg_track });
+            let fill_col = if active {
+                p.bg_active.gamma_multiply(0.75)
+            } else {
+                p.bg_track.gamma_multiply(0.7)
+            };
+            painter.rect_filled(fill_rect, 3.0, fill_col);
+            if frac > 0.005 {
+                let edge_x = (fill_rect.right() - 2.0).max(fill_rect.left());
+                let edge_rect = egui::Rect::from_min_max(
+                    egui::pos2(edge_x, rect.top() + 3.0),
+                    egui::pos2(edge_x + 2.0, rect.bottom() - 3.0),
+                );
+                painter.rect_filled(
+                    edge_rect,
+                    1.0,
+                    if active { p.accent } else { p.text_muted },
+                );
+            }
         }
         painter.text(
             egui::pos2(rect.right() - 9.0, rect.center().y),
             egui::Align2::RIGHT_CENTER,
             format_studio_float(*value, span, unit),
-            egui::FontId::proportional(11.0),
+            egui::FontId::proportional(11.5),
             p.text_primary,
         );
 
@@ -364,7 +442,7 @@ fn studio_float_slider(
     changed
 }
 
-fn studio_int_slider(
+pub(crate) fn studio_int_slider(
     ui: &mut egui::Ui,
     id_salt: &str,
     label: &str,
@@ -397,11 +475,29 @@ fn studio_int_slider(
             egui::StrokeKind::Inside,
         );
         if frac > 0.002 {
+            let fill_w = ((rect.width() - 2.0) * frac).max(2.0);
             let fill_rect = egui::Rect::from_min_size(
                 rect.min + egui::vec2(1.0, 1.0),
-                egui::vec2(((rect.width() - 2.0) * frac).max(2.0), rect.height() - 2.0),
+                egui::vec2(fill_w, rect.height() - 2.0),
             );
-            painter.rect_filled(fill_rect, 3.0, if active { p.bg_active } else { p.bg_track });
+            let fill_col = if active {
+                p.bg_active.gamma_multiply(0.75)
+            } else {
+                p.bg_track.gamma_multiply(0.7)
+            };
+            painter.rect_filled(fill_rect, 3.0, fill_col);
+            if frac > 0.005 {
+                let edge_x = (fill_rect.right() - 2.0).max(fill_rect.left());
+                let edge_rect = egui::Rect::from_min_max(
+                    egui::pos2(edge_x, rect.top() + 3.0),
+                    egui::pos2(edge_x + 2.0, rect.bottom() - 3.0),
+                );
+                painter.rect_filled(
+                    edge_rect,
+                    1.0,
+                    if active { p.accent } else { p.text_muted },
+                );
+            }
         }
         let txt = if unit.is_empty() {
             format!("{value}")
@@ -412,7 +508,7 @@ fn studio_int_slider(
             egui::pos2(rect.right() - 9.0, rect.center().y),
             egui::Align2::RIGHT_CENTER,
             txt,
-            egui::FontId::proportional(11.0),
+            egui::FontId::proportional(11.5),
             p.text_primary,
         );
 
@@ -608,7 +704,12 @@ fn draw_single_param(
         }
         (ParamKind::ColorRamp, ParamValue::ColorStops(mut stops)) => {
             let mut c = false;
-            ui.strong("Biome Presets");
+            let p = theme::palette_for_ui(ui);
+            ui.label(
+                egui::RichText::new("BIOME PRESETS")
+                    .font(icons::semibold_font_id(10.0))
+                    .color(p.text_muted),
+            );
             ui.horizontal_wrapped(|ui| {
                 for preset in BiomePreset::all() {
                     if ui.button(preset.label()).clicked() {
@@ -619,7 +720,11 @@ fn draw_single_param(
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.strong(desc.label);
+                ui.label(
+                    egui::RichText::new(desc.label)
+                        .font(icons::semibold_font_id(11.5))
+                        .color(p.text_primary),
+                );
                 if stops.len() < 8
                     && icons::small_icon_button(ui, Icon::Plus, false, "Add Color Stop").clicked()
                 {
@@ -661,7 +766,12 @@ fn draw_single_param(
             let mut c = false;
             ui.separator();
             ui.horizontal(|ui| {
-                ui.strong(format!("{} ({})", desc.label, points.len()));
+                let p = theme::palette_for_ui(ui);
+                ui.label(
+                    egui::RichText::new(format!("{} ({})", desc.label, points.len()))
+                        .font(icons::semibold_font_id(11.5))
+                        .color(p.text_primary),
+                );
                 if icons::small_icon_button(ui, Icon::Plus, false, "Add Curve Point").clicked() {
                     let next = points
                         .last()

@@ -3,6 +3,8 @@ use std::hash::{Hash, Hasher};
 use eframe::egui::Color32;
 use serde::{Deserialize, Serialize};
 
+use crate::graph::modifiers::InlineModifier;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SocketType {
     Heightfield,
@@ -287,6 +289,10 @@ fn default_spline_floodplain() -> f32 {
 
 fn default_spline_shoulder_noise() -> f32 {
     0.25
+}
+
+fn default_modifier_mix() -> f32 {
+    1.0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -727,6 +733,11 @@ pub enum TerrainNode {
         #[serde(default)]
         filter: ResampleFilter,
     },
+    ModifierOp {
+        modifier: InlineModifier,
+        #[serde(default = "default_modifier_mix")]
+        mix: f32,
+    },
 
     // Erosion Simulations (3)
     HydraulicErosion {
@@ -1084,6 +1095,7 @@ impl TerrainNode {
             Self::Clamp { .. } => "Clamp",
             Self::Blur { .. } => "Blur",
             Self::Transform { .. } => "Transform",
+            Self::ModifierOp { modifier, .. } => modifier.label(),
             Self::HydraulicErosion { .. } => "HydraulicErosion",
             Self::DropletErosion { .. } => "DropletErosion",
             Self::ThermalErosion { .. } => "ThermalErosion",
@@ -1161,6 +1173,7 @@ impl TerrainNode {
             | Self::Stamp { .. }
             | Self::Spline { .. }
             | Self::PoiZone { .. }
+            | Self::ModifierOp { .. }
             | Self::HoleMask { .. } => NodeCategory::Modifier,
             Self::HydraulicErosion { .. }
             | Self::DropletErosion { .. }
@@ -1230,7 +1243,7 @@ impl TerrainNode {
                 p("WarpField", SocketType::Heightfield, true),
                 p("Mask", SocketType::Mask, true),
             ],
-            Self::Terrace { .. } => vec![
+            Self::Terrace { .. } | Self::ModifierOp { .. } => vec![
                 p("In", SocketType::Heightfield, false),
                 p("Mask", SocketType::Mask, true),
             ],
@@ -1378,6 +1391,7 @@ impl TerrainNode {
             | Self::Clamp { .. }
             | Self::Blur { .. }
             | Self::Transform { .. }
+            | Self::ModifierOp { .. }
             | Self::Sculpt { .. } => vec![p("Height", SocketType::Heightfield, false)],
             Self::Stamp { .. } => vec![
                 p("Height", SocketType::Heightfield, false),
@@ -1723,6 +1737,10 @@ impl TerrainNode {
                 crop_max[0].to_bits().hash(state);
                 crop_max[1].to_bits().hash(state);
                 filter.hash(state);
+            }
+            Self::ModifierOp { modifier, mix } => {
+                modifier.hash_into(state);
+                mix.to_bits().hash(state);
             }
             Self::HydraulicErosion {
                 iterations,
@@ -2443,6 +2461,10 @@ impl TerrainNode {
         }
     }
 
+    pub fn default_modifier_op(modifier: InlineModifier) -> Self {
+        Self::ModifierOp { modifier, mix: 1.0 }
+    }
+
     pub fn default_droplet_erosion() -> Self {
         Self::DropletErosion {
             droplets: 30_000,
@@ -2873,10 +2895,27 @@ impl TerrainNode {
             NodeCatalogEntry { name: "Combine", shortcode: "c", category: NodeCategory::Modifier, make: Self::default_combine },
             NodeCatalogEntry { name: "MultiSwitch", shortcode: "ms", category: NodeCategory::Modifier, make: Self::default_multi_switch },
             NodeCatalogEntry { name: "Warp", shortcode: "w", category: NodeCategory::Modifier, make: Self::default_warp },
+            NodeCatalogEntry { name: "Levels", shortcode: "lvl", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Levels { in_min: 0.0, in_max: 1.0, gamma: 1.0, out_min: 0.0, out_max: 1.0 }) },
+            NodeCatalogEntry { name: "Spline Curve", shortcode: "cur", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::SplineCurve { points: vec![[0.0, 0.0], [0.32, 0.22], [0.68, 0.78], [1.0, 1.0]] }) },
+            NodeCatalogEntry { name: "Equalize", shortcode: "eq", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Equalize { strength: 0.75 }) },
+            NodeCatalogEntry { name: "Contrast", shortcode: "con", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Contrast { contrast: 1.35, pivot: 0.5 }) },
+            NodeCatalogEntry { name: "Bias / Gain", shortcode: "bg", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::BiasGain { bias: 0.5, gain: 0.5 }) },
+            NodeCatalogEntry { name: "Curve Gamma", shortcode: "gam", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Curve { gamma: 1.25, strength: 1.0 }) },
+            NodeCatalogEntry { name: "Auto-Level", shortcode: "al", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::AutoLevel) },
+            NodeCatalogEntry { name: "Invert", shortcode: "inv", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Invert) },
+            NodeCatalogEntry { name: "Scale / Offset", shortcode: "so", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::HeightScale { scale: 1.0, offset: 0.0 }) },
+            NodeCatalogEntry { name: "Fold", shortcode: "fld", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Fold { threshold: 0.65, strength: 1.0 }) },
+            NodeCatalogEntry { name: "Inflate / Pinch", shortcode: "inf", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Inflate { strength: 0.5, radius: 2 }) },
+            NodeCatalogEntry { name: "Abs / Ridge", shortcode: "abs", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Abs { pivot: 0.5, invert: true }) },
+            NodeCatalogEntry { name: "Quantize", shortcode: "qnt", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Quantize { levels: 12, blend: 1.0 }) },
             NodeCatalogEntry { name: "EdgeFalloff", shortcode: "ef", category: NodeCategory::Modifier, make: Self::default_edge_falloff },
             NodeCatalogEntry { name: "Terrace", shortcode: "tr", category: NodeCategory::Modifier, make: Self::default_terrace },
             NodeCatalogEntry { name: "Clamp", shortcode: "cl", category: NodeCategory::Modifier, make: Self::default_clamp },
             NodeCatalogEntry { name: "Blur", shortcode: "b", category: NodeCategory::Modifier, make: Self::default_blur },
+            NodeCatalogEntry { name: "Sharpen", shortcode: "sh", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Sharpen { strength: 0.8 }) },
+            NodeCatalogEntry { name: "Micro Detail", shortcode: "md", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::MicroDetail { amplitude: 0.04, frequency: 24.0, seed: 42 }) },
+            NodeCatalogEntry { name: "Drop to Floor", shortcode: "df", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::DropToFloor) },
+            NodeCatalogEntry { name: "Flip", shortcode: "flp", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Flip { flip_x: true, flip_y: false }) },
             NodeCatalogEntry { name: "Transform", shortcode: "xf", category: NodeCategory::Modifier, make: Self::default_transform },
             NodeCatalogEntry { name: "Sculpt", shortcode: "sc", category: NodeCategory::Modifier, make: Self::default_sculpt },
             NodeCatalogEntry { name: "Stamp", shortcode: "st", category: NodeCategory::Modifier, make: Self::default_stamp },
