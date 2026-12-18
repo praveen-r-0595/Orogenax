@@ -54,6 +54,7 @@ struct ComputeJob {
 pub struct AsyncComputeScheduler {
     engine: Arc<Mutex<GpuEngine>>,
     latest_gen: Arc<AtomicU64>,
+    completed_gen: Arc<AtomicU64>,
     active_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     job_tx: mpsc::Sender<ComputeJob>,
     progress_rx: mpsc::Receiver<EvalProgress>,
@@ -64,6 +65,7 @@ pub struct AsyncComputeScheduler {
 impl AsyncComputeScheduler {
     pub fn new(engine: Arc<Mutex<GpuEngine>>) -> Self {
         let latest_gen = Arc::new(AtomicU64::new(0));
+        let completed_gen = Arc::new(AtomicU64::new(0));
         let active_cancel = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
         let busy = Arc::new(AtomicBool::new(false));
         let (job_tx, job_rx) = mpsc::channel::<ComputeJob>();
@@ -72,11 +74,14 @@ impl AsyncComputeScheduler {
 
         let worker_engine = engine.clone();
         let worker_latest = latest_gen.clone();
+        let worker_completed = completed_gen.clone();
         let worker_busy = busy.clone();
 
         thread::Builder::new()
             .name("orogenax-compute".to_string())
             .spawn(move || {
+                let mut thumb_cache: HashMap<(usize, NodeId), (u64, u32, Vec<u8>)> =
+                    HashMap::new();
                 while let Ok(mut job) = job_rx.recv() {
                     while let Ok(newer) = job_rx.try_recv() {
                         job = newer;
@@ -103,6 +108,9 @@ impl AsyncComputeScheduler {
                     if job.cancel.load(Ordering::Relaxed)
                         || worker_latest.load(Ordering::Acquire) != job.generation
                     {
+                        if job.cancel.load(Ordering::Relaxed) {
+                            worker_completed.fetch_max(job.generation, Ordering::Release);
+                        }
                         continue;
                     }
 
@@ -156,11 +164,19 @@ impl AsyncComputeScheduler {
                             if let Some(ctx) = &rctx {
                                 ctx.request_repaint();
                             }
-                            build_job_result(&eng, &job.doc, job.generation, job.profile, eval)
+                            build_job_result(
+                                &eng,
+                                &job.doc,
+                                job.generation,
+                                job.profile,
+                                eval,
+                                &mut thumb_cache,
+                            )
                         })
                     };
 
                     worker_busy.store(false, Ordering::Release);
+                    worker_completed.fetch_max(job.generation, Ordering::Release);
 
                     if let Some(res) = eval_out {
                         if !job.cancel.load(Ordering::Relaxed) {
@@ -179,6 +195,7 @@ impl AsyncComputeScheduler {
         Self {
             engine,
             latest_gen,
+            completed_gen,
             active_cancel,
             job_tx,
             progress_rx,
@@ -193,12 +210,15 @@ impl AsyncComputeScheduler {
 
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Acquire)
+            || self.latest_gen.load(Ordering::Acquire) > self.completed_gen.load(Ordering::Acquire)
     }
 
     pub fn cancel_active(&self) {
         if let Ok(guard) = self.active_cancel.lock() {
             guard.store(true, Ordering::Release);
         }
+        let latest = self.latest_gen.load(Ordering::Acquire);
+        self.completed_gen.fetch_max(latest, Ordering::Release);
     }
 
     pub fn submit(
@@ -269,7 +289,9 @@ impl AsyncComputeScheduler {
         let gen_id = self.latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let mut eng = self.engine.lock().expect("GpuEngine mutex poisoned");
         let eval = eng.evaluate(doc, resolution);
-        build_job_result(&eng, doc, gen_id, EvalProfile::Preview, eval)
+        self.completed_gen.fetch_max(gen_id, Ordering::Release);
+        let mut empty_thumbs = HashMap::new();
+        build_job_result(&eng, doc, gen_id, EvalProfile::Preview, eval, &mut empty_thumbs)
     }
 }
 
@@ -279,6 +301,7 @@ fn build_job_result(
     generation: u64,
     profile: EvalProfile,
     eval: EvalResult,
+    thumb_cache: &mut HashMap<(usize, NodeId), (u64, u32, Vec<u8>)>,
 ) -> ComputeJobResult {
     let (insp_h, insp_c, insp_m, source_label) = eng.resolve_inspected_fields(doc);
     let compare_h = eng.resolve_compare_height(doc);
@@ -463,6 +486,14 @@ fn build_job_result(
             if w == 0 {
                 continue;
             }
+            if let Some((out_hash, out_res)) = eng.get_cached_output_hash_in_sheet(sheet, nid, 0) {
+                if let Some((cached_hash, cached_res, cached_rgba)) = thumb_cache.get(&(sheet, nid)) {
+                    if *cached_hash == out_hash && *cached_res == out_res {
+                        node_thumbs.insert((sheet, nid), cached_rgba.clone());
+                        continue;
+                    }
+                }
+            }
             let mut rgba = vec![0u8; thumb_side * thumb_side * 4];
             match field.format {
                 FieldFormat::ScalarF32 => {
@@ -515,6 +546,9 @@ fn build_job_result(
                         }
                     }
                 }
+            }
+            if let Some((out_hash, out_res)) = eng.get_cached_output_hash_in_sheet(sheet, nid, 0) {
+                thumb_cache.insert((sheet, nid), (out_hash, out_res, rgba.clone()));
             }
             node_thumbs.insert((sheet, nid), rgba);
         }

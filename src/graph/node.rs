@@ -705,6 +705,18 @@ pub enum TerrainNode {
         sharpness: f32,
         uniformity: f32,
     },
+    Stratify {
+        layers: u32,
+        strength: f32,
+        sharpness: f32,
+        tilt_deg: f32,
+        tilt_azimuth: f32,
+        warp_strength: f32,
+        warp_scale: f32,
+        thickness_variation: f32,
+        slope_bias: f32,
+        seed: u32,
+    },
     Clamp {
         min: f32,
         max: f32,
@@ -1121,6 +1133,7 @@ impl TerrainNode {
             Self::Warp { .. } => "Warp",
             Self::EdgeFalloff { .. } => "EdgeFalloff",
             Self::Terrace { .. } => "Terrace",
+            Self::Stratify { .. } => "Stratify",
             Self::Clamp { .. } => "Clamp",
             Self::Blur { .. } => "Blur",
             Self::Transform { .. } => "Transform",
@@ -1198,6 +1211,7 @@ impl TerrainNode {
             | Self::Warp { .. }
             | Self::EdgeFalloff { .. }
             | Self::Terrace { .. }
+            | Self::Stratify { .. }
             | Self::Clamp { .. }
             | Self::Blur { .. }
             | Self::Transform { .. }
@@ -1278,7 +1292,7 @@ impl TerrainNode {
                 p("WarpField", SocketType::Heightfield, true),
                 p("Mask", SocketType::Mask, true),
             ],
-            Self::Terrace { .. } | Self::ModifierOp { .. } => vec![
+            Self::Terrace { .. } | Self::Stratify { .. } | Self::ModifierOp { .. } => vec![
                 p("In", SocketType::Heightfield, false),
                 p("Mask", SocketType::Mask, true),
             ],
@@ -1434,6 +1448,10 @@ impl TerrainNode {
             | Self::Transform { .. }
             | Self::ModifierOp { .. }
             | Self::Sculpt { .. } => vec![p("Height", SocketType::Heightfield, false)],
+            Self::Stratify { .. } => vec![
+                p("Height", SocketType::Heightfield, false),
+                p("Strata", SocketType::Mask, false),
+            ],
             Self::Stamp { .. } => vec![
                 p("Height", SocketType::Heightfield, false),
                 p("Mask", SocketType::Mask, false),
@@ -1752,6 +1770,29 @@ impl TerrainNode {
                 steps.hash(state);
                 sharpness.to_bits().hash(state);
                 uniformity.to_bits().hash(state);
+            }
+            Self::Stratify {
+                layers,
+                strength,
+                sharpness,
+                tilt_deg,
+                tilt_azimuth,
+                warp_strength,
+                warp_scale,
+                thickness_variation,
+                slope_bias,
+                seed,
+            } => {
+                layers.hash(state);
+                strength.to_bits().hash(state);
+                sharpness.to_bits().hash(state);
+                tilt_deg.to_bits().hash(state);
+                tilt_azimuth.to_bits().hash(state);
+                warp_strength.to_bits().hash(state);
+                warp_scale.to_bits().hash(state);
+                thickness_variation.to_bits().hash(state);
+                slope_bias.to_bits().hash(state);
+                seed.hash(state);
             }
             Self::Clamp {
                 min,
@@ -2542,6 +2583,21 @@ impl TerrainNode {
         }
     }
 
+    pub fn default_stratify() -> Self {
+        Self::Stratify {
+            layers: 14,
+            strength: 0.70,
+            sharpness: 0.62,
+            tilt_deg: 12.0,
+            tilt_azimuth: 35.0,
+            warp_strength: 0.35,
+            warp_scale: 3.0,
+            thickness_variation: 0.45,
+            slope_bias: 0.30,
+            seed: 107,
+        }
+    }
+
     pub fn default_clamp() -> Self {
         Self::Clamp {
             min: 0.0,
@@ -3061,6 +3117,7 @@ impl TerrainNode {
             NodeCatalogEntry { name: "Quantize", shortcode: "qnt", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Quantize { levels: 12, blend: 1.0 }) },
             NodeCatalogEntry { name: "EdgeFalloff", shortcode: "ef", category: NodeCategory::Modifier, make: Self::default_edge_falloff },
             NodeCatalogEntry { name: "Terrace", shortcode: "tr", category: NodeCategory::Modifier, make: Self::default_terrace },
+            NodeCatalogEntry { name: "Stratify", shortcode: "str", category: NodeCategory::Modifier, make: Self::default_stratify },
             NodeCatalogEntry { name: "Clamp", shortcode: "cl", category: NodeCategory::Modifier, make: Self::default_clamp },
             NodeCatalogEntry { name: "Blur", shortcode: "b", category: NodeCategory::Modifier, make: Self::default_blur },
             NodeCatalogEntry { name: "Sharpen", shortcode: "sh", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Sharpen { strength: 0.8 }) },

@@ -214,11 +214,13 @@ pub struct GpuEngine {
     cs_warp: wgpu::ComputePipeline,
     cs_edge_falloff: wgpu::ComputePipeline,
     cs_terrace: wgpu::ComputePipeline,
+    cs_stratify: wgpu::ComputePipeline,
     cs_clamp: wgpu::ComputePipeline,
     cs_blur_h: wgpu::ComputePipeline,
     cs_blur_v: wgpu::ComputePipeline,
     cs_transform: wgpu::ComputePipeline,
     cs_mask_utility: wgpu::ComputePipeline,
+    cs_inline_modifier: wgpu::ComputePipeline,
 
     cs_field_downsample: wgpu::ComputePipeline,
     cs_field_upsample_delta: wgpu::ComputePipeline,
@@ -266,8 +268,10 @@ pub struct GpuEngine {
     dummy_out_scalar: HashMap<u32, GpuField>,
     dummy_out_packed: HashMap<u32, GpuField>,
     erosion_scratch: HashMap<u32, ErosionScratch>,
-    cache: HashMap<(u64, NodeId, usize), CachedOutput>,
-    spilled_cache: HashMap<(u64, NodeId, usize), SpilledEntry>,
+    cache: HashMap<(u64, NodeId, usize, u32), CachedOutput>,
+    pre_mod_cache: HashMap<(u64, NodeId, u32), (u64, GpuField)>,
+    spilled_cache: HashMap<(u64, NodeId, usize, u32), SpilledEntry>,
+    last_eval_res: u32,
     lru_tick: u64,
     cache_budget_bytes: u64,
     disk_spill_dir: Option<PathBuf>,
@@ -498,11 +502,13 @@ impl GpuEngine {
             cs_warp: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_warp"),
             cs_edge_falloff: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_edge_falloff"),
             cs_terrace: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_terrace"),
+            cs_stratify: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_stratify"),
             cs_clamp: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_clamp"),
             cs_blur_h: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_blur_h"),
             cs_blur_v: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_blur_v"),
             cs_transform: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_transform"),
             cs_mask_utility: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_mask_utility"),
+            cs_inline_modifier: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_inline_modifier"),
 
             cs_field_downsample: make_pipeline(&device, &mod_ero, &bgl_pyr, "cs_field_downsample"),
             cs_field_upsample_delta: make_pipeline(&device, &mod_ero, &bgl_pyr, "cs_field_upsample_delta"),
@@ -579,7 +585,9 @@ impl GpuEngine {
             dummy_out_packed: HashMap::new(),
             erosion_scratch: HashMap::new(),
             cache: HashMap::new(),
+            pre_mod_cache: HashMap::new(),
             spilled_cache: HashMap::new(),
+            last_eval_res: 0,
             lru_tick: 0,
             cache_budget_bytes: 1024 * 1024 * 1024,
             disk_spill_dir: None,
@@ -879,6 +887,7 @@ impl GpuEngine {
 
     pub fn clear_cache(&mut self) {
         self.cache.clear();
+        self.pre_mod_cache.clear();
         for entry in self.spilled_cache.values() {
             let _ = std::fs::remove_file(&entry.path);
         }
@@ -937,7 +946,7 @@ impl GpuEngine {
 
     fn try_cache_or_spill_hit(
         &mut self,
-        key: (u64, NodeId, usize),
+        key: (u64, NodeId, usize, u32),
         expected_hash: Option<u64>,
         resolution: u32,
         tick: u64,
@@ -983,7 +992,7 @@ impl GpuEngine {
         false
     }
 
-    fn enforce_cache_budget(&mut self, active_keys: &HashSet<(u64, NodeId, usize)>) {
+    fn enforce_cache_budget(&mut self, active_keys: &HashSet<(u64, NodeId, usize, u32)>) {
         while self.cache_bytes() > self.cache_budget_bytes {
             let victim = self
                 .cache
@@ -1072,7 +1081,182 @@ impl GpuEngine {
         node: NodeId,
         output_idx: usize,
     ) -> Option<&GpuField> {
-        self.cache.get(&(sheet as u64, node, output_idx)).map(|c| &c.field)
+        let s = sheet as u64;
+        if self.last_eval_res > 0 {
+            if let Some(c) = self.cache.get(&(s, node, output_idx, self.last_eval_res)) {
+                return Some(&c.field);
+            }
+        }
+        self.cache
+            .iter()
+            .find(|((sc, nid, oi, _), _)| *sc == s && *nid == node && *oi == output_idx)
+            .map(|(_, c)| &c.field)
+    }
+
+    pub fn get_cached_output_hash_in_sheet(
+        &self,
+        sheet: usize,
+        node: NodeId,
+        output_idx: usize,
+    ) -> Option<(u64, u32)> {
+        let s = sheet as u64;
+        if self.last_eval_res > 0 {
+            if let Some(c) = self.cache.get(&(s, node, output_idx, self.last_eval_res)) {
+                return Some((c.hash, c.resolution));
+            }
+        }
+        self.cache
+            .iter()
+            .find(|((sc, nid, oi, _), _)| *sc == s && *nid == node && *oi == output_idx)
+            .map(|(_, c)| (c.hash, c.resolution))
+    }
+
+    /// Returns `true` if the entire modifier stack was executed purely on GPU without CPU readback.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_modifier_stack_gpu(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &GpuField,
+        dst: &GpuField,
+        mask: Option<&GpuField>,
+        mix_val: f32,
+        modifiers: &[InlineModifier],
+        res: u32,
+        dummy_s: &GpuField,
+    ) -> bool {
+        if modifiers.is_empty() {
+            if !Arc::ptr_eq(&src.buffer, &dst.buffer) {
+                encoder.copy_buffer_to_buffer(&src.buffer, 0, &dst.buffer, 0, src.byte_len());
+            }
+            return true;
+        }
+        if modifiers.iter().any(|m| {
+            matches!(
+                m,
+                InlineModifier::AutoLevel | InlineModifier::DropToFloor | InlineModifier::Equalize { .. }
+            )
+        }) {
+            return false;
+        }
+
+        let tmp_a = GpuField::create_storage(&self.device, res, res, FieldFormat::ScalarF32, "mod-tmp-a");
+        let tmp_b = if modifiers.len() > 1
+            || modifiers.iter().any(|m| matches!(m, InlineModifier::Smooth { .. }))
+            || Arc::ptr_eq(&src.buffer, &dst.buffer)
+        {
+            Some(GpuField::create_storage(&self.device, res, res, FieldFormat::ScalarF32, "mod-tmp-b"))
+        } else {
+            None
+        };
+        let mask_buf = mask.unwrap_or(dummy_s);
+        let has_mask_bit = if mask.is_some() { 1u32 } else { 0u32 };
+
+        let mut cur_is_src = true;
+        let mut cur_is_dst = false;
+        let mut cur_is_a = false;
+
+        for (mi, m) in modifiers.iter().enumerate() {
+            let is_last = mi + 1 == modifiers.len();
+            let in_field: &GpuField = if cur_is_src {
+                src
+            } else if cur_is_dst {
+                dst
+            } else if cur_is_a {
+                &tmp_a
+            } else {
+                tmp_b.as_ref().unwrap_or(&tmp_a)
+            };
+            let out_field: &GpuField = if is_last && !Arc::ptr_eq(&in_field.buffer, &dst.buffer) {
+                dst
+            } else if !cur_is_a && !Arc::ptr_eq(&in_field.buffer, &tmp_a.buffer) {
+                &tmp_a
+            } else {
+                tmp_b.as_ref().unwrap_or(dst)
+            };
+
+            if let InlineModifier::Smooth { radius } = m {
+                let mut u = NodeUniforms::default();
+                u.u = [res, 0, 0, 0];
+                u.p0 = [(*radius).clamp(1, 12) as f32, 0.0, 0.0, 0.0];
+                let blur_mid = GpuField::create_storage(&self.device, res, res, FieldFormat::ScalarF32, "mod-blur-mid");
+                self.run_filter(encoder, &self.cs_blur_h, &u, in_field, dummy_s, dummy_s, &blur_mid, res);
+                self.run_filter(encoder, &self.cs_blur_v, &u, &blur_mid, dummy_s, dummy_s, out_field, res);
+            } else {
+                let mut u = NodeUniforms::default();
+                u.p2[3] = mix_val.clamp(0.0, 1.0);
+                let mut lut_field: Option<GpuField> = None;
+
+                let (op, seed, extra_flags, p0, p1) = match m {
+                    InlineModifier::Clamp { min, max } => (0u32, 0u32, 0u32, [*min, *max, 0.0, 0.0], [0.0; 4]),
+                    InlineModifier::Invert => (1u32, 0u32, 0u32, [0.0; 4], [0.0; 4]),
+                    InlineModifier::BiasGain { bias, gain } => (2u32, 0u32, 0u32, [*bias, *gain, 0.0, 0.0], [0.0; 4]),
+                    InlineModifier::Terrace { steps, sharpness } => (3u32, *steps, 0u32, [*sharpness, 0.0, 0.0, 0.0], [0.0; 4]),
+                    InlineModifier::Sharpen { strength } => (4u32, 0u32, 0u32, [*strength, 0.0, 0.0, 0.0], [0.0; 4]),
+                    InlineModifier::Flip { flip_x, flip_y } => (
+                        5u32,
+                        0u32,
+                        (if *flip_x { 2 } else { 0 }) | (if *flip_y { 4 } else { 0 }),
+                        [0.0; 4],
+                        [0.0; 4],
+                    ),
+                    InlineModifier::Curve { gamma, strength } => (6u32, 0u32, 0u32, [*gamma, *strength, 0.0, 0.0], [0.0; 4]),
+                    InlineModifier::Levels {
+                        in_min,
+                        in_max,
+                        gamma,
+                        out_min,
+                        out_max,
+                    } => (7u32, 0u32, 0u32, [*in_min, *in_max, *gamma, *out_min], [*out_max, 0.0, 0.0, 0.0]),
+                    InlineModifier::SplineCurve { points } => {
+                        let mut lut = [0.0f32; 256];
+                        for (i, slot) in lut.iter_mut().enumerate() {
+                            *slot = crate::graph::modifiers::eval_spline_curve(points, i as f32 / 255.0);
+                        }
+                        let lf = GpuField::create_storage(&self.device, 16, 16, FieldFormat::ScalarF32, "mod-spline-lut");
+                        self.queue.write_buffer(&lf.buffer, 0, cast_slice(&lut));
+                        lut_field = Some(lf);
+                        (8u32, 0u32, 0u32, [0.0; 4], [0.0; 4])
+                    }
+                    InlineModifier::Contrast { contrast, pivot } => (9u32, 0u32, 0u32, [*contrast, *pivot, 0.0, 0.0], [0.0; 4]),
+                    InlineModifier::HeightScale { scale, offset } => (10u32, 0u32, 0u32, [*scale, *offset, 0.0, 0.0], [0.0; 4]),
+                    InlineModifier::Fold { threshold, strength } => (11u32, 0u32, 0u32, [*threshold, *strength, 0.0, 0.0], [0.0; 4]),
+                    InlineModifier::Abs { pivot, invert } => (12u32, 0u32, if *invert { 2 } else { 0 }, [*pivot, 0.0, 0.0, 0.0], [0.0; 4]),
+                    InlineModifier::Quantize { levels, blend } => (13u32, *levels, 0u32, [*blend, 0.0, 0.0, 0.0], [0.0; 4]),
+                    InlineModifier::MicroDetail {
+                        amplitude,
+                        frequency,
+                        seed,
+                    } => (14u32, *seed, 0u32, [*amplitude, *frequency, 0.0, 0.0], [0.0; 4]),
+                    InlineModifier::EdgeFalloff { width, power, radial } => (
+                        15u32,
+                        0u32,
+                        if *radial { 2 } else { 0 },
+                        [*width, *power, 0.0, 0.0],
+                        [0.0; 4],
+                    ),
+                    InlineModifier::Inflate { strength, radius } => (16u32, *radius, 0u32, [*strength, 0.0, 0.0, 0.0], [0.0; 4]),
+                    InlineModifier::Smooth { .. }
+                    | InlineModifier::AutoLevel
+                    | InlineModifier::DropToFloor
+                    | InlineModifier::Equalize { .. } => unreachable!(),
+                };
+                u.u = [res, op, seed, has_mask_bit | extra_flags];
+                u.p0 = p0;
+                u.p1 = p1;
+                let in_b = lut_field.as_ref().unwrap_or(dummy_s);
+                self.run_filter(encoder, &self.cs_inline_modifier, &u, in_field, in_b, mask_buf, out_field, res);
+            }
+
+            cur_is_src = false;
+            cur_is_dst = Arc::ptr_eq(&out_field.buffer, &dst.buffer);
+            cur_is_a = Arc::ptr_eq(&out_field.buffer, &tmp_a.buffer);
+        }
+
+        if !cur_is_dst {
+            let final_src = if cur_is_a { &tmp_a } else { tmp_b.as_ref().unwrap_or(&tmp_a) };
+            encoder.copy_buffer_to_buffer(&final_src.buffer, 0, &dst.buffer, 0, dst.byte_len());
+        }
+        true
     }
 
     pub fn get_output_node_fields(&self, doc: &GraphDoc) -> (Option<GpuField>, Option<GpuField>, [Option<GpuField>; 4]) {
@@ -1087,7 +1271,14 @@ impl GpuEngine {
             self.get_cached_output_in_sheet(sheet_idx, upstream.node, upstream.output)
                 .cloned()
         };
-        (get(0), get(1), [get(2), get(3), get(4), get(5)])
+        let out_h = if !doc.node_flags(sheet_idx, out_id).active_modifiers().is_empty() {
+            self.get_cached_output_in_sheet(sheet_idx, out_id, 0)
+                .cloned()
+                .or_else(|| get(0))
+        } else {
+            get(0)
+        };
+        (out_h, get(1), [get(2), get(3), get(4), get(5)])
     }
 
     pub fn get_output_hole_mask(&self, doc: &GraphDoc) -> Option<GpuField> {
@@ -1185,9 +1376,10 @@ impl GpuEngine {
         let world_uniform = doc.world_bounds.uniform_world(resolution, resolution);
         self.lru_tick = self.lru_tick.wrapping_add(1);
         let tick = self.lru_tick;
+        self.last_eval_res = resolution;
 
         let sheet_count = doc.sheet_count() as u64;
-        self.cache.retain(|&(scope, nid, _), _| {
+        self.cache.retain(|&(scope, nid, _, _), _| {
             if scope < sheet_count {
                 doc.snarl_at(scope as usize)
                     .and_then(|s| s.get_node(nid))
@@ -1196,7 +1388,16 @@ impl GpuEngine {
                 true
             }
         });
-        self.spilled_cache.retain(|&(scope, nid, _), _| {
+        self.pre_mod_cache.retain(|&(scope, nid, _), _| {
+            if scope < sheet_count {
+                doc.snarl_at(scope as usize)
+                    .and_then(|s| s.get_node(nid))
+                    .is_some()
+            } else {
+                true
+            }
+        });
+        self.spilled_cache.retain(|&(scope, nid, _, _), _| {
             if scope < sheet_count {
                 doc.snarl_at(scope as usize)
                     .and_then(|s| s.get_node(nid))
@@ -1209,7 +1410,7 @@ impl GpuEngine {
         let mut cache_hits = 0usize;
         let mut nodes_dispatched = 0usize;
         let mut portal_bus: HashMap<String, (u64, GpuField)> = HashMap::new();
-        let mut active_keys: HashSet<(u64, NodeId, usize)> = HashSet::new();
+        let mut active_keys: HashSet<(u64, NodeId, usize, u32)> = HashSet::new();
 
         for (idx, (sheet_idx, node_id)) in order.into_iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
@@ -1233,6 +1434,69 @@ impl GpuEngine {
                 continue;
             };
             if matches!(node, TerrainNode::Output) {
+                let scope = sheet_idx as u64;
+                let flags = doc.node_flags(sheet_idx, node_id);
+                let active_mods = flags.active_modifiers();
+                if !active_mods.is_empty() {
+                    if let Some(up) = upstream_in_snarl(snarl, node_id, 0) {
+                        let up_key = (scope, up.node, up.output, resolution);
+                        if self.try_cache_or_spill_hit(up_key, None, resolution, tick) {
+                            let up_hash = self.cache[&up_key].hash;
+                            let up_field = self.cache[&up_key].field.clone();
+                            active_keys.insert(up_key);
+                            if up_field.format == FieldFormat::ScalarF32 {
+                                let mut mh = DefaultHasher::new();
+                                up_hash.hash(&mut mh);
+                                resolution.hash(&mut mh);
+                                for m in &active_mods {
+                                    m.hash_into(&mut mh);
+                                }
+                                let out_hash = mh.finish();
+                                let out_key = (scope, node_id, 0, resolution);
+                                if self.try_cache_or_spill_hit(out_key, Some(out_hash), resolution, tick) {
+                                    active_keys.insert(out_key);
+                                    cache_hits += 1;
+                                } else {
+                                    let dummy_s = self.dummy_scalar_field(resolution);
+                                    let out_f = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "output-mod");
+                                    let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                        label: Some("output-modifiers"),
+                                    });
+                                    let gpu_ok = self.apply_modifier_stack_gpu(
+                                        &mut enc,
+                                        &up_field,
+                                        &out_f,
+                                        None,
+                                        1.0,
+                                        &active_mods,
+                                        resolution,
+                                        &dummy_s,
+                                    );
+                                    if gpu_ok {
+                                        self.queue.submit(Some(enc.finish()));
+                                    } else {
+                                        let mut vals = read_scalar_field(&self.device, &self.queue, &up_field);
+                                        apply_inline_modifiers(&mut vals, resolution as usize, &active_mods);
+                                        self.queue.write_buffer(&out_f.buffer, 0, cast_slice(&vals));
+                                    }
+                                    self.cache.insert(
+                                        out_key,
+                                        CachedOutput {
+                                            hash: out_hash,
+                                            resolution,
+                                            field: out_f,
+                                            last_used_tick: tick,
+                                            frozen: false,
+                                            heavy: false,
+                                        },
+                                    );
+                                    active_keys.insert(out_key);
+                                    nodes_dispatched += 1;
+                                }
+                            }
+                        }
+                    }
+                }
                 on_progress(EvalProgress {
                     generation,
                     current_node: "Output".to_string(),
@@ -1256,9 +1520,6 @@ impl GpuEngine {
             doc.world_bounds.hash_into(&mut hasher);
             flags.bypassed.hash(&mut hasher);
             let active_mods = flags.active_modifiers();
-            for m in &active_mods {
-                m.hash_into(&mut hasher);
-            }
             node.hash_params(&mut hasher);
             if let TerrainNode::FileInput { path, .. } = &node {
                 file_fingerprint(path).hash(&mut hasher);
@@ -1272,7 +1533,7 @@ impl GpuEngine {
 
             for in_idx in 0..in_count {
                 if let Some(up) = upstream_in_snarl(snarl, node_id, in_idx) {
-                    let up_key = (scope, up.node, up.output);
+                    let up_key = (scope, up.node, up.output, resolution);
                     if self.try_cache_or_spill_hit(up_key, None, resolution, tick) {
                         let cached = &self.cache[&up_key];
                         cached.hash.hash(&mut hasher);
@@ -1300,6 +1561,10 @@ impl GpuEngine {
                 }
             }
 
+            let base_hash = hasher.finish();
+            for m in &active_mods {
+                m.hash_into(&mut hasher);
+            }
             let node_hash = hasher.finish();
             let node_title = node.display_title();
             let base_pct = idx as f32 / total_nodes as f32;
@@ -1331,6 +1596,7 @@ impl GpuEngine {
                 scope,
                 node_id,
                 &node,
+                base_hash,
                 node_hash,
                 flags.bypassed,
                 flags.frozen,
@@ -1360,7 +1626,7 @@ impl GpuEngine {
                 return None;
             }
             for o in 0..node.output_specs().len() {
-                active_keys.insert((scope, node_id, o));
+                active_keys.insert((scope, node_id, o, resolution));
             }
             self.node_cook_ms.insert(
                 (sheet_idx, node_id),
@@ -1456,6 +1722,7 @@ impl GpuEngine {
         scope: u64,
         node_id: NodeId,
         node: &TerrainNode,
+        base_hash: u64,
         node_hash: u64,
         bypassed: bool,
         frozen: bool,
@@ -1503,7 +1770,7 @@ impl GpuEngine {
                     _ => dummy_s.clone(),
                 });
             self.cache.insert(
-                (scope, node_id, 0),
+                (scope, node_id, 0, resolution),
                 CachedOutput {
                     hash: node_hash,
                     resolution,
@@ -1525,7 +1792,7 @@ impl GpuEngine {
                     _ => dummy_s.clone(),
                 });
             self.cache.insert(
-                (scope, node_id, 0),
+                (scope, node_id, 0, resolution),
                 CachedOutput {
                     hash: node_hash,
                     resolution,
@@ -1560,7 +1827,7 @@ impl GpuEngine {
                         dummy_s.clone()
                     };
                     self.cache.insert(
-                        (scope, node_id, o),
+                        (scope, node_id, o, resolution),
                         CachedOutput {
                             hash: node_hash,
                             resolution,
@@ -1578,8 +1845,9 @@ impl GpuEngine {
         // Freeze / Cache-Lock: reuse cached/spilled output at matching resolution regardless of hash
         if frozen
             && out_count > 0
-            && (0..out_count)
-                .all(|o| self.try_cache_or_spill_hit((scope, node_id, o), None, resolution, tick))
+            && (0..out_count).all(|o| {
+                self.try_cache_or_spill_hit((scope, node_id, o, resolution), None, resolution, tick)
+            })
         {
             return (0, 1, false);
         }
@@ -1587,7 +1855,7 @@ impl GpuEngine {
         let all_cached = out_count > 0
             && (0..out_count).all(|o| {
                 self.try_cache_or_spill_hit(
-                    (scope, node_id, o),
+                    (scope, node_id, o, resolution),
                     Some(node_hash),
                     resolution,
                     tick,
@@ -1599,6 +1867,59 @@ impl GpuEngine {
 
         // Report node start immediately before running GPU dispatches or CPU solvers.
         on_sub_progress(0.0);
+
+        // Two-stage pre-modifier fast path: when only inline modifiers changed, skip re-running
+        // the expensive base node (e.g. HydraulicErosion / Mountain) and apply modifiers on GPU!
+        if !modifiers.is_empty() && out_count > 0 {
+            if let Some((saved_base_hash, pre_field)) = self
+                .pre_mod_cache
+                .get(&(scope, node_id, resolution))
+                .cloned()
+            {
+                if saved_base_hash == base_hash && pre_field.format == FieldFormat::ScalarF32 {
+                    let out_f = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "mod-fast-out");
+                    let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("inline-mod-fast"),
+                    });
+                    let gpu_ok = self.apply_modifier_stack_gpu(
+                        &mut enc,
+                        &pre_field,
+                        &out_f,
+                        None,
+                        1.0,
+                        modifiers,
+                        resolution,
+                        &dummy_s,
+                    );
+                    if gpu_ok {
+                        self.queue.submit(Some(enc.finish()));
+                    } else {
+                        let mut vals = read_scalar_field(&self.device, &self.queue, &pre_field);
+                        apply_inline_modifiers(&mut vals, resolution as usize, modifiers);
+                        self.queue.write_buffer(&out_f.buffer, 0, cast_slice(&vals));
+                    }
+                    self.cache.insert(
+                        (scope, node_id, 0, resolution),
+                        CachedOutput {
+                            hash: node_hash,
+                            resolution,
+                            field: out_f,
+                            last_used_tick: tick,
+                            frozen,
+                            heavy,
+                        },
+                    );
+                    // Update hash/tick on secondary outputs if present so downstream sees fresh hash.
+                    for o in 1..out_count {
+                        if let Some(c) = self.cache.get_mut(&(scope, node_id, o, resolution)) {
+                            c.hash = node_hash;
+                            c.last_used_tick = tick;
+                        }
+                    }
+                    return (1, 0, false);
+                }
+            }
+        }
 
         if let TerrainNode::Group { def_json, .. } = node {
             if depth >= 8 {
@@ -1640,7 +1961,7 @@ impl GpuEngine {
 
                 for in_idx in 0..scount {
                     if let Some(up) = upstream_in_snarl(&def.snarl, sub_id, in_idx) {
-                        if let Some(cached) = self.cache.get(&(sub_scope, up.node, up.output)) {
+                        if let Some(cached) = self.cache.get(&(sub_scope, up.node, up.output, resolution)) {
                             cached.hash.hash(&mut sh);
                             s_hashes.push(cached.hash);
                             s_fields.push(Some(cached.field.clone()));
@@ -1672,6 +1993,7 @@ impl GpuEngine {
                     sub_id,
                     &sub_node,
                     sub_hash,
+                    sub_hash,
                     false,
                     false,
                     &[],
@@ -1696,14 +2018,14 @@ impl GpuEngine {
             for (out_idx, bind) in def.outputs.iter().enumerate() {
                 let field = self
                     .cache
-                    .get(&(sub_scope, bind.source_node, bind.source_output))
+                    .get(&(sub_scope, bind.source_node, bind.source_output, resolution))
                     .map(|c| c.field.clone())
                     .unwrap_or_else(|| match bind.socket {
                         SocketType::Color => dummy_c.clone(),
                         _ => dummy_s.clone(),
                     });
                 self.cache.insert(
-                    (scope, node_id, out_idx),
+                    (scope, node_id, out_idx, resolution),
                     CachedOutput {
                         hash: node_hash,
                         resolution,
@@ -1743,7 +2065,7 @@ impl GpuEngine {
                 }
             });
             self.cache.insert(
-                (scope, node_id, 0),
+                (scope, node_id, 0, resolution),
                 CachedOutput {
                     hash: node_hash,
                     resolution,
@@ -2130,6 +2452,36 @@ impl GpuEngine {
                     self.run_filter(&mut encoder, &self.cs_terrace, &uniform, a, &dummy_s, mask, &out, resolution);
                     outputs.push((0, out));
                 }
+                TerrainNode::Stratify {
+                    layers,
+                    strength,
+                    sharpness,
+                    tilt_deg,
+                    tilt_azimuth,
+                    warp_strength,
+                    warp_scale,
+                    thickness_variation,
+                    slope_bias,
+                    seed,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[1].is_some();
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let mask_bit = if has_mask { 1u32 } else { 0u32 };
+                    uniform.u[1] = (*layers).clamp(3, 48);
+                    uniform.u[2] = derive_node_seed_u32(world_seed, 0, 0, *seed);
+                    uniform.u[3] = mask_bit;
+                    uniform.p0 = [*strength, *sharpness, *tilt_deg, *tilt_azimuth];
+                    uniform.p1 = [*warp_strength, *warp_scale, *thickness_variation, *slope_bias];
+                    let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "stratify-height");
+                    self.run_filter(&mut encoder, &self.cs_stratify, &uniform, a, &dummy_s, mask, &out_h, resolution);
+                    let mut mask_uniform = uniform;
+                    mask_uniform.u[3] = mask_bit | 2u32;
+                    let out_m = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "stratify-mask");
+                    self.run_filter(&mut encoder, &self.cs_stratify, &mask_uniform, a, &dummy_s, mask, &out_m, resolution);
+                    outputs.push((0, out_h));
+                    outputs.push((1, out_m));
+                }
                 TerrainNode::Clamp {
                     min,
                     max,
@@ -2170,38 +2522,49 @@ impl GpuEngine {
                     outputs.push((0, out));
                 }
                 TerrainNode::ModifierOp { modifier, mix } => {
-                    on_sub_progress(0.15);
-                    let total = (resolution * resolution) as usize;
-                    let src = input_fields[0]
-                        .as_ref()
-                        .map(|b| read_scalar_field(&self.device, &self.queue, b))
-                        .unwrap_or_else(|| vec![0.0; total]);
-                    let mut out_cpu = src.clone();
-                    on_sub_progress(0.40);
-                    apply_inline_modifiers(&mut out_cpu, resolution as usize, std::slice::from_ref(modifier));
-                    let m_val = mix.clamp(0.0, 1.0);
-                    let mask_cpu = input_fields[1]
-                        .as_ref()
-                        .map(|b| read_scalar_field(&self.device, &self.queue, b));
-                    if let Some(mask) = mask_cpu {
-                        out_cpu
-                            .par_iter_mut()
-                            .enumerate()
-                            .for_each(|(i, dst)| {
-                                let w = m_val * mask[i].clamp(0.0, 1.0);
-                                *dst = src[i] + (*dst - src[i]) * w;
-                            });
-                    } else if m_val < 0.9999 {
-                        out_cpu
-                            .par_iter_mut()
-                            .enumerate()
-                            .for_each(|(i, dst)| {
-                                *dst = src[i] + (*dst - src[i]) * m_val;
-                            });
-                    }
-                    on_sub_progress(0.90);
+                    let in_h = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let mask_f = input_fields[1].as_ref();
                     let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "modifier-op");
-                    self.queue.write_buffer(&out.buffer, 0, cast_slice(&out_cpu));
+                    let gpu_ok = self.apply_modifier_stack_gpu(
+                        &mut encoder,
+                        in_h,
+                        &out,
+                        mask_f,
+                        *mix,
+                        std::slice::from_ref(modifier),
+                        resolution,
+                        &dummy_s,
+                    );
+                    if !gpu_ok {
+                        on_sub_progress(0.25);
+                        let total = (resolution * resolution) as usize;
+                        let src = input_fields[0]
+                            .as_ref()
+                            .map(|b| read_scalar_field(&self.device, &self.queue, b))
+                            .unwrap_or_else(|| vec![0.0; total]);
+                        let mut out_cpu = src.clone();
+                        apply_inline_modifiers(&mut out_cpu, resolution as usize, std::slice::from_ref(modifier));
+                        let m_val = mix.clamp(0.0, 1.0);
+                        let mask_cpu = mask_f.map(|b| read_scalar_field(&self.device, &self.queue, b));
+                        if let Some(mask) = mask_cpu {
+                            out_cpu
+                                .par_iter_mut()
+                                .enumerate()
+                                .for_each(|(i, dst)| {
+                                    let w = m_val * mask[i].clamp(0.0, 1.0);
+                                    *dst = src[i] + (*dst - src[i]) * w;
+                                });
+                        } else if m_val < 0.9999 {
+                            out_cpu
+                                .par_iter_mut()
+                                .enumerate()
+                                .for_each(|(i, dst)| {
+                                    *dst = src[i] + (*dst - src[i]) * m_val;
+                                });
+                        }
+                        on_sub_progress(0.90);
+                        self.queue.write_buffer(&out.buffer, 0, cast_slice(&out_cpu));
+                    }
                     outputs.push((0, out));
                 }
                 TerrainNode::Transform {
@@ -4250,26 +4613,60 @@ impl GpuEngine {
                 | TerrainNode::Output => {}
             }
 
-            self.queue.submit(Some(encoder.finish()));
-
             if !modifiers.is_empty() {
-                if let Some((0, primary)) = outputs.first() {
+                if let Some((0, primary)) = outputs.first().cloned() {
                     if primary.format == FieldFormat::ScalarF32 {
-                        let mut vals = read_scalar_field(&self.device, &self.queue, primary);
-                        let m_len = modifiers.len().max(1) as f32;
-                        for (mi, m) in modifiers.iter().enumerate() {
-                            on_sub_progress(0.55 + 0.35 * (mi as f32 / m_len));
-                            apply_inline_modifiers(&mut vals, resolution as usize, std::slice::from_ref(m));
+                        // Save pre-modifier primary output so tweaking modifiers later is instant!
+                        let pre_copy = GpuField::create_storage(
+                            &self.device,
+                            resolution,
+                            resolution,
+                            FieldFormat::ScalarF32,
+                            "pre-mod-save",
+                        );
+                        encoder.copy_buffer_to_buffer(
+                            &primary.buffer,
+                            0,
+                            &pre_copy.buffer,
+                            0,
+                            primary.byte_len(),
+                        );
+                        let gpu_ok = self.apply_modifier_stack_gpu(
+                            &mut encoder,
+                            &pre_copy,
+                            &primary,
+                            None,
+                            1.0,
+                            modifiers,
+                            resolution,
+                            &dummy_s,
+                        );
+                        self.queue.submit(Some(encoder.finish()));
+                        if !gpu_ok {
+                            let mut vals = read_scalar_field(&self.device, &self.queue, &pre_copy);
+                            let m_len = modifiers.len().max(1) as f32;
+                            for (mi, m) in modifiers.iter().enumerate() {
+                                on_sub_progress(0.55 + 0.35 * (mi as f32 / m_len));
+                                apply_inline_modifiers(&mut vals, resolution as usize, std::slice::from_ref(m));
+                            }
+                            on_sub_progress(0.92);
+                            self.queue.write_buffer(&primary.buffer, 0, cast_slice(&vals));
                         }
-                        on_sub_progress(0.92);
-                        self.queue.write_buffer(&primary.buffer, 0, cast_slice(&vals));
+                        self.pre_mod_cache
+                            .insert((scope, node_id, resolution), (base_hash, pre_copy));
+                    } else {
+                        self.queue.submit(Some(encoder.finish()));
                     }
+                } else {
+                    self.queue.submit(Some(encoder.finish()));
                 }
+            } else {
+                self.queue.submit(Some(encoder.finish()));
             }
 
             for (out_idx, field) in outputs {
                 self.cache.insert(
-                    (scope, node_id, out_idx),
+                    (scope, node_id, out_idx, resolution),
                     CachedOutput {
                         hash: node_hash,
                         resolution,
@@ -4376,7 +4773,7 @@ impl GpuEngine {
         format: FieldFormat,
         label: &str,
     ) -> GpuField {
-        if let Some(existing) = self.cache.get(&(scope, node_id, output_idx)) {
+        if let Some(existing) = self.cache.get(&(scope, node_id, output_idx, res)) {
             if existing.resolution == res
                 && existing.field.format == format
                 && Arc::strong_count(&existing.field.buffer) == 1

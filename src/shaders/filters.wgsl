@@ -434,11 +434,9 @@ fn cs_mask_utility(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 fn mod_schlick_bias(x_in: f32, b_in: f32) -> f32 {
-    let x = clamp(x_in, 0.0, 1.0);
+    let t = clamp(x_in, 0.0, 1.0);
     let b = clamp(b_in, 0.01, 0.99);
-    if (x <= 0.0) { return 0.0; }
-    if (x >= 1.0) { return 1.0; }
-    return pow(x, log(b) / log(0.5));
+    return t / (((1.0 / b) - 2.0) * (1.0 - t) + 1.0);
 }
 
 fn mod_hash2_micro(ix: i32, iy: i32, seed: u32) -> f32 {
@@ -618,4 +616,70 @@ fn cs_inline_modifier(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let mix_w = clamp(uniforms.p2.w, 0.0, 1.0) * select(1.0, clamp(in_mask[idx], 0.0, 1.0), has_mask);
     out_field[idx] = orig + (out_v - orig) * mix_w;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_stratify(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let res = uniforms.u.x;
+    if (gid.x >= res || gid.y >= res) { return; }
+    let idx = gid.y * res + gid.x;
+    let h = in_a[idx];
+    let layers = clamp(uniforms.u.y, 3u, 48u);
+    let seed = uniforms.u.z;
+    let has_mask = (uniforms.u.w & 1u) != 0u;
+    let output_mode = (uniforms.u.w >> 1u) & 1u;
+    let m = select(1.0, clamp(in_mask[idx], 0.0, 1.0), has_mask);
+
+    let strength = clamp(uniforms.p0.x, 0.0, 1.0);
+    let sharpness = clamp(uniforms.p0.y, 0.0, 1.0);
+    let tilt_deg = clamp(uniforms.p0.z, -45.0, 45.0);
+    let tilt_azimuth = uniforms.p0.w;
+    let warp_strength = clamp(uniforms.p1.x, 0.0, 1.0);
+    let warp_scale = max(uniforms.p1.y, 0.25);
+    let thickness_var = clamp(uniforms.p1.z, 0.0, 1.0);
+    let slope_bias = clamp(uniforms.p1.w, 0.0, 1.0);
+
+    let uv = world_uv(gid.xy, uniforms);
+
+    // Tilted geological bedding plane
+    let az = radians(tilt_azimuth);
+    let dir = vec2<f32>(cos(az), sin(az));
+    let dip = tan(radians(tilt_deg)) * 0.35;
+    let tilt_off = dot(uv - vec2<f32>(0.5, 0.5), dir) * dip;
+
+    // Organic geological folding
+    let fold = (fbm2d(uv * warp_scale, 3u, 0.5, 2.0, seed) - 0.5) * 0.32 * warp_strength;
+
+    // Monotonic variable-thickness strata coordinate (never inverts layers)
+    let layers_f = f32(layers);
+    let base_s = (h + tilt_off + fold) * layers_f;
+    let tv = thickness_var * 0.65;
+    let ph1 = f32(hash_u32(seed ^ 0x9e3779b9u) & 0xffffu) * 0.0001;
+    let ph2 = f32(hash_u32(seed ^ 0x85ebca6bu) & 0xffffu) * 0.0001;
+    let s = base_s + tv * (0.28 * sin(base_s * 1.618034 + ph1) + 0.16 * sin(base_s * 2.718282 + ph2));
+    let layer_i = i32(floor(s));
+    let frac = fract(s);
+
+    // Per-layer hardness & cliff-shelf profile
+    let lh = f32(hash_u32(bitcast<u32>(layer_i) ^ (seed * 2654435761u)) & 0x00ffffffu) / f32(0x01000000u);
+    let p = 1.0 + sharpness * (3.2 + 3.0 * lh);
+    let sm = smoothstep(0.0, 1.0, frac);
+    let shaped = mix(frac, pow(sm, p), 0.85);
+    let ds = (shaped - frac) / layers_f;
+
+    if (output_mode == 1u) {
+        let band = clamp(lh * 0.78 + smoothstep(0.62, 0.98, frac) * 0.22, 0.0, 1.0) * m;
+        out_field[idx] = band;
+        return;
+    }
+
+    // Slope-weighted cliff focus using viewport-calibrated gradient
+    let ix = i32(gid.x);
+    let iy = i32(gid.y);
+    let hx = 0.5 * (sample_texel(ix + 1, iy, res) - sample_texel(ix - 1, iy, res));
+    let hy = 0.5 * (sample_texel(ix, iy + 1, res) - sample_texel(ix, iy - 1, res));
+    let grad = length(vec2<f32>(hx, hy)) * 0.325 * f32(res - 1u);
+    let slope_w = mix(1.0, smoothstep(0.06, 0.50, grad), slope_bias);
+    let eff = clamp(strength * m * slope_w, 0.0, 1.0);
+    out_field[idx] = clamp(h + ds * eff, -1.0, 2.0);
 }

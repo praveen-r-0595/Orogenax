@@ -2285,3 +2285,122 @@ fn test_status_bar_progress_bar_determinate_indeterminate_and_cancel_headless() 
     );
 }
 
+#[test]
+fn test_optimize_arrange_and_fit_all_nodes_headless() {
+    use orogenax::graph::ops::{estimate_node_size, optimize_and_arrange_snarl};
+    use orogenax::graph::node::SocketType;
+
+    let mut snarl = egui_snarl::Snarl::new();
+    // Overlapping messy nodes + disconnected island + dangling reroute + redundant reroute chain
+    let m1 = snarl.insert_node(pos2(400.0, 300.0), TerrainNode::default_mountain());
+    let p1 = snarl.insert_node(pos2(410.0, 305.0), TerrainNode::default_perlin());
+    let rr_a = snarl.insert_node(pos2(420.0, 310.0), TerrainNode::Reroute { socket: SocketType::Heightfield });
+    let rr_b = snarl.insert_node(pos2(430.0, 315.0), TerrainNode::Reroute { socket: SocketType::Heightfield });
+    let rr_dangling = snarl.insert_node(pos2(440.0, 320.0), TerrainNode::Reroute { socket: SocketType::Heightfield });
+    let comb = snarl.insert_node(pos2(120.0, 80.0), TerrainNode::default_combine());
+    let out = snarl.insert_node(pos2(50.0, 50.0), TerrainNode::Output);
+    let island = snarl.insert_node(pos2(900.0, -400.0), TerrainNode::default_voronoi());
+
+    snarl.connect(OutPinId { node: m1, output: 0 }, InPinId { node: rr_a, input: 0 });
+    snarl.connect(OutPinId { node: rr_a, output: 0 }, InPinId { node: rr_b, input: 0 });
+    snarl.connect(OutPinId { node: rr_b, output: 0 }, InPinId { node: comb, input: 0 });
+    snarl.connect(OutPinId { node: p1, output: 0 }, InPinId { node: comb, input: 1 });
+    snarl.connect(OutPinId { node: comb, output: 0 }, InPinId { node: out, input: 0 });
+
+    let grid = 16.0;
+    let stats = optimize_and_arrange_snarl(&mut snarl, &HashMap::new(), grid);
+    assert!(
+        stats.reroutes_cleaned >= 2,
+        "Expected dangling + redundant reroute cleanup, got {}",
+        stats.reroutes_cleaned
+    );
+    assert!(snarl.get_node(rr_dangling).is_none());
+    for real in [m1, p1, comb, out, island] {
+        assert!(snarl.get_node(real).is_some());
+    }
+
+    // Left-to-right ordering and Output pinned rightmost in its component
+    let xm1 = snarl.get_node_info(m1).unwrap().pos.x;
+    let xp1 = snarl.get_node_info(p1).unwrap().pos.x;
+    let xc = snarl.get_node_info(comb).unwrap().pos.x;
+    let xo = snarl.get_node_info(out).unwrap().pos.x;
+    assert!(xm1 < xc && xp1 < xc && xc < xo, "Bad layering: m1={xm1} p1={xp1} c={xc} o={xo}");
+
+    // Grid snapping & zero bounding-box overlap
+    let rects: Vec<(NodeId, egui::Rect)> = snarl
+        .node_ids()
+        .map(|(id, n)| {
+            let p = snarl.get_node_info(id).unwrap().pos;
+            assert!((p.x % grid).abs() < 1e-3 && (p.y % grid).abs() < 1e-3, "Unsnapped pos {p:?}");
+            (id, egui::Rect::from_min_size(p, estimate_node_size(n, true)))
+        })
+        .collect();
+    for i in 0..rects.len() {
+        for j in (i + 1)..rects.len() {
+            assert!(
+                !rects[i].1.intersects(rects[j].1),
+                "Nodes {:?} ({:?}) and {:?} ({:?}) overlap!",
+                rects[i].0,
+                rects[i].1,
+                rects[j].0,
+                rects[j].1
+            );
+        }
+    }
+
+    // Headless Fit-All test: pan wildly off-screen, trigger pending_fit_all, verify frame 1 & frame 2 persist centered
+    let ctx = egui::Context::default();
+    let style = theme::snarl_style(ThemeMode::Dark);
+    let mut canvas = SnarlCanvasState::default();
+    canvas.last_transform = egui::emath::TSTransform::new(Vec2::new(50000.0, -40000.0), 1.0);
+    canvas.pending_fit_all = true;
+
+    let mut selected = None;
+    let mut selected_set = HashSet::new();
+    let mut inspected = None;
+    let mut inspected_sheet = 0;
+    let mut graph_changed = false;
+    let mut expand_req = None;
+    let mut save_macro_req = None;
+
+    for frame in 0..2 {
+        let mut out_ui = ctx.run_ui(base_input(0.016 * (frame + 1) as f64, vec![]), |ui| {
+            show_snarl_with_marquee(
+                ui,
+                &mut snarl,
+                &style,
+                "fit-all-test",
+                &mut selected,
+                &mut selected_set,
+                0,
+                &mut inspected,
+                &mut inspected_sheet,
+                &mut canvas,
+                &mut graph_changed,
+                &mut expand_req,
+                &mut save_macro_req,
+                None,
+            );
+        });
+        out_ui.textures_delta.clear();
+        assert!(!canvas.pending_fit_all, "pending_fit_all must clear on frame {frame}");
+        assert!(canvas.last_canvas_rect.is_positive());
+        let mut screen_bb = egui::Rect::NOTHING;
+        for (_, r) in &canvas.node_screen_rects {
+            screen_bb = if screen_bb.is_positive() { screen_bb.union(*r) } else { *r };
+        }
+        assert!(screen_bb.is_positive());
+        let expanded = canvas.last_canvas_rect.expand(4.0);
+        assert!(
+            expanded.contains(screen_bb.left_top()) && expanded.contains(screen_bb.right_bottom()),
+            "Frame {frame}: fitted bb {screen_bb:?} must sit inside canvas {:?}",
+            canvas.last_canvas_rect
+        );
+        let center_err = (screen_bb.center() - canvas.last_canvas_rect.center()).length();
+        assert!(
+            center_err < 120.0,
+            "Frame {frame}: expected centered graph, got center_err={center_err}"
+        );
+    }
+}
+

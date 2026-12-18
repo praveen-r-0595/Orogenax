@@ -411,6 +411,11 @@ pub fn export_game_pack(
                         extra_targets.push(("ao.png", f));
                     }
                 }
+                TerrainNode::Stratify { .. } => {
+                    if let Some(f) = engine.get_cached_output(id, 1) {
+                        extra_targets.push(("strata.png", f));
+                    }
+                }
                 _ => {}
             }
         }

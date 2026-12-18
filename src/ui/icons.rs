@@ -92,6 +92,7 @@ pub enum Icon {
     Copy,
     ExternalLink,
     ArrowDownLeft,
+    Maximize2,
 }
 
 impl Icon {
@@ -177,6 +178,7 @@ impl Icon {
         Icon::Copy,
         Icon::ExternalLink,
         Icon::ArrowDownLeft,
+        Icon::Maximize2,
     ];
 
     pub const fn lucide_name(self) -> &'static str {
@@ -262,6 +264,7 @@ impl Icon {
             Icon::Copy => "copy",
             Icon::ExternalLink => "external-link",
             Icon::ArrowDownLeft => "arrow-down-left",
+            Icon::Maximize2 => "maximize-2",
         }
     }
 }

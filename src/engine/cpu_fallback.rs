@@ -510,6 +510,98 @@ pub fn cpu_evaluate_heightfield(doc: &GraphDoc, resolution: u32) -> Result<Vec<f
                 cache.insert((nid, 1), m);
                 cache.insert((nid, 2), d);
             }
+            TerrainNode::Stratify {
+                layers,
+                strength,
+                sharpness,
+                tilt_deg,
+                tilt_azimuth,
+                warp_strength,
+                warp_scale,
+                thickness_variation,
+                slope_bias,
+                seed,
+            } => {
+                let src = get_in(0, &cache).unwrap_or_else(|| vec![0.0; total]);
+                let mask_in = get_in(1, &cache);
+                let layers_u = (*layers).clamp(3, 48);
+                let layers_f = layers_u as f32;
+                let seed_u = derive_node_seed_u32(doc.world_seed, 0, 0, *seed);
+                let str_c = strength.clamp(0.0, 1.0);
+                let sharp_c = sharpness.clamp(0.0, 1.0);
+                let az = tilt_azimuth.to_radians();
+                let dir_x = az.cos();
+                let dir_y = az.sin();
+                let dip = tilt_deg.clamp(-45.0, 45.0).to_radians().tan() * 0.35;
+                let w_str = warp_strength.clamp(0.0, 1.0);
+                let w_scale = warp_scale.max(0.25);
+                let tv = thickness_variation.clamp(0.0, 1.0) * 0.65;
+                let s_bias = slope_bias.clamp(0.0, 1.0);
+                let ph1 = (hash_u32(seed_u ^ 0x9e37_79b9u32) & 0xffff) as f32 * 0.0001;
+                let ph2 = (hash_u32(seed_u ^ 0x85eb_ca6bu32) & 0xffff) as f32 * 0.0001;
+                let denom = (n.saturating_sub(1)).max(1) as f32;
+                let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+                    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                };
+                let fbm3 = |px: f32, py: f32, sd: u32| -> f32 {
+                    let mut sum = 0.0f32;
+                    let mut amp = 0.5f32;
+                    let mut freq = 1.0f32;
+                    let mut norm = 0.0f32;
+                    for i in 0..3u32 {
+                        sum += cpu_perlin2d(px * freq, py * freq, sd.wrapping_add(i * 37)) * amp;
+                        norm += amp;
+                        amp *= 0.5;
+                        freq *= 2.0;
+                    }
+                    sum / norm.max(1e-5)
+                };
+                let sample = |ix: isize, iy: isize| -> f32 {
+                    let cx = ix.clamp(0, n as isize - 1) as usize;
+                    let cy = iy.clamp(0, n as isize - 1) as usize;
+                    src[cy * n + cx]
+                };
+                let mut out_h = vec![0.0f32; total];
+                let mut out_m = vec![0.0f32; total];
+                for y in 0..n {
+                    for x in 0..n {
+                        let idx = y * n + x;
+                        let h = src[idx];
+                        let m = mask_in
+                            .as_ref()
+                            .map(|mv| mv[idx].clamp(0.0, 1.0))
+                            .unwrap_or(1.0);
+                        let u = world[0] + (x as f32 / denom) * world[2];
+                        let v = world[1] + (y as f32 / denom) * world[3];
+                        let tilt_off = ((u - 0.5) * dir_x + (v - 0.5) * dir_y) * dip;
+                        let fold =
+                            (fbm3(u * w_scale, v * w_scale, seed_u) - 0.5) * 0.32 * w_str;
+                        let base_s = (h + tilt_off + fold) * layers_f;
+                        let s = base_s
+                            + tv * (0.28 * (base_s * 1.618034 + ph1).sin()
+                                + 0.16 * (base_s * 2.718282 + ph2).sin());
+                        let layer_i = s.floor() as i32;
+                        let frac = s - s.floor();
+                        let lh = (hash_u32((layer_i as u32) ^ seed_u.wrapping_mul(2_654_435_761))
+                            & 0x00ff_ffff) as f32
+                            / (0x0100_0000u32 as f32);
+                        let p = 1.0 + sharp_c * (3.2 + 3.0 * lh);
+                        let sm = smoothstep(0.0, 1.0, frac);
+                        let shaped = frac + (sm.powf(p) - frac) * 0.85;
+                        let ds = (shaped - frac) / layers_f;
+                        let hx = 0.5 * (sample(x as isize + 1, y as isize) - sample(x as isize - 1, y as isize));
+                        let hy = 0.5 * (sample(x as isize, y as isize + 1) - sample(x as isize, y as isize - 1));
+                        let grad = (hx * hx + hy * hy).sqrt() * 0.325 * denom;
+                        let slope_w = 1.0 + (smoothstep(0.06, 0.50, grad) - 1.0) * s_bias;
+                        let eff = (str_c * m * slope_w).clamp(0.0, 1.0);
+                        out_h[idx] = (h + ds * eff).clamp(-1.0, 2.0);
+                        out_m[idx] = (lh * 0.78 + smoothstep(0.62, 0.98, frac) * 0.22).clamp(0.0, 1.0) * m;
+                    }
+                }
+                cache.insert((nid, 0), out_h);
+                cache.insert((nid, 1), out_m);
+            }
             TerrainNode::ModifierOp { modifier, mix } => {
                 let src = get_in(0, &cache).unwrap_or_else(|| vec![0.0; total]);
                 let mut out = src.clone();

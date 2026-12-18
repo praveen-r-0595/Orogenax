@@ -4336,5 +4336,205 @@ fn test_new_erosion_nodes_stream_power_wind_coastal_gpu() {
     assert!(c_cliff.iter().copied().fold(0.0f32, f32::max) > 0.02 || c_shoal.unwrap().iter().copied().fold(0.0f32, f32::max) > 0.05);
 }
 
+#[test]
+fn test_output_inline_modifiers_gpu_fast_path_and_multi_res_cache() {
+    use orogenax::core::hash::assert_finite_and_bounded;
+    use orogenax::graph::{apply_inline_modifiers, InlineModifier};
+
+    let mut engine = GpuEngine::new_headless().expect("Headless wgpu adapter required");
+    let mut snarl = Snarl::new();
+    let mtn = snarl.insert_node(pos2(0.0, 0.0), TerrainNode::default_mountain());
+    let hyd = snarl.insert_node(pos2(240.0, 0.0), TerrainNode::default_hydraulic());
+    let out = snarl.insert_node(pos2(480.0, 0.0), TerrainNode::Output);
+    snarl.connect(OutPinId { node: mtn, output: 0 }, InPinId { node: hyd, input: 0 });
+    snarl.connect(OutPinId { node: hyd, output: 0 }, InPinId { node: out, input: 0 });
+
+    let mut doc = make_single_sheet_doc(snarl);
+    engine.evaluate(&doc, 64);
+    let base_out = read_scalar_field(
+        &engine.device,
+        &engine.queue,
+        &engine.get_output_node_fields(&doc).0.unwrap(),
+    );
+
+    // 1. Inline BiasGain modifier directly on Output MUST execute on GPU and match CPU math.
+    let bg_mod = InlineModifier::BiasGain {
+        bias: 0.72,
+        gain: 0.38,
+    };
+    doc.node_flags_mut(0, out).modifiers.push(bg_mod.clone());
+    doc.node_flags_mut(0, out).modifier_muted.push(false);
+    let r_mod = engine.evaluate(&doc, 64);
+    assert_eq!(r_mod.nodes_dispatched, 1, "Only Output modifier pass should dispatch (upstream cached)");
+    let gpu_out = read_scalar_field(
+        &engine.device,
+        &engine.queue,
+        &engine.get_output_node_fields(&doc).0.unwrap(),
+    );
+    assert_finite_and_bounded(&gpu_out, -0.5, 2.0).unwrap();
+    let mut cpu_ref = base_out.clone();
+    apply_inline_modifiers(&mut cpu_ref, 64, &[bg_mod]);
+    let max_err = gpu_out
+        .iter()
+        .zip(cpu_ref.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err < 1e-4,
+        "GPU BiasGain on Output must match CPU apply_inline_modifiers (max_err={max_err})"
+    );
+    assert_ne!(base_out, gpu_out);
+
+    // 2. Multi-resolution cache preservation: evaluating at 128 must NOT evict 64 cache!
+    engine.evaluate(&doc, 128);
+    let r_back = engine.evaluate(&doc, 64);
+    assert_eq!(
+        r_back.nodes_dispatched, 0,
+        "Returning to 64 after 128 idle-upgrade must hit cache with zero dispatches"
+    );
+
+    // 3. Pre-mod cache fast path on heavy HydraulicErosion node:
+    // First attach Levels (computes base + saves pre-mod), then tweak Levels -> only 1 dispatch!
+    doc.node_flags_mut(0, hyd).modifiers.push(InlineModifier::Levels {
+        in_min: 0.05,
+        in_max: 0.95,
+        gamma: 1.2,
+        out_min: 0.0,
+        out_max: 1.0,
+    });
+    doc.node_flags_mut(0, hyd).modifier_muted.push(false);
+    engine.evaluate(&doc, 64);
+    let mut hyd_vals_1 = read_scalar_field(
+        &engine.device,
+        &engine.queue,
+        engine.get_cached_output(hyd, 0).unwrap(),
+    );
+
+    doc.node_flags_mut(0, hyd).modifiers[0] = InlineModifier::SplineCurve {
+        points: vec![[0.0, 0.0], [0.35, 0.75], [0.7, 0.45], [1.0, 1.0]],
+    };
+    let r_tweak = engine.evaluate(&doc, 64);
+    // Only hyd (via fast pre_mod_cache) + out modifier should dispatch; mtn stays cached.
+    assert_eq!(r_tweak.nodes_dispatched, 2);
+    let hyd_vals_2 = read_scalar_field(
+        &engine.device,
+        &engine.queue,
+        engine.get_cached_output(hyd, 0).unwrap(),
+    );
+    assert_finite_and_bounded(&hyd_vals_2, -0.5, 2.0).unwrap();
+    assert_ne!(hyd_vals_1, hyd_vals_2);
+    hyd_vals_1.clear();
+}
+
+#[test]
+fn test_stratify_node_gpu_tilted_folded_and_mask() {
+    use orogenax::core::hash::assert_finite_and_bounded;
+
+    let mut engine = GpuEngine::new_headless().expect("headless wgpu engine");
+    let mut doc = GraphDoc::default();
+    doc.snarl = Snarl::new();
+    let mtn = doc
+        .snarl
+        .insert_node(pos2(0.0, 0.0), TerrainNode::default_mountain());
+    let strat = doc
+        .snarl
+        .insert_node(pos2(200.0, 0.0), TerrainNode::default_stratify());
+    let out = doc.snarl.insert_node(pos2(400.0, 0.0), TerrainNode::Output);
+    doc.snarl.connect(
+        OutPinId { node: mtn, output: 0 },
+        InPinId { node: strat, input: 0 },
+    );
+    doc.snarl.connect(
+        OutPinId { node: strat, output: 0 },
+        InPinId { node: out, input: 0 },
+    );
+    doc.inspected = Some((out, 0));
+
+    let res = engine.evaluate(&doc, 128);
+    assert!(res.nodes_dispatched >= 2);
+    let mtn_vals = read_scalar_field(
+        &engine.device,
+        &engine.queue,
+        engine.get_cached_output(mtn, 0).unwrap(),
+    );
+    let strat_h = read_scalar_field(
+        &engine.device,
+        &engine.queue,
+        engine.get_cached_output(strat, 0).unwrap(),
+    );
+    let strat_m = read_scalar_field(
+        &engine.device,
+        &engine.queue,
+        engine.get_cached_output(strat, 1).unwrap(),
+    );
+    assert_finite_and_bounded(&strat_h, -1.0, 2.0).unwrap();
+    assert_finite_and_bounded(&strat_m, 0.0, 1.0).unwrap();
+
+    let mean = |xs: &[f32]| xs.iter().copied().sum::<f32>() / xs.len() as f32;
+    let range = |xs: &[f32]| {
+        let mn = xs.iter().copied().fold(f32::INFINITY, f32::min);
+        let mx = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        mx - mn
+    };
+    let mean_diff = (mean(&strat_h) - mean(&mtn_vals)).abs();
+    assert!(
+        mean_diff < 0.05,
+        "Stratify must not drift mean height excessively (got {mean_diff})"
+    );
+    assert!(range(&strat_m) > 0.2, "Strata mask must be non-constant");
+    let max_delta = mtn_vals
+        .iter()
+        .zip(&strat_h)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_delta > 0.01, "Stratify must measurably shape terrain");
+
+    let hash_a = orogenax::core::hash::sha256_f32_slice(&strat_h);
+
+    // Changing tilt & folding changes output deterministically
+    if let Some(TerrainNode::Stratify {
+        tilt_deg,
+        warp_strength,
+        ..
+    }) = doc.snarl.get_node_mut(strat)
+    {
+        *tilt_deg = -24.0;
+        *warp_strength = 0.85;
+    }
+    let _ = engine.evaluate(&doc, 128);
+    let strat_h_b = read_scalar_field(
+        &engine.device,
+        &engine.queue,
+        engine.get_cached_output(strat, 0).unwrap(),
+    );
+    let hash_b = orogenax::core::hash::sha256_f32_slice(&strat_h_b);
+    assert_ne!(hash_a, hash_b);
+
+    // CPU fallback parity bounds check (using Perlin, which cpu_fallback implements natively)
+    let mut cpu_doc = GraphDoc::default();
+    cpu_doc.snarl = Snarl::new();
+    let p_node = cpu_doc
+        .snarl
+        .insert_node(pos2(0.0, 0.0), TerrainNode::default_perlin());
+    let s_node = cpu_doc
+        .snarl
+        .insert_node(pos2(200.0, 0.0), TerrainNode::default_stratify());
+    let o_node = cpu_doc
+        .snarl
+        .insert_node(pos2(400.0, 0.0), TerrainNode::Output);
+    cpu_doc.snarl.connect(
+        OutPinId { node: p_node, output: 0 },
+        InPinId { node: s_node, input: 0 },
+    );
+    cpu_doc.snarl.connect(
+        OutPinId { node: s_node, output: 0 },
+        InPinId { node: o_node, input: 0 },
+    );
+    let cpu_h = orogenax::engine::cpu_fallback::cpu_evaluate_heightfield(&cpu_doc, 64)
+        .expect("cpu fallback stratify");
+    assert_finite_and_bounded(&cpu_h, -1.0, 2.0).unwrap();
+    assert!(range(&cpu_h) > 0.05);
+}
+
 
 

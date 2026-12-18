@@ -20,8 +20,9 @@ use crate::export::export_game_pack;
 use crate::graph::diagnostics::{validate_graph, DiagnosticSeverity, NodeDiagnostic};
 use crate::graph::node::{BrushKind, SplineKind, TerrainNode};
 use crate::graph::ops::{
-    align_nodes, auto_layout_snarl, copy_nodes, dissolve_reroute_node, distribute_nodes,
-    nudge_nodes, paste_nodes, snap_nodes_to_grid, AlignAxis, DistributeAxis, GraphClipboard,
+    align_nodes, copy_nodes, dissolve_reroute_node, distribute_nodes, nudge_nodes,
+    optimize_and_arrange_snarl, paste_nodes, snap_nodes_to_grid, AlignAxis, DistributeAxis,
+    GraphClipboard,
 };
 use crate::graph::presets::{build_preset, PresetKind};
 use crate::graph::viewer::{show_snarl_with_marquee, GraphOverlayData, SnarlCanvasState};
@@ -892,7 +893,8 @@ impl MatGenApp {
         self.idle_upgraded = false;
         self.doc_revision = self.doc_revision.wrapping_add(1);
         self.scheduler
-            .submit(self.doc.clone(), EvalProfile::Preview, 16, Some(ctx.clone()));
+            .submit(self.doc.clone(), EvalProfile::Preview, 4, Some(ctx.clone()));
+        ctx.request_repaint();
     }
 
     fn load_preset(&mut self, preset: PresetKind, ctx: &egui::Context) {
@@ -997,6 +999,37 @@ impl MatGenApp {
                 }
             }
         }
+    }
+
+    fn optimize_and_arrange_active_sheet(&mut self) {
+        let before = self.doc.clone();
+        let sizes = self.canvas.node_graph_sizes();
+        let step = self.canvas.grid_step;
+        let stats = optimize_and_arrange_snarl(self.doc.active_snarl_mut(), &sizes, step);
+        if stats.nodes_arranged > 0 || stats.reroutes_cleaned > 0 {
+            self.history.push_discrete(before);
+            if stats.reroutes_cleaned > 0 {
+                self.selected_set
+                    .retain(|id| self.doc.active_snarl().get_node(*id).is_some());
+                if self
+                    .doc
+                    .selected
+                    .is_some_and(|id| self.doc.active_snarl().get_node(id).is_none())
+                {
+                    self.doc.selected = None;
+                }
+                self.dirty_eval = true;
+            }
+            self.status_msg = Some(if stats.reroutes_cleaned > 0 {
+                format!(
+                    "Arranged {} nodes · cleaned {} reroutes",
+                    stats.nodes_arranged, stats.reroutes_cleaned
+                )
+            } else {
+                format!("Arranged {} nodes", stats.nodes_arranged)
+            });
+        }
+        self.canvas.pending_fit_all = true;
     }
 
     fn open_graph_dialog(&mut self, ctx: &egui::Context) {
@@ -1381,6 +1414,9 @@ impl MatGenApp {
                 }
                 if i.key_pressed(egui::Key::K) {
                     toggle_knife = true;
+                }
+                if i.key_pressed(egui::Key::Home) {
+                    self.canvas.pending_fit_all = true;
                 }
             }
             if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
@@ -3210,13 +3246,24 @@ impl MatGenApp {
                         ui,
                         Icon::LayoutGrid,
                         false,
-                        "Auto-Layout Graph Left-to-Right",
+                        "Optimize & Arrange Nodes (Untangle wires, clean reroutes & align)",
                     )
                     .clicked()
                     {
-                        let before = self.doc.clone();
-                        auto_layout_snarl(self.doc.active_snarl_mut());
-                        self.history.push_discrete(before);
+                        self.optimize_and_arrange_active_sheet();
+                    }
+                });
+
+                flex.add_ui(item(), |ui| {
+                    if icons::icon_button(
+                        ui,
+                        Icon::Maximize2,
+                        false,
+                        "Fit All Nodes to Center (Home)",
+                    )
+                    .clicked()
+                    {
+                        self.canvas.pending_fit_all = true;
                     }
                 });
 
@@ -3490,7 +3537,7 @@ impl MatGenApp {
                 flex.add_ui(item(), |ui| {
                     let muted = theme::palette(self.theme_mode).text_muted;
                     ui.label(icons::rich(Icon::HelpCircle, 13.5, muted)).on_hover_text(
-                        "Drag empty: Box select · Ctrl+A: Select all · Drag selected/backdrop header: Move group\nHold Alt while dragging: Bypass 16px snap & guides · Arrow keys: Nudge\nMiddle/Alt+Drag empty: Pan · Drag pin->empty: Add & wire · K: Cut wires",
+                        "Drag empty: Box select · Ctrl+A: Select all · Drag selected/backdrop header: Move group\nHold Alt while dragging: Bypass 16px snap & guides · Arrow keys: Nudge · Home: Fit all nodes\nMiddle/Alt+Drag empty: Pan · Drag pin->empty: Add & wire · K: Cut wires",
                     );
                 });
             });
@@ -3840,14 +3887,15 @@ impl eframe::App for MatGenApp {
                                 close_after = true;
                             }
                         }
-                        let builtins: [(&str, fn(&mut Self, &egui::Context)); 6] = [
+                        let builtins: [(&str, fn(&mut Self, &egui::Context)); 7] = [
                             ("Action: Export Game Pack...", |app, _| {
                                 app.export_dialog.open = true;
                             }),
-                            ("Action: Auto-Layout Active Sheet", |app, _| {
-                                let before = app.doc.clone();
-                                auto_layout_snarl(app.doc.active_snarl_mut());
-                                app.history.push_discrete(before);
+                            ("Action: Optimize & Arrange Nodes", |app, _| {
+                                app.optimize_and_arrange_active_sheet();
+                            }),
+                            ("Action: Fit All Nodes to Center (Home)", |app, _| {
+                                app.canvas.pending_fit_all = true;
                             }),
                             ("Action: Snap Nodes to Grid", |app, _| {
                                 let before = app.doc.clone();

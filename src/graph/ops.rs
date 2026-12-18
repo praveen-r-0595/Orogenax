@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{pos2, Pos2, Rect, Vec2};
 use egui_snarl::ui::WireStyle;
@@ -85,46 +85,395 @@ pub fn paste_nodes(
     new_ids
 }
 
-pub fn auto_layout_snarl(snarl: &mut Snarl<TerrainNode>) {
-    let order = topo_order(snarl);
-    if order.is_empty() {
-        return;
-    }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OptimizeArrangeStats {
+    pub nodes_arranged: usize,
+    pub reroutes_cleaned: usize,
+}
 
-    let mut incoming: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
-    for (out_pin, in_pin) in snarl.wires() {
-        incoming
-            .entry(in_pin.node)
-            .or_default()
-            .push(out_pin.node);
+pub fn estimate_node_size(node: &TerrainNode, show_thumbnails: bool) -> Vec2 {
+    if matches!(node, TerrainNode::Reroute { .. }) {
+        return Vec2::new(24.0, 18.0);
     }
+    let rows = node
+        .input_specs()
+        .len()
+        .max(node.output_specs().len())
+        .max(1) as f32;
+    let thumb_h = if show_thumbnails && !matches!(node, TerrainNode::Output) {
+        56.0
+    } else {
+        0.0
+    };
+    Vec2::new(178.0, 48.0 + rows * 20.0 + thumb_h)
+}
 
-    let mut layer_of: HashMap<NodeId, usize> = HashMap::new();
-    let mut by_layer: BTreeMap<usize, Vec<NodeId>> = BTreeMap::new();
-    for id in order {
-        let layer = incoming
-            .get(&id)
-            .into_iter()
-            .flatten()
-            .filter_map(|up| layer_of.get(up).copied())
-            .max()
-            .map(|m| m + 1)
-            .unwrap_or(0);
-        layer_of.insert(id, layer);
-        by_layer.entry(layer).or_default().push(id);
-    }
+fn snap_f32(v: f32, step: f32) -> f32 {
+    (v / step).round() * step
+}
 
-    for (layer, mut ids) in by_layer {
-        ids.sort_by_key(|n| {
-            let y = snarl.get_node_info(*n).map(|i| i.pos.y).unwrap_or(0.0);
-            (y.to_bits(), n.0)
+pub fn optimize_and_arrange_snarl(
+    snarl: &mut Snarl<TerrainNode>,
+    node_sizes: &HashMap<NodeId, Vec2>,
+    grid_step: f32,
+) -> OptimizeArrangeStats {
+    let step = grid_step.max(1.0);
+    let mut stats = OptimizeArrangeStats::default();
+
+    // 1. Clean dangling reroutes (0 incoming OR 0 outgoing) and redundant reroute chains.
+    loop {
+        let mut incoming_cnt: HashMap<NodeId, usize> = HashMap::new();
+        let mut outgoing_cnt: HashMap<NodeId, usize> = HashMap::new();
+        let mut outgoing_targets: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        for (op, ip) in snarl.wires() {
+            *outgoing_cnt.entry(op.node).or_insert(0) += 1;
+            *incoming_cnt.entry(ip.node).or_insert(0) += 1;
+            outgoing_targets.entry(op.node).or_default().push(ip.node);
+        }
+
+        let dangling: Vec<NodeId> = snarl
+            .node_ids()
+            .filter_map(|(id, n)| {
+                if !matches!(n, TerrainNode::Reroute { .. }) {
+                    return None;
+                }
+                let inc = incoming_cnt.get(&id).copied().unwrap_or(0);
+                let out = outgoing_cnt.get(&id).copied().unwrap_or(0);
+                (inc == 0 || out == 0).then_some(id)
+            })
+            .collect();
+
+        if !dangling.is_empty() {
+            for id in dangling {
+                if snarl.get_node(id).is_some() {
+                    snarl.remove_node(id);
+                    stats.reroutes_cleaned += 1;
+                }
+            }
+            continue;
+        }
+
+        let redundant = snarl.node_ids().find_map(|(id, n)| {
+            if !matches!(n, TerrainNode::Reroute { .. }) {
+                return None;
+            }
+            let targets = outgoing_targets.get(&id)?;
+            if targets.len() == 1 {
+                let dst = targets[0];
+                if dst != id && matches!(snarl.get_node(dst), Some(TerrainNode::Reroute { .. })) {
+                    return Some(id);
+                }
+            }
+            None
         });
-        for (row, id) in ids.into_iter().enumerate() {
-            if let Some(info) = snarl.get_node_info_mut(id) {
-                info.pos = pos2(32.0 + (layer as f32) * 240.0, 32.0 + (row as f32) * 144.0);
+
+        if let Some(rid) = redundant {
+            if dissolve_reroute_node(snarl, rid) {
+                stats.reroutes_cleaned += 1;
+                continue;
             }
         }
+        break;
     }
+
+    let order = topo_order(snarl);
+    if order.is_empty() {
+        return stats;
+    }
+
+    let mut incoming: HashMap<NodeId, Vec<(NodeId, usize, usize)>> = HashMap::new(); // (src, src_out_pin, dst_in_pin)
+    let mut outgoing: HashMap<NodeId, Vec<(NodeId, usize, usize)>> = HashMap::new(); // (dst, src_out_pin, dst_in_pin)
+    let mut undirected: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    for id in &order {
+        undirected.entry(*id).or_default();
+    }
+    for (op, ip) in snarl.wires() {
+        if snarl.get_node(op.node).is_some() && snarl.get_node(ip.node).is_some() {
+            incoming
+                .entry(ip.node)
+                .or_default()
+                .push((op.node, op.output, ip.input));
+            outgoing
+                .entry(op.node)
+                .or_default()
+                .push((ip.node, op.output, ip.input));
+            undirected.entry(op.node).or_default().push(ip.node);
+            undirected.entry(ip.node).or_default().push(op.node);
+        }
+    }
+
+    let topo_pos: HashMap<NodeId, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| (id, i))
+        .collect();
+
+    // 2. Partition into weakly connected components.
+    let mut visited: HashSet<NodeId> = HashSet::new();
+    let mut components: Vec<Vec<NodeId>> = Vec::new();
+    for &start in &order {
+        if !visited.insert(start) {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut stack = vec![start];
+        while let Some(u) = stack.pop() {
+            comp.push(u);
+            if let Some(adj) = undirected.get(&u) {
+                for &v in adj {
+                    if visited.insert(v) {
+                        stack.push(v);
+                    }
+                }
+            }
+        }
+        comp.sort_by_key(|id| topo_pos.get(id).copied().unwrap_or(usize::MAX));
+        components.push(comp);
+    }
+
+    components.sort_by(|a, b| {
+        let a_has_out = a
+            .iter()
+            .any(|id| matches!(snarl.get_node(*id), Some(TerrainNode::Output)));
+        let b_has_out = b
+            .iter()
+            .any(|id| matches!(snarl.get_node(*id), Some(TerrainNode::Output)));
+        let a_min = a.iter().map(|id| id.0).min().unwrap_or(usize::MAX);
+        let b_min = b.iter().map(|id| id.0).min().unwrap_or(usize::MAX);
+        b_has_out
+            .cmp(&a_has_out)
+            .then_with(|| b.len().cmp(&a.len()))
+            .then_with(|| a_min.cmp(&b_min))
+    });
+
+    let resolve_size = |snarl: &Snarl<TerrainNode>, id: NodeId| -> Vec2 {
+        node_sizes
+            .get(&id)
+            .copied()
+            .filter(|s| s.x > 1.0 && s.y > 1.0)
+            .unwrap_or_else(|| {
+                snarl
+                    .get_node(id)
+                    .map(|n| estimate_node_size(n, true))
+                    .unwrap_or_else(|| Vec2::new(178.0, 120.0))
+            })
+    };
+
+    const H_GAP: f32 = 84.0;
+    const V_GAP: f32 = 36.0;
+    const COMP_GAP: f32 = 96.0;
+    let start_x = snap_f32(32.0, step);
+    let mut comp_top_y = snap_f32(32.0, step);
+
+    // 3. Sugiyama-style layout per component.
+    for comp in components {
+        let comp_set: HashSet<NodeId> = comp.iter().copied().collect();
+
+        // Longest-path topological layer assignment
+        let mut layer_of: HashMap<NodeId, usize> = HashMap::new();
+        for &id in &comp {
+            let l = incoming
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .filter(|(up, _, _)| comp_set.contains(up))
+                .filter_map(|(up, _, _)| layer_of.get(up).copied())
+                .max()
+                .map(|m| m + 1)
+                .unwrap_or(0);
+            layer_of.insert(id, l);
+        }
+
+        let max_layer = layer_of.values().copied().max().unwrap_or(0);
+
+        // Pin Output nodes to rightmost column
+        for &id in &comp {
+            if matches!(snarl.get_node(id), Some(TerrainNode::Output)) {
+                layer_of.insert(id, max_layer);
+            }
+        }
+
+        // ALAP right-pull compaction so inputs sit tightly next to their consumers
+        for &id in comp.iter().rev() {
+            if matches!(snarl.get_node(id), Some(TerrainNode::Output)) {
+                continue;
+            }
+            if let Some(min_child_layer) = outgoing
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .filter(|(dst, _, _)| comp_set.contains(dst))
+                .filter_map(|(dst, _, _)| layer_of.get(dst).copied())
+                .min()
+            {
+                if min_child_layer > 0 {
+                    let cur = layer_of.get(&id).copied().unwrap_or(0);
+                    let target = min_child_layer - 1;
+                    if target > cur {
+                        layer_of.insert(id, target);
+                    }
+                }
+            }
+        }
+
+        let mut layers: Vec<Vec<NodeId>> = vec![Vec::new(); max_layer + 1];
+        for &id in &comp {
+            let l = layer_of.get(&id).copied().unwrap_or(0);
+            layers[l].push(id);
+        }
+        // Initial deterministic sort by current Y, then NodeId
+        for col in &mut layers {
+            col.sort_by(|&a, &b| {
+                let ya = snarl.get_node_info(a).map(|i| i.pos.y).unwrap_or(0.0);
+                let yb = snarl.get_node_info(b).map(|i| i.pos.y).unwrap_or(0.0);
+                ya.total_cmp(&yb).then_with(|| a.0.cmp(&b.0))
+            });
+        }
+
+        // Pin-weighted barycenter crossing minimization (4 alternating sweeps)
+        for _sweep in 0..4 {
+            // Forward pass (sort by upstream row + input pin bias)
+            for l in 1..layers.len() {
+                let prev_row: HashMap<NodeId, usize> = layers[l - 1]
+                    .iter()
+                    .enumerate()
+                    .map(|(r, &id)| (id, r))
+                    .collect();
+                let cur_row: HashMap<NodeId, usize> = layers[l]
+                    .iter()
+                    .enumerate()
+                    .map(|(r, &id)| (id, r))
+                    .collect();
+                let mut scores: Vec<(f32, usize, NodeId)> = Vec::with_capacity(layers[l].len());
+                for &id in &layers[l] {
+                    let mut sum = 0.0f32;
+                    let mut cnt = 0.0f32;
+                    if let Some(inc) = incoming.get(&id) {
+                        for &(src, _out_p, in_p) in inc {
+                            if let Some(&r) = prev_row.get(&src) {
+                                sum += r as f32 + 0.12 * in_p as f32;
+                                cnt += 1.0;
+                            }
+                        }
+                    }
+                    let fallback = cur_row.get(&id).copied().unwrap_or(0) as f32;
+                    let b = if cnt > 0.0 { sum / cnt } else { fallback };
+                    scores.push((b, id.0, id));
+                }
+                scores.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                layers[l] = scores.into_iter().map(|s| s.2).collect();
+            }
+
+            // Backward pass (sort by downstream row + output pin bias)
+            if layers.len() >= 2 {
+                for l in (0..(layers.len() - 1)).rev() {
+                    let next_row: HashMap<NodeId, usize> = layers[l + 1]
+                        .iter()
+                        .enumerate()
+                        .map(|(r, &id)| (id, r))
+                        .collect();
+                    let cur_row: HashMap<NodeId, usize> = layers[l]
+                        .iter()
+                        .enumerate()
+                        .map(|(r, &id)| (id, r))
+                        .collect();
+                    let mut scores: Vec<(f32, usize, NodeId)> = Vec::with_capacity(layers[l].len());
+                    for &id in &layers[l] {
+                        let mut sum = 0.0f32;
+                        let mut cnt = 0.0f32;
+                        if let Some(out) = outgoing.get(&id) {
+                            for &(dst, out_p, _in_p) in out {
+                                if let Some(&r) = next_row.get(&dst) {
+                                    sum += r as f32 + 0.12 * out_p as f32;
+                                    cnt += 1.0;
+                                }
+                            }
+                        }
+                        let fallback = cur_row.get(&id).copied().unwrap_or(0) as f32;
+                        let b = if cnt > 0.0 { sum / cnt } else { fallback };
+                        scores.push((b, id.0, id));
+                    }
+                    scores.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    layers[l] = scores.into_iter().map(|s| s.2).collect();
+                }
+            }
+        }
+
+        // 4. Size-aware, overlap-free placement
+        let mut sizes: HashMap<NodeId, Vec2> = HashMap::with_capacity(comp.len());
+        for &id in &comp {
+            sizes.insert(id, resolve_size(snarl, id));
+        }
+
+        let mut col_x = vec![start_x; layers.len()];
+        for l in 1..layers.len() {
+            let prev_max_w = layers[l - 1]
+                .iter()
+                .map(|id| sizes.get(id).map(|s| s.x).unwrap_or(178.0))
+                .fold(0.0f32, f32::max);
+            col_x[l] = snap_f32(col_x[l - 1] + prev_max_w + H_GAP, step);
+        }
+
+        let mut placed_y: HashMap<NodeId, f32> = HashMap::with_capacity(comp.len());
+        let mut comp_max_y = comp_top_y;
+
+        for (l, col) in layers.iter().enumerate() {
+            if col.is_empty() {
+                continue;
+            }
+            let mut cursor_y = comp_top_y;
+            let mut prev_bottom: Option<f32> = None;
+
+            for &id in col {
+                let sz = sizes.get(&id).copied().unwrap_or(Vec2::new(178.0, 120.0));
+                let ideal_y = if l == 0 {
+                    cursor_y
+                } else {
+                    let mut sum_cy = 0.0f32;
+                    let mut cnt = 0.0f32;
+                    if let Some(inc) = incoming.get(&id) {
+                        for &(src, _, _) in inc {
+                            if let (Some(&sy), Some(ssz)) = (placed_y.get(&src), sizes.get(&src)) {
+                                sum_cy += sy + ssz.y * 0.5;
+                                cnt += 1.0;
+                            }
+                        }
+                    }
+                    if cnt > 0.0 {
+                        (sum_cy / cnt - sz.y * 0.5).max(comp_top_y)
+                    } else {
+                        cursor_y
+                    }
+                };
+
+                let mut y = snap_f32(ideal_y, step);
+                if let Some(pb) = prev_bottom {
+                    let min_y = pb + V_GAP;
+                    if y < min_y {
+                        y = snap_f32(min_y + step * 0.499, step).max(min_y);
+                    }
+                }
+                let x = col_x[l];
+                placed_y.insert(id, y);
+                prev_bottom = Some(y + sz.y);
+                cursor_y = y + sz.y + V_GAP;
+                comp_max_y = comp_max_y.max(y + sz.y);
+
+                if let Some(info) = snarl.get_node_info_mut(id) {
+                    info.pos = pos2(x, y);
+                    stats.nodes_arranged += 1;
+                }
+            }
+        }
+
+        comp_top_y = snap_f32(comp_max_y + COMP_GAP + step * 0.499, step);
+    }
+
+    stats
+}
+
+pub fn auto_layout_snarl(snarl: &mut Snarl<TerrainNode>) {
+    let _ = optimize_and_arrange_snarl(snarl, &HashMap::new(), 16.0);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

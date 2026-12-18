@@ -294,6 +294,19 @@ static TERRACE_SCHEMA: &[ParamDescriptor] = &[
     f_range("uniformity", "Uniformity", "Step spacing uniformity", 0.1, 1.0, 0.01, ""),
 ];
 
+static STRATIFY_SCHEMA: &[ParamDescriptor] = &[
+    i_range("layers", "Layers", "Number of geological rock strata beds", 3, 48, ""),
+    f_range("strength", "Strength", "Overall stratification intensity", 0.0, 1.0, 0.01, ""),
+    f_range("sharpness", "Sharpness", "Crispness of sedimentary cliff shelves", 0.0, 1.0, 0.01, ""),
+    f_range("tilt_deg", "Tilt Angle", "Geological bedding dip angle", -45.0, 45.0, 0.5, "deg"),
+    f_range("tilt_azimuth", "Tilt Direction", "Compass direction of strata dip", 0.0, 360.0, 1.0, "deg"),
+    f_range("warp_strength", "Folding / Warp", "Organic geological folding of strata bands", 0.0, 1.0, 0.01, ""),
+    f_range("warp_scale", "Fold Scale", "Spatial frequency of strata folding", 0.5, 12.0, 0.1, ""),
+    f_range("thickness_variation", "Bed Variation", "Alternating thick/thin layer thickness variance", 0.0, 1.0, 0.01, ""),
+    f_range("slope_bias", "Cliff Focus", "Concentrate exposed strata on steeper slopes", 0.0, 1.0, 0.01, ""),
+    seed_param(),
+];
+
 static CLAMP_SCHEMA: &[ParamDescriptor] = &[
     f_range("min", "Min", "Lower clamp / remap bound", 0.0, 1.0, 0.01, ""),
     f_range("max", "Max", "Upper clamp / remap bound", 0.0, 1.5, 0.01, ""),
@@ -821,6 +834,7 @@ impl TerrainNodeMeta for TerrainNode {
             Self::Warp { .. } => WARP_SCHEMA,
             Self::EdgeFalloff { .. } => EDGE_FALLOFF_SCHEMA,
             Self::Terrace { .. } => TERRACE_SCHEMA,
+            Self::Stratify { .. } => STRATIFY_SCHEMA,
             Self::Clamp { .. } => CLAMP_SCHEMA,
             Self::Blur { .. } => BLUR_SCHEMA,
             Self::Transform { .. } => TRANSFORM_SCHEMA,
@@ -1008,6 +1022,17 @@ impl TerrainNodeMeta for TerrainNode {
             (Self::Terrace { steps, .. }, "steps") => Some(V::Int(*steps as i64)),
             (Self::Terrace { sharpness, .. }, "sharpness") => Some(V::Float(*sharpness)),
             (Self::Terrace { uniformity, .. }, "uniformity") => Some(V::Float(*uniformity)),
+
+            (Self::Stratify { layers, .. }, "layers") => Some(V::Int(*layers as i64)),
+            (Self::Stratify { strength, .. }, "strength") => Some(V::Float(*strength)),
+            (Self::Stratify { sharpness, .. }, "sharpness") => Some(V::Float(*sharpness)),
+            (Self::Stratify { tilt_deg, .. }, "tilt_deg") => Some(V::Float(*tilt_deg)),
+            (Self::Stratify { tilt_azimuth, .. }, "tilt_azimuth") => Some(V::Float(*tilt_azimuth)),
+            (Self::Stratify { warp_strength, .. }, "warp_strength") => Some(V::Float(*warp_strength)),
+            (Self::Stratify { warp_scale, .. }, "warp_scale") => Some(V::Float(*warp_scale)),
+            (Self::Stratify { thickness_variation, .. }, "thickness_variation") => Some(V::Float(*thickness_variation)),
+            (Self::Stratify { slope_bias, .. }, "slope_bias") => Some(V::Float(*slope_bias)),
+            (Self::Stratify { seed, .. }, "seed") => Some(V::Seed(*seed)),
 
             (Self::Clamp { min, .. }, "min") => Some(V::Float(*min)),
             (Self::Clamp { max, .. }, "max") => Some(V::Float(*max)),
@@ -1657,6 +1682,17 @@ impl TerrainNodeMeta for TerrainNode {
             (Self::Terrace { steps, .. }, "steps", V::Int(v)) => *steps = v.max(2) as u32,
             (Self::Terrace { sharpness, .. }, "sharpness", V::Float(v)) => *sharpness = v,
             (Self::Terrace { uniformity, .. }, "uniformity", V::Float(v)) => *uniformity = v,
+
+            (Self::Stratify { layers, .. }, "layers", V::Int(v)) => *layers = v.clamp(3, 48) as u32,
+            (Self::Stratify { strength, .. }, "strength", V::Float(v)) => *strength = v,
+            (Self::Stratify { sharpness, .. }, "sharpness", V::Float(v)) => *sharpness = v,
+            (Self::Stratify { tilt_deg, .. }, "tilt_deg", V::Float(v)) => *tilt_deg = v,
+            (Self::Stratify { tilt_azimuth, .. }, "tilt_azimuth", V::Float(v)) => *tilt_azimuth = v,
+            (Self::Stratify { warp_strength, .. }, "warp_strength", V::Float(v)) => *warp_strength = v,
+            (Self::Stratify { warp_scale, .. }, "warp_scale", V::Float(v)) => *warp_scale = v,
+            (Self::Stratify { thickness_variation, .. }, "thickness_variation", V::Float(v)) => *thickness_variation = v,
+            (Self::Stratify { slope_bias, .. }, "slope_bias", V::Float(v)) => *slope_bias = v,
+            (Self::Stratify { seed, .. }, "seed", V::Seed(v)) => *seed = v,
 
             (Self::Clamp { min, .. }, "min", V::Float(v)) => *min = v,
             (Self::Clamp { max, .. }, "max", V::Float(v)) => *max = v,

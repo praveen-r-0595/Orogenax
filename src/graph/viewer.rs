@@ -11,9 +11,9 @@ use egui_snarl::{InPin, InPinId, NodeId, OutPin, OutPinId, Snarl};
 use super::diagnostics::{DiagnosticSeverity, NodeDiagnostic};
 use super::node::{NodeCategory, TerrainNode};
 use super::ops::{
-    align_nodes, dissolve_reroute_node, distribute_nodes, hit_test_wire_screen,
-    insert_reroute_on_wire, knife_cut_wires, snap_nodes_to_grid, try_auto_splice_node, AlignAxis,
-    DistributeAxis,
+    align_nodes, dissolve_reroute_node, distribute_nodes, estimate_node_size,
+    hit_test_wire_screen, insert_reroute_on_wire, knife_cut_wires, optimize_and_arrange_snarl,
+    snap_nodes_to_grid, try_auto_splice_node, AlignAxis, DistributeAxis,
 };
 use super::{can_connect, propagate_reroute_socket, GraphBackdrop, GraphDoc, NodeFlags};
 use crate::ui::icons::{self, Icon};
@@ -176,6 +176,8 @@ pub struct SnarlCanvasState {
     pub active_guides: Vec<SnapGuide>,
     pub dragging_backdrop: Option<(usize, Pos2, [f32; 2], [f32; 2])>,
     pub lock_transform_frames: u8,
+    pub pending_fit_all: bool,
+    pub pending_optimize_arrange: bool,
 }
 
 impl Default for SnarlCanvasState {
@@ -210,6 +212,8 @@ impl Default for SnarlCanvasState {
             active_guides: Vec::new(),
             dragging_backdrop: None,
             lock_transform_frames: 0,
+            pending_fit_all: false,
+            pending_optimize_arrange: false,
         }
     }
 }
@@ -237,6 +241,42 @@ impl SnarlCanvasState {
             pos2(240.0 + stagger, 120.0 + stagger * 0.75)
         }
     }
+}
+
+pub fn compute_fit_all_transform(
+    snarl: &Snarl<TerrainNode>,
+    node_sizes: &HashMap<NodeId, Vec2>,
+    canvas_rect: Rect,
+    min_scale: f32,
+    max_fit_scale: f32,
+    padding: f32,
+    show_thumbnails: bool,
+) -> Option<TSTransform> {
+    if !canvas_rect.is_positive() {
+        return None;
+    }
+    let mut bb = Rect::NOTHING;
+    for (id, node) in snarl.node_ids() {
+        let Some(info) = snarl.get_node_info(id) else {
+            continue;
+        };
+        let sz = node_sizes
+            .get(&id)
+            .copied()
+            .filter(|s| s.x > 1.0 && s.y > 1.0)
+            .unwrap_or_else(|| estimate_node_size(node, show_thumbnails));
+        let r = Rect::from_min_size(info.pos, sz);
+        bb = if bb.is_positive() { bb.union(r) } else { r };
+    }
+    if !bb.is_positive() {
+        return None;
+    }
+    let avail = (canvas_rect.size() - Vec2::splat(padding * 2.0)).max(Vec2::splat(64.0));
+    let scale = (avail.x / bb.width().max(1.0))
+        .min(avail.y / bb.height().max(1.0))
+        .clamp(min_scale.max(0.1), max_fit_scale.max(min_scale.max(0.1)));
+    let translation = canvas_rect.center().to_vec2() - bb.center().to_vec2() * scale;
+    Some(TSTransform::new(translation, scale))
 }
 
 fn minimap_rect(canvas_rect: Rect) -> Rect {
@@ -583,7 +623,29 @@ pub fn show_snarl_with_marquee(
     if canvas.lock_transform_frames > 0 {
         canvas.lock_transform_frames -= 1;
     }
-    let lock_tx = if lock_frames_active
+    let mut fit_tx: Option<TSTransform> = None;
+    if canvas.pending_fit_all {
+        canvas.pending_fit_all = false;
+        let sizes = canvas.node_graph_sizes();
+        let min_s = style.min_scale.unwrap_or(0.25);
+        fit_tx = compute_fit_all_transform(
+            snarl,
+            &sizes,
+            canvas_rect,
+            min_s,
+            1.05,
+            48.0,
+            canvas.show_thumbnails,
+        );
+        if let Some(tx) = fit_tx {
+            canvas.last_transform = tx;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    let lock_tx = if let Some(tx) = fit_tx {
+        Some(tx)
+    } else if lock_frames_active
         || wire_double_clicked
         || canvas.knife_start.is_some()
         || canvas.dragging_backdrop.is_some()
@@ -658,6 +720,31 @@ pub fn show_snarl_with_marquee(
     if ui.ctx().data(|d| d.get_temp::<bool>(ctx_layout_id).unwrap_or(false)) {
         ui.ctx().data_mut(|d| d.remove::<bool>(ctx_layout_id));
         canvas.layout_changed = true;
+    }
+
+    let ctx_opt_arrange_id = egui::Id::unique("orogenax-ctx-optimize-arrange");
+    if ui.ctx().data(|d| d.get_temp::<bool>(ctx_opt_arrange_id).unwrap_or(false)) {
+        ui.ctx().data_mut(|d| d.remove::<bool>(ctx_opt_arrange_id));
+        let stats = optimize_and_arrange_snarl(snarl, &canvas.node_graph_sizes(), canvas.grid_step);
+        if stats.nodes_arranged > 0 || stats.reroutes_cleaned > 0 {
+            canvas.layout_changed = true;
+        }
+        if stats.reroutes_cleaned > 0 {
+            *graph_changed = true;
+            selected_set.retain(|id| snarl.get_node(*id).is_some());
+            if selected.is_some_and(|id| snarl.get_node(id).is_none()) {
+                *selected = None;
+            }
+        }
+        canvas.pending_fit_all = true;
+        ui.ctx().request_repaint();
+    }
+
+    let ctx_fit_all_id = egui::Id::unique("orogenax-ctx-fit-all");
+    if ui.ctx().data(|d| d.get_temp::<bool>(ctx_fit_all_id).unwrap_or(false)) {
+        ui.ctx().data_mut(|d| d.remove::<bool>(ctx_fit_all_id));
+        canvas.pending_fit_all = true;
+        ui.ctx().request_repaint();
     }
 
     // Active multi-node group drag, 16px grid snap & magnetic smart alignment guides
@@ -1841,6 +1928,17 @@ impl<'a, 'ov> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a, 'ov> {
                         }
                     });
             });
+        }
+        ui.separator();
+        if ui.button("Fit All Nodes  [Home]").clicked() {
+            let id = egui::Id::unique("orogenax-ctx-fit-all");
+            ui.ctx().data_mut(|d| d.insert_temp(id, true));
+            ui.close();
+        }
+        if ui.button("Optimize & Arrange").clicked() {
+            let id = egui::Id::unique("orogenax-ctx-optimize-arrange");
+            ui.ctx().data_mut(|d| d.insert_temp(id, true));
+            ui.close();
         }
     }
 
