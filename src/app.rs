@@ -689,10 +689,13 @@ impl MatGenApp {
 
         for tab in tabs {
             let vp_id = egui::ViewportId::from_hash_of(("orogenax-detached-tab", tab));
-            let builder = egui::ViewportBuilder::default()
+            let mut builder = egui::ViewportBuilder::default()
                 .with_title(format!("Orogenax — {}", tab.label()))
                 .with_inner_size(detached_window_default_size(tab))
                 .with_min_inner_size([260.0, 240.0]);
+            if let Some(icon) = icons::app_icon_data() {
+                builder = builder.with_icon(icon);
+            }
             ctx.show_viewport_immediate(vp_id, builder, |vp_ui, _class| {
                 let vp_ctx = vp_ui.ctx().clone();
                 if vp_ctx.input(|i| i.viewport().close_requested()) {
@@ -1305,6 +1308,7 @@ impl MatGenApp {
         let mut toggle_export = false;
         let mut toggle_compare = false;
         let mut toggle_knife = false;
+        let mut toggle_fullscreen = false;
 
         ctx.input(|i| {
             if i.modifiers.ctrl && i.key_pressed(egui::Key::Z) {
@@ -1418,6 +1422,9 @@ impl MatGenApp {
                 if i.key_pressed(egui::Key::Home) {
                     self.canvas.pending_fit_all = true;
                 }
+                if i.key_pressed(egui::Key::F11) {
+                    toggle_fullscreen = true;
+                }
             }
             if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
                 do_delete = true;
@@ -1522,6 +1529,10 @@ impl MatGenApp {
             self.selected_set.clear();
             self.doc.selected = None;
             self.canvas.knife_mode = false;
+        }
+        if toggle_fullscreen {
+            let is_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!is_fs));
         }
         if nudge_delta.length_sq() > 1e-6 && !self.selected_set.is_empty() {
             let before = self.doc.clone();
@@ -3887,9 +3898,13 @@ impl eframe::App for MatGenApp {
                                 close_after = true;
                             }
                         }
-                        let builtins: [(&str, fn(&mut Self, &egui::Context)); 7] = [
+                        let builtins: [(&str, fn(&mut Self, &egui::Context)); 8] = [
                             ("Action: Export Game Pack...", |app, _| {
                                 app.export_dialog.open = true;
+                            }),
+                            ("Action: Toggle Fullscreen (F11)", |_, ctx| {
+                                let is_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!is_fs));
                             }),
                             ("Action: Optimize & Arrange Nodes", |app, _| {
                                 app.optimize_and_arrange_active_sheet();

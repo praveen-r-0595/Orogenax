@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Id, Sense, Stroke,
@@ -8,6 +8,72 @@ use iconflow::{fonts, try_icon, Pack, Size, Style};
 
 use crate::graph::node::NodeCategory;
 use crate::ui::theme;
+
+pub const APP_ICON_SVG: &[u8] = include_bytes!("../../assets/orogenax.svg");
+
+/// Rasterizes the embedded `assets/orogenax.svg` brand icon into straight (un-premultiplied) RGBA.
+pub fn rasterize_app_icon_rgba(size: u32) -> Result<Vec<u8>, String> {
+    if size == 0 {
+        return Err("Icon size must be > 0".to_string());
+    }
+    let opts = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(APP_ICON_SVG, &opts)
+        .map_err(|e| format!("Failed to parse app icon SVG: {e}"))?;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)
+        .ok_or_else(|| "Failed to allocate icon pixmap".to_string())?;
+    let tree_size = tree.size();
+    let sx = size as f32 / tree_size.width().max(1e-3);
+    let sy = size as f32 / tree_size.height().max(1e-3);
+    let transform = resvg::tiny_skia::Transform::from_scale(sx, sy);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    // Convert tiny_skia premultiplied RGBA -> straight RGBA
+    let src = pixmap.data();
+    let mut out = vec![0u8; src.len()];
+    for (dst_px, src_px) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        let a = src_px[3];
+        if a == 0 {
+            dst_px.copy_from_slice(&[0, 0, 0, 0]);
+        } else {
+            let a16 = a as u16;
+            dst_px[0] = ((src_px[0] as u16 * 255 + a16 / 2) / a16).min(255) as u8;
+            dst_px[1] = ((src_px[1] as u16 * 255 + a16 / 2) / a16).min(255) as u8;
+            dst_px[2] = ((src_px[2] as u16 * 255 + a16 / 2) / a16).min(255) as u8;
+            dst_px[3] = a;
+        }
+    }
+    Ok(out)
+}
+
+/// Returns cached `egui::IconData` (`64x64` RGBA) for OS window/taskbar icons.
+pub fn app_icon_data() -> Option<Arc<egui::IconData>> {
+    static ICON: OnceLock<Option<Arc<egui::IconData>>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        const SIZE: u32 = 64;
+        rasterize_app_icon_rgba(SIZE).ok().map(|rgba| {
+            Arc::new(egui::IconData {
+                rgba,
+                width: SIZE,
+                height: SIZE,
+            })
+        })
+    })
+    .clone()
+}
+
+/// Returns a cached HiDPI `64x64` texture of the embedded SVG brand icon for UI chrome.
+pub fn brand_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = Id::unique("orogenax-brand-icon-tex");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(tex);
+    }
+    const SIZE: u32 = 64;
+    let rgba = rasterize_app_icon_rgba(SIZE).ok()?;
+    let img = egui::ColorImage::from_rgba_unmultiplied([SIZE as usize, SIZE as usize], &rgba);
+    let tex = ctx.load_texture("orogenax-brand-icon", img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {

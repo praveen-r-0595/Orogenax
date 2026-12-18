@@ -153,9 +153,14 @@ pub fn show_title_bar(
 ) -> egui::Response {
     icons::ensure_icon_fonts(ui.ctx());
     let p = theme::palette(state.theme_mode);
-    let is_max = ui
-        .ctx()
-        .input(|i| i.viewport().maximized.unwrap_or(false));
+    let (is_max, is_fullscreen) = ui.ctx().input(|i| {
+        let vp = i.viewport();
+        (
+            vp.maximized.unwrap_or(false),
+            vp.fullscreen.unwrap_or(false),
+        )
+    });
+    let is_expanded = is_max || is_fullscreen;
 
     let panel_resp = egui::Panel::top("matgen-title-bar")
         .exact_size(32.0)
@@ -165,9 +170,18 @@ pub fn show_title_bar(
             let bar_rect = ui.max_rect();
 
             ui.horizontal_centered(|ui| {
-                ui.add_space(12.0);
-                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                draw_mountain_mark(ui.painter(), icon_rect, p.text_primary);
+                ui.add_space(10.0);
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                if let Some(tex) = icons::brand_icon_texture(ui.ctx()) {
+                    ui.painter().image(
+                        tex.id(),
+                        icon_rect,
+                        egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    draw_mountain_mark(ui.painter(), icon_rect, p.text_primary);
+                }
                 ui.add_space(7.0);
                 ui.label(
                     egui::RichText::new("Orogenax")
@@ -194,11 +208,21 @@ pub fn show_title_bar(
                         {
                             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
                         }
-                        if draw_caption_button(ui, CaptionKind::Maximize(is_max), &p)
-                            .on_hover_text(if is_max { "Restore" } else { "Maximize" })
+                        if draw_caption_button(ui, CaptionKind::Maximize(is_expanded), &p)
+                            .on_hover_text(if is_fullscreen {
+                                "Exit Fullscreen (F11)"
+                            } else if is_max {
+                                "Restore"
+                            } else {
+                                "Maximize"
+                            })
                             .clicked()
                         {
-                            ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+                            if is_fullscreen {
+                                ui.ctx().send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                            } else {
+                                ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+                            }
                         }
                         if draw_caption_button(ui, CaptionKind::Minimize, &p)
                             .on_hover_text("Minimize")
@@ -244,7 +268,11 @@ pub fn show_title_bar(
                             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
                         }
                         if drag_resp.double_clicked() {
-                            ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+                            if is_fullscreen {
+                                ui.ctx().send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                            } else {
+                                ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+                            }
                         }
                     },
                 );
@@ -459,6 +487,19 @@ pub fn show_menu_bar(
                         actions.push(ChromeAction::ResetCamera);
                         ui.close();
                     }
+                    ui.separator();
+                    let is_fs = ui
+                        .ctx()
+                        .input(|i| i.viewport().fullscreen.unwrap_or(false));
+                    let fs_label = if is_fs {
+                        "Exit Fullscreen  (F11)"
+                    } else {
+                        "Fullscreen  (F11)"
+                    };
+                    if ui.button(fs_label).clicked() {
+                        ui.ctx().send_viewport_cmd(ViewportCommand::Fullscreen(!is_fs));
+                        ui.close();
+                    }
                 });
 
                 ui.menu_button("Tools", |ui| {
@@ -524,6 +565,19 @@ pub fn show_menu_bar(
                     }
                     if ui.button("Reset 3D Camera  (F)").clicked() {
                         actions.push(ChromeAction::ResetCamera);
+                        ui.close();
+                    }
+                    ui.separator();
+                    let is_fs = ui
+                        .ctx()
+                        .input(|i| i.viewport().fullscreen.unwrap_or(false));
+                    let fs_label = if is_fs {
+                        "Exit Fullscreen  (F11)"
+                    } else {
+                        "Fullscreen  (F11)"
+                    };
+                    if ui.button(fs_label).clicked() {
+                        ui.ctx().send_viewport_cmd(ViewportCommand::Fullscreen(!is_fs));
                         ui.close();
                     }
                 });
@@ -878,8 +932,11 @@ pub fn show_status_bar(
 
 pub fn handle_window_resize_and_border(ctx: &egui::Context, mode: ThemeMode) {
     let p = theme::palette(mode);
-    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-    if is_max {
+    let is_expanded = ctx.input(|i| {
+        let vp = i.viewport();
+        vp.maximized.unwrap_or(false) || vp.fullscreen.unwrap_or(false)
+    });
+    if is_expanded {
         return;
     }
 

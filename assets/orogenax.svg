@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1C1E22"/>
+      <stop offset="100%" stop-color="#0F1012"/>
+    </linearGradient>
+    <linearGradient id="peak-lit" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F4F5F7"/>
+      <stop offset="100%" stop-color="#C8CCD4"/>
+    </linearGradient>
+    <linearGradient id="peak-shade" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8A909C"/>
+      <stop offset="100%" stop-color="#4A4F58"/>
+    </linearGradient>
+    <linearGradient id="peak-sub" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#B8BDC7"/>
+      <stop offset="100%" stop-color="#6E7480"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded obsidian studio badge -->
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bg-grad)" stroke="#34373F" stroke-width="4"/>
+
+  <!-- Distant secondary alpine peak -->
+  <polygon points="108,170 162,84 218,170" fill="url(#peak-sub)"/>
+  <polygon points="162,84 218,170 168,170 156,128" fill="#5A606B"/>
+
+  <!-- Primary faceted alpine peak (lit face + shaded ridge) -->
+  <polygon points="38,170 112,56 184,170" fill="url(#peak-lit)"/>
+  <polygon points="112,56 184,170 120,170 106,118" fill="url(#peak-shade)"/>
+
+  <!-- Sharp snow/crest highlight facet -->
+  <polygon points="112,56 88,94 106,104 112,86 122,98" fill="#FFFFFF" opacity="0.9"/>
+
+  <!-- Topographic strata contour lines beneath base -->
+  <path d="M 42 186 Q 94 176 132 188 T 214 184" fill="none" stroke="#545964" stroke-width="4.5" stroke-linecap="round"/>
+  <path d="M 56 206 Q 108 198 148 208 T 200 204" fill="none" stroke="#3B3F47" stroke-width="3.5" stroke-linecap="round"/>
+</svg>

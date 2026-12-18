@@ -2404,3 +2404,64 @@ fn test_optimize_arrange_and_fit_all_nodes_headless() {
     }
 }
 
+#[test]
+fn test_app_svg_icon_rasterizes_and_renders_in_titlebar() {
+    let icon = orogenax::ui::icons::app_icon_data().expect("embedded SVG icon must rasterize");
+    assert_eq!(icon.width, 64);
+    assert_eq!(icon.height, 64);
+    assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+    let visible_pixels = icon
+        .rgba
+        .chunks_exact(4)
+        .filter(|px| px[3] > 200)
+        .count();
+    assert!(
+        visible_pixels > 2000,
+        "Expected solid badge icon pixels, got {visible_pixels}"
+    );
+    let bright_peak_pixels = icon
+        .rgba
+        .chunks_exact(4)
+        .filter(|px| px[3] > 200 && px[0] > 180 && px[1] > 180 && px[2] > 180)
+        .count();
+    assert!(
+        bright_peak_pixels > 100,
+        "Expected bright alpine peak pixels in icon, got {bright_peak_pixels}"
+    );
+
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, ThemeMode::Dark);
+    let mut actions = Vec::new();
+    let mut out = ctx.run_ui(base_input(0.1, vec![]), |ui| {
+        let state = ChromeState {
+            doc_title: "Alpine Peak",
+            theme_mode: ThemeMode::Dark,
+            active_preset: Some(PresetKind::AlpinePeaks),
+            can_undo: false,
+            can_redo: false,
+            can_group: false,
+            node_count: 5,
+            wire_count: 4,
+            selected_count: 0,
+            sheet_name: "Main",
+            inspected_label: "Output",
+            preview_res: 1024,
+            build_res: 2048,
+            active_layout: LayoutPreset::SplitGraph3D,
+            ui_scale_pct: 100,
+            eval_ms: 12.0,
+            cache_bytes: 0,
+            eval_progress: None,
+            status_msg: None,
+            open_tabs: [true; 7],
+            detached_tabs: [false; 7],
+        };
+        chrome::show_title_bar(ui, &state, &mut actions);
+    });
+    out.textures_delta.clear();
+    assert!(
+        orogenax::ui::icons::brand_icon_texture(&ctx).is_some(),
+        "brand_icon_texture must load and cache in egui context"
+    );
+}
+
