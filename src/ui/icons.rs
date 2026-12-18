@@ -83,6 +83,9 @@ pub enum Icon {
     DistributeH,
     DistributeV,
     Spline,
+    Play,
+    Pause,
+    Compass,
 }
 
 impl Icon {
@@ -159,6 +162,9 @@ impl Icon {
         Icon::DistributeH,
         Icon::DistributeV,
         Icon::Spline,
+        Icon::Play,
+        Icon::Pause,
+        Icon::Compass,
     ];
 
     pub const fn lucide_name(self) -> &'static str {
@@ -235,6 +241,9 @@ impl Icon {
             Icon::DistributeH => "align-horizontal-distribute-center",
             Icon::DistributeV => "align-vertical-distribute-center",
             Icon::Spline => "spline",
+            Icon::Play => "play",
+            Icon::Pause => "pause",
+            Icon::Compass => "compass",
         }
     }
 }

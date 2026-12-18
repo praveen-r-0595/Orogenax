@@ -87,7 +87,19 @@ impl OrbitCamera {
 
     pub fn orbit(&mut self, delta_x: f32, delta_y: f32) {
         self.yaw += delta_x * 0.008;
-        self.pitch = (self.pitch + delta_y * 0.007).clamp(0.08, 1.48);
+        self.pitch = (self.pitch + delta_y * 0.007).clamp(0.02, 1.52);
+    }
+
+    pub fn snap_orbit(&mut self, yaw: f32, pitch: f32) {
+        self.mode = CameraMode::Orbit;
+        self.yaw = yaw;
+        self.pitch = pitch.clamp(0.02, 1.52);
+    }
+
+    pub fn turntable_step(&mut self, dt: f32, speed_rad_s: f32) {
+        if matches!(self.mode, CameraMode::Orbit) {
+            self.yaw = (self.yaw + speed_rad_s * dt.clamp(0.0, 0.1)) % std::f32::consts::TAU;
+        }
     }
 
     pub fn look(&mut self, delta_x: f32, delta_y: f32) {
@@ -165,7 +177,16 @@ impl OrbitCamera {
             return;
         }
         let factor = (1.0 - scroll_y * 0.0015).clamp(0.7, 1.3);
-        self.distance = (self.distance * factor).clamp(0.6, 8.0);
+        self.distance = (self.distance * factor).clamp(0.35, 9.0);
+    }
+
+    pub fn view_matrix(&self) -> Mat4 {
+        let eye = self.eye_pos();
+        let look_target = match self.mode {
+            CameraMode::Orbit => self.target,
+            CameraMode::FreeFly | CameraMode::FirstPersonWalk => eye + self.fly_forward(),
+        };
+        glam::camera::rh::view::look_at_mat4(eye, look_target, Vec3::Y)
     }
 
     pub fn eye_pos(&self) -> Vec3 {
@@ -182,12 +203,7 @@ impl OrbitCamera {
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let eye = self.eye_pos();
-        let look_target = match self.mode {
-            CameraMode::Orbit => self.target,
-            CameraMode::FreeFly | CameraMode::FirstPersonWalk => eye + self.fly_forward(),
-        };
-        let view = glam::camera::rh::view::look_at_mat4(eye, look_target, Vec3::Y);
+        let view = self.view_matrix();
         let proj = glam::camera::rh::proj::directx::perspective(
             self.fov_y_rad,
             aspect.max(0.1),

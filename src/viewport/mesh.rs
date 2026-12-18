@@ -65,7 +65,150 @@ pub fn create_grid_mesh(device: &wgpu::Device, subdivisions: u32) -> GridMesh {
 }
 
 pub fn create_water_quad(device: &wgpu::Device) -> GridMesh {
-    create_grid_mesh(device, 2)
+    create_grid_mesh(device, 64)
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct SkirtVertex {
+    pub pos: [f32; 2],
+    pub uv: [f32; 2],
+    pub normal_xz: [f32; 2],
+    /// `flags[0]`: 0.0 = top rim (follows terrain height), 1.0 = bottom base.
+    /// `flags[1]`: 0.0 = vertical geological wall, 1.0 = bottom cap.
+    pub flags: [f32; 2],
+}
+
+pub struct SkirtMesh {
+    pub vertex_buffer: wgpu::Buffer,
+    pub index_buffer: wgpu::Buffer,
+    pub index_count: u32,
+}
+
+/// Builds a watertight 4-wall geological diorama cross-section + bottom cap
+/// matching `create_grid_mesh(device, edge_subdivisions)` boundary vertices.
+pub fn create_diorama_skirt_mesh(device: &wgpu::Device, edge_subdivisions: u32) -> SkirtMesh {
+    let n = edge_subdivisions.max(2);
+    let mut vertices = Vec::with_capacity((n as usize) * 8 + 4);
+    let mut indices = Vec::with_capacity((n as usize - 1) * 24 + 6);
+
+    // Helper to append one vertical wall edge with verified outward CCW winding.
+    let mut push_wall = |nrm: [f32; 2], flip_winding: bool, sample_pt: &dyn Fn(u32) -> ([f32; 2], [f32; 2])| {
+        let base = vertices.len() as u32;
+        for i in 0..n {
+            let (pos, uv) = sample_pt(i);
+            vertices.push(SkirtVertex {
+                pos,
+                uv,
+                normal_xz: nrm,
+                flags: [0.0, 0.0],
+            });
+            vertices.push(SkirtVertex {
+                pos,
+                uv,
+                normal_xz: nrm,
+                flags: [1.0, 0.0],
+            });
+        }
+        for i in 0..(n - 1) {
+            let t0 = base + i * 2;
+            let b0 = t0 + 1;
+            let t1 = t0 + 2;
+            let b1 = t0 + 3;
+            if flip_winding {
+                indices.extend_from_slice(&[t0, t1, b0, t1, b1, b0]);
+            } else {
+                indices.extend_from_slice(&[t0, b0, t1, t1, b0, b1]);
+            }
+        }
+    };
+
+    // Front wall: z = +1, v = 1, outward +Z
+    push_wall([0.0, 1.0], false, &|i| {
+        let u = i as f32 / (n - 1) as f32;
+        ([(u - 0.5) * 2.0, 1.0], [u, 1.0])
+    });
+    // Back wall: z = -1, v = 0, outward -Z
+    push_wall([0.0, -1.0], true, &|i| {
+        let u = i as f32 / (n - 1) as f32;
+        ([(u - 0.5) * 2.0, -1.0], [u, 0.0])
+    });
+    // Right wall: x = +1, u = 1, outward +X
+    push_wall([1.0, 0.0], true, &|i| {
+        let v = i as f32 / (n - 1) as f32;
+        ([1.0, (v - 0.5) * 2.0], [1.0, v])
+    });
+    // Left wall: x = -1, u = 0, outward -X
+    push_wall([-1.0, 0.0], false, &|i| {
+        let v = i as f32 / (n - 1) as f32;
+        ([-1.0, (v - 0.5) * 2.0], [0.0, v])
+    });
+
+    // Bottom cap (y = base, outward -Y)
+    let cap_base = vertices.len() as u32;
+    for &(pos, uv) in &[
+        ([-1.0, -1.0], [0.0, 0.0]),
+        ([1.0, -1.0], [1.0, 0.0]),
+        ([-1.0, 1.0], [0.0, 1.0]),
+        ([1.0, 1.0], [1.0, 1.0]),
+    ] {
+        vertices.push(SkirtVertex {
+            pos,
+            uv,
+            normal_xz: [0.0, 0.0],
+            flags: [1.0, 1.0],
+        });
+    }
+    indices.extend_from_slice(&[
+        cap_base,
+        cap_base + 1,
+        cap_base + 2,
+        cap_base + 1,
+        cap_base + 3,
+        cap_base + 2,
+    ]);
+
+    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("terrain-skirt-vb"),
+        contents: bytemuck::cast_slice(&vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("terrain-skirt-ib"),
+        contents: bytemuck::cast_slice(&indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    SkirtMesh {
+        vertex_buffer,
+        index_buffer,
+        index_count: indices.len() as u32,
+    }
+}
+
+pub fn create_floor_quad(device: &wgpu::Device, half_extent: f32) -> GridMesh {
+    let e = half_extent.max(2.0);
+    let vertices = [
+        TerrainVertex { pos: [-e, -e], uv: [0.0, 0.0] },
+        TerrainVertex { pos: [e, -e], uv: [1.0, 0.0] },
+        TerrainVertex { pos: [-e, e], uv: [0.0, 1.0] },
+        TerrainVertex { pos: [e, e], uv: [1.0, 1.0] },
+    ];
+    let indices: [u32; 6] = [0, 2, 1, 1, 2, 3];
+    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("terrain-floor-vb"),
+        contents: bytemuck::cast_slice(&vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("terrain-floor-ib"),
+        contents: bytemuck::cast_slice(&indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    GridMesh {
+        vertex_buffer,
+        index_buffer,
+        index_count: 6,
+    }
 }
 
 /// Build concentric adaptive clipmap geometry covering `[-1..1]^2` with high inner LOD

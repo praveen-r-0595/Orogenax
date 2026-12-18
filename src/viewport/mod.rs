@@ -11,7 +11,10 @@ use glam::Vec3;
 
 use crate::engine::buffers::GpuField;
 use crate::viewport::camera::OrbitCamera;
-use crate::viewport::mesh::{create_clipmap_mesh, create_water_quad, GridMesh, TerrainVertex};
+use crate::viewport::mesh::{
+    create_diorama_skirt_mesh, create_floor_quad, create_grid_mesh, create_water_quad, GridMesh,
+    SkirtMesh, SkirtVertex, TerrainVertex,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShadingMode {
@@ -56,6 +59,84 @@ impl ShadingMode {
             Self::MacroAlbedo => "Albedo",
             Self::Wireframe => "Wireframe",
             Self::TopDown2D => "2D Map",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EnvironmentPreset {
+    #[default]
+    AlpineSky,
+    GoldenHour,
+    Overcast,
+    StudioDark,
+    Moonlight,
+}
+
+impl EnvironmentPreset {
+    pub const ALL: [Self; 5] = [
+        Self::AlpineSky,
+        Self::GoldenHour,
+        Self::Overcast,
+        Self::StudioDark,
+        Self::Moonlight,
+    ];
+
+    pub fn as_u32(self) -> u32 {
+        match self {
+            Self::AlpineSky => 0,
+            Self::GoldenHour => 1,
+            Self::Overcast => 2,
+            Self::StudioDark => 3,
+            Self::Moonlight => 4,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AlpineSky => "Alpine",
+            Self::GoldenHour => "Golden Hour",
+            Self::Overcast => "Overcast",
+            Self::StudioDark => "Studio",
+            Self::Moonlight => "Moonlight",
+        }
+    }
+
+    pub fn recommended_sun(self) -> (f32, f32) {
+        match self {
+            Self::AlpineSky => (42.0, 36.0),
+            Self::GoldenHour => (28.0, 14.0),
+            Self::Overcast => (60.0, 52.0),
+            Self::StudioDark => (48.0, 42.0),
+            Self::Moonlight => (210.0, 28.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MeshQuality {
+    Draft,
+    #[default]
+    High,
+    Ultra,
+}
+
+impl MeshQuality {
+    pub const ALL: [Self; 3] = [Self::Draft, Self::High, Self::Ultra];
+
+    pub fn subdivisions(self) -> u32 {
+        match self {
+            Self::Draft => 256,
+            Self::High => 512,
+            Self::Ultra => 1024,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Draft => "Draft 256",
+            Self::High => "High 512",
+            Self::Ultra => "Ultra 1024",
         }
     }
 }
@@ -157,6 +238,16 @@ pub struct ViewportSettings {
     pub compare_split: f32,
     /// [u, v, radius, active (1.0 = show ring)]
     pub brush_cursor: [f32; 4],
+    pub env_preset: EnvironmentPreset,
+    pub mesh_quality: MeshQuality,
+    pub exposure: f32,
+    pub fog_density: f32,
+    pub ao_strength: f32,
+    pub diorama_base: bool,
+    pub ground_grid: bool,
+    pub turntable: bool,
+    pub turntable_speed: f32,
+    pub elapsed_sec: f32,
 }
 
 impl Default for ViewportSettings {
@@ -191,6 +282,16 @@ impl Default for ViewportSettings {
             compare_active: false,
             compare_split: 0.5,
             brush_cursor: [0.5, 0.5, 0.08, 0.0],
+            env_preset: EnvironmentPreset::AlpineSky,
+            mesh_quality: MeshQuality::High,
+            exposure: 1.08,
+            fog_density: 0.42,
+            ao_strength: 0.80,
+            diorama_base: true,
+            ground_grid: true,
+            turntable: false,
+            turntable_speed: 0.28,
+            elapsed_sec: 0.0,
         }
     }
 }
@@ -199,6 +300,7 @@ impl Default for ViewportSettings {
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 struct RenderUniforms {
     view_proj: [[f32; 4]; 4],
+    inv_view_proj: [[f32; 4]; 4],
     cam_pos: [f32; 4],
     sun_dir: [f32; 4],
     params0: [f32; 4],
@@ -206,17 +308,29 @@ struct RenderUniforms {
     brush: [f32; 4],
     compare: [f32; 4],
     pbr: [f32; 4],
+    atmo: [f32; 4],
+    extra: [f32; 4],
 }
+
+const MSAA_SAMPLES: u32 = 4;
 
 pub struct ViewportRenderer {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     bgl: wgpu::BindGroupLayout,
+    sky_pipeline: wgpu::RenderPipeline,
+    floor_pipeline: wgpu::RenderPipeline,
     terrain_pipeline: wgpu::RenderPipeline,
+    skirt_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
     grid: GridMesh,
+    skirt: SkirtMesh,
+    floor_quad: GridMesh,
     water_quad: GridMesh,
+    mesh_quality: MeshQuality,
     uniform_buf: wgpu::Buffer,
+    _msaa_color_tex: wgpu::Texture,
+    msaa_color_view: wgpu::TextureView,
     color_tex: wgpu::Texture,
     color_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
@@ -310,6 +424,84 @@ impl ViewportRenderer {
             ],
         };
 
+        let multisample = wgpu::MultisampleState {
+            count: MSAA_SAMPLES,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        };
+
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky-render-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_sky"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_sky"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample,
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let floor_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("floor-render-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_floor"),
+                buffers: &[Some(vertex_layout.clone())],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_floor"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample,
+            multiview_mask: None,
+            cache: None,
+        });
+
         let terrain_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("terrain-render-pipeline"),
             layout: Some(&pipeline_layout),
@@ -342,7 +534,71 @@ impl ViewportRenderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample,
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let skirt_vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<SkirtVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 8,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 24,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+            ],
+        };
+
+        let skirt_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("skirt-render-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_skirt"),
+                buffers: &[Some(skirt_vertex_layout)],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_skirt"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample,
             multiview_mask: None,
             cache: None,
         });
@@ -378,12 +634,15 @@ impl ViewportRenderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample,
             multiview_mask: None,
             cache: None,
         });
 
-        let grid = create_clipmap_mesh(&device, 5, 64);
+        let mesh_quality = MeshQuality::High;
+        let grid = create_grid_mesh(&device, mesh_quality.subdivisions());
+        let skirt = create_diorama_skirt_mesh(&device, mesh_quality.subdivisions());
+        let floor_quad = create_floor_quad(&device, 24.0);
         let water_quad = create_water_quad(&device);
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewport-uniform"),
@@ -393,23 +652,45 @@ impl ViewportRenderer {
         });
 
         let init_size = [800, 480];
-        let (color_tex, color_view, depth_view) = create_targets(&device, init_size);
+        let (msaa_color_tex, msaa_color_view, color_tex, color_view, depth_view) =
+            create_targets(&device, init_size);
 
         Self {
             device,
             queue,
             bgl,
+            sky_pipeline,
+            floor_pipeline,
             terrain_pipeline,
+            skirt_pipeline,
             water_pipeline,
             grid,
+            skirt,
+            floor_quad,
             water_quad,
+            mesh_quality,
             uniform_buf,
+            _msaa_color_tex: msaa_color_tex,
+            msaa_color_view,
             color_tex,
             color_view,
             depth_view,
             size: init_size,
             egui_tex_id: None,
         }
+    }
+
+    pub fn set_mesh_quality(&mut self, quality: MeshQuality) {
+        if self.mesh_quality != quality {
+            self.mesh_quality = quality;
+            let subdiv = quality.subdivisions();
+            self.grid = create_grid_mesh(&self.device, subdiv);
+            self.skirt = create_diorama_skirt_mesh(&self.device, subdiv);
+        }
+    }
+
+    pub fn mesh_quality(&self) -> MeshQuality {
+        self.mesh_quality
     }
 
     pub fn size(&self) -> [u32; 2] {
@@ -420,7 +701,9 @@ impl ViewportRenderer {
         let clamped = [desired_size[0].max(64), desired_size[1].max(64)];
         if clamped != self.size {
             self.size = clamped;
-            let (ct, cv, dv) = create_targets(&self.device, clamped);
+            let (mt, mv, ct, cv, dv) = create_targets(&self.device, clamped);
+            self._msaa_color_tex = mt;
+            self.msaa_color_view = mv;
             self.color_tex = ct;
             self.color_view = cv;
             self.depth_view = dv;
@@ -513,7 +796,9 @@ impl ViewportRenderer {
         let clamped = [desired_size[0].max(64), desired_size[1].max(64)];
         if clamped != self.size {
             self.size = clamped;
-            let (ct, cv, dv) = create_targets(&self.device, clamped);
+            let (mt, mv, ct, cv, dv) = create_targets(&self.device, clamped);
+            self._msaa_color_tex = mt;
+            self.msaa_color_view = mv;
             self.color_tex = ct;
             self.color_view = cv;
             self.depth_view = dv;
@@ -614,8 +899,10 @@ impl ViewportRenderer {
             && mask_field.is_none()
             && settings.shading != ShadingMode::MaskHeatmap;
 
+        let inv_vp = vp.inverse();
         let uniforms = RenderUniforms {
             view_proj: vp.to_cols_array_2d(),
+            inv_view_proj: inv_vp.to_cols_array_2d(),
             cam_pos: [eye.x, eye.y, eye.z, if hole_active { 1.0 } else { 0.0 }],
             sun_dir: [
                 sun.x,
@@ -655,6 +942,18 @@ impl ViewportRenderer {
                 } else {
                     0.0
                 },
+            ],
+            atmo: [
+                settings.env_preset.as_u32() as f32,
+                settings.exposure.clamp(0.3, 2.8),
+                settings.fog_density.clamp(0.0, 2.0),
+                settings.ao_strength.clamp(0.0, 1.8),
+            ],
+            extra: [
+                settings.elapsed_sec,
+                if settings.ground_grid { 1.0 } else { 0.0 },
+                if settings.diorama_base { 1.0 } else { 0.0 },
+                self.size[1].max(1) as f32,
             ],
         };
         self.queue.write_buffer(&self.uniform_buf, 0, bytes_of(&uniforms));
@@ -703,11 +1002,11 @@ impl ViewportRenderer {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("terrain-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.color_view,
-                    resolve_target: None,
+                    view: &self.msaa_color_view,
+                    resolve_target: Some(&self.color_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     },
                     depth_slice: None,
                 })],
@@ -724,12 +1023,37 @@ impl ViewportRenderer {
                 multiview_mask: None,
             });
 
+            // 1. Procedural Sky / Studio Cyclorama
+            rpass.set_pipeline(&self.sky_pipeline);
+            rpass.set_bind_group(0, &bg, &[]);
+            rpass.draw(0..3, 0..1);
+
+            // 2. High-density smooth Terrain Mesh
             rpass.set_pipeline(&self.terrain_pipeline);
             rpass.set_bind_group(0, &bg, &[]);
             rpass.set_vertex_buffer(0, self.grid.vertex_buffer.slice(..));
             rpass.set_index_buffer(self.grid.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             rpass.draw_indexed(0..self.grid.index_count, 0, 0..1);
 
+            // 3. Watertight Diorama Cross-Section Base
+            if settings.diorama_base && settings.shading != ShadingMode::TopDown2D {
+                rpass.set_pipeline(&self.skirt_pipeline);
+                rpass.set_bind_group(0, &bg, &[]);
+                rpass.set_vertex_buffer(0, self.skirt.vertex_buffer.slice(..));
+                rpass.set_index_buffer(self.skirt.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..self.skirt.index_count, 0, 0..1);
+            }
+
+            // 4. Infinite Fading Studio Ground Grid & Contact Shadow Plane
+            if settings.ground_grid && settings.shading != ShadingMode::TopDown2D {
+                rpass.set_pipeline(&self.floor_pipeline);
+                rpass.set_bind_group(0, &bg, &[]);
+                rpass.set_vertex_buffer(0, self.floor_quad.vertex_buffer.slice(..));
+                rpass.set_index_buffer(self.floor_quad.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..self.floor_quad.index_count, 0, 0..1);
+            }
+
+            // 5. Realistic Animated Water Plane
             if settings.water_enabled {
                 rpass.set_pipeline(&self.water_pipeline);
                 rpass.set_bind_group(0, &bg, &[]);
@@ -746,12 +1070,30 @@ impl ViewportRenderer {
 fn create_targets(
     device: &wgpu::Device,
     size: [u32; 2],
-) -> (wgpu::Texture, wgpu::TextureView, wgpu::TextureView) {
+) -> (
+    wgpu::Texture,
+    wgpu::TextureView,
+    wgpu::Texture,
+    wgpu::TextureView,
+    wgpu::TextureView,
+) {
     let extent = wgpu::Extent3d {
         width: size[0],
         height: size[1],
         depth_or_array_layers: 1,
     };
+    let msaa_color_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("viewport-msaa-color"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: MSAA_SAMPLES,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let msaa_color_view = msaa_color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
     let color_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("viewport-color"),
         size: extent,
@@ -770,12 +1112,12 @@ fn create_targets(
         label: Some("viewport-depth"),
         size: extent,
         mip_level_count: 1,
-        sample_count: 1,
+        sample_count: MSAA_SAMPLES,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
-    (color_tex, color_view, depth_view)
+    (msaa_color_tex, msaa_color_view, color_tex, color_view, depth_view)
 }

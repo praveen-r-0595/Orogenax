@@ -4,7 +4,9 @@ use egui_flex::{item, Flex, FlexAlign};
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme;
 use crate::viewport::camera::{CameraMode, OrbitCamera};
-use crate::viewport::{ScaleRefPropKind, ShadingMode, ViewportSettings};
+use crate::viewport::{
+    EnvironmentPreset, MeshQuality, ScaleRefPropKind, ShadingMode, ViewportSettings,
+};
 
 fn shading_short(mode: ShadingMode) -> &'static str {
     match mode {
@@ -34,6 +36,7 @@ pub fn show_viewport_bar(
         .align_items(FlexAlign::Center)
         .gap(Vec2::new(4.0, 4.0))
         .show(ui, |flex| {
+            // 1. Shading Mode
             flex.add_ui(item(), |ui| {
                 egui::ComboBox::from_id_salt("vp-shading-mode")
                     .width(66.0)
@@ -47,79 +50,192 @@ pub fn show_viewport_bar(
                     .on_hover_text("Shading Mode");
             });
 
+            // 2. Camera Mode + Quick Views & Lens Popover
             flex.add_ui(item(), |ui| {
-                let mut mode = camera.mode;
-                egui::ComboBox::from_id_salt("vp-cam-mode")
-                    .width(62.0)
-                    .selected_text(mode.label())
-                    .show_ui(ui, |ui| {
-                        for m in [
-                            CameraMode::Orbit,
-                            CameraMode::FreeFly,
-                            CameraMode::FirstPersonWalk,
-                        ] {
-                            if ui.selectable_value(&mut mode, m, m.label()).changed() {
-                                camera.set_mode(mode);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let mut mode = camera.mode;
+                    egui::ComboBox::from_id_salt("vp-cam-mode")
+                        .width(64.0)
+                        .selected_text(mode.label())
+                        .show_ui(ui, |ui| {
+                            for m in [
+                                CameraMode::Orbit,
+                                CameraMode::FreeFly,
+                                CameraMode::FirstPersonWalk,
+                            ] {
+                                if ui.selectable_value(&mut mode, m, m.label()).changed() {
+                                    camera.set_mode(mode);
+                                }
                             }
-                        }
-                    })
-                    .response
-                    .on_hover_text("Camera Navigation Mode");
+                        })
+                        .response
+                        .on_hover_text("Camera Navigation Mode");
+
+                    let cam_id = ui.make_persistent_id("vp-cam-views-popup");
+                    let cam_open = egui::Popup::is_id_open(ui.ctx(), cam_id);
+                    let resp = icons::icon_button(
+                        ui,
+                        Icon::Camera,
+                        cam_open || settings.turntable,
+                        "Camera Views, FOV & Turntable",
+                    );
+                    egui::Popup::from_toggle_button_response(&resp)
+                        .id(cam_id)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            ui.set_min_width(210.0);
+                            ui.label(
+                                egui::RichText::new("Quick Views")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(p.text_muted),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.button("Iso").clicked() {
+                                    camera.snap_orbit(0.72, 0.48);
+                                }
+                                if ui.button("Top").clicked() {
+                                    camera.snap_orbit(0.0, 1.50);
+                                }
+                                if ui.button("Front").clicked() {
+                                    camera.snap_orbit(std::f32::consts::FRAC_PI_2, 0.14);
+                                }
+                                if ui.button("Side").clicked() {
+                                    camera.snap_orbit(0.0, 0.14);
+                                }
+                            });
+                            ui.separator();
+                            let mut fov_deg = camera.fov_y_rad.to_degrees();
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut fov_deg, 25.0..=75.0)
+                                        .text("FOV")
+                                        .max_decimals(0)
+                                        .suffix("°"),
+                                )
+                                .changed()
+                            {
+                                camera.fov_y_rad = fov_deg.to_radians();
+                            }
+                            ui.add(
+                                egui::Slider::new(&mut camera.move_speed, 0.2..=6.0)
+                                    .text("Speed")
+                                    .max_decimals(2),
+                            );
+                            ui.separator();
+                            ui.checkbox(&mut settings.turntable, "Turntable Auto-Spin");
+                            if settings.turntable {
+                                ui.add(
+                                    egui::Slider::new(&mut settings.turntable_speed, 0.05..=1.5)
+                                        .text("Spin")
+                                        .max_decimals(2)
+                                        .suffix(" r/s"),
+                                );
+                            }
+                        });
+                });
             });
 
+            // 3. Environment, Sky, Lighting & Mesh Quality Popover
             flex.add_ui(item(), |ui| {
-                let sun_id = ui.make_persistent_id("vp-sun-popup");
-                let sun_open = egui::Popup::is_id_open(ui.ctx(), sun_id);
-                let resp = icons::icon_button(ui, Icon::Sun, sun_open, "Sun Direction & Elevation");
+                let env_id = ui.make_persistent_id("vp-env-popup");
+                let env_open = egui::Popup::is_id_open(ui.ctx(), env_id);
+                let resp = icons::icon_button(
+                    ui,
+                    Icon::Sun,
+                    env_open,
+                    "Environment, Lighting, Atmosphere & Mesh",
+                );
                 egui::Popup::from_toggle_button_response(&resp)
-                    .id(sun_id)
+                    .id(env_id)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
-                        ui.set_min_width(170.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Azimuth");
-                            ui.add(
-                                egui::Slider::new(&mut settings.sun_azimuth_deg, 0.0..=360.0)
-                                    .max_decimals(0)
-                                    .suffix("°"),
-                            );
+                        ui.set_min_width(248.0);
+                        ui.label(
+                            egui::RichText::new("Sky & Lighting Preset")
+                                .size(11.0)
+                                .strong()
+                                .color(p.text_muted),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for preset in EnvironmentPreset::ALL {
+                                if ui
+                                    .selectable_label(
+                                        settings.env_preset == preset,
+                                        preset.label(),
+                                    )
+                                    .clicked()
+                                {
+                                    settings.env_preset = preset;
+                                    let (az, el) = preset.recommended_sun();
+                                    settings.sun_azimuth_deg = az;
+                                    settings.sun_elevation_deg = el;
+                                }
+                            }
                         });
-                        ui.horizontal(|ui| {
-                            ui.label("Elevation");
-                            ui.add(
-                                egui::Slider::new(&mut settings.sun_elevation_deg, 5.0..=85.0)
-                                    .max_decimals(0)
-                                    .suffix("°"),
-                            );
-                        });
-                    });
-            });
-
-            flex.add_ui(item(), |ui| {
-                let h_id = ui.make_persistent_id("vp-height-popup");
-                let h_open = egui::Popup::is_id_open(ui.ctx(), h_id);
-                let resp =
-                    icons::icon_button(ui, Icon::ArrowUpDown, h_open, "Vertical Height Scale");
-                egui::Popup::from_toggle_button_response(&resp)
-                    .id(h_id)
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    .show(|ui| {
-                        ui.set_min_width(160.0);
+                        ui.separator();
                         ui.add(
-                            egui::Slider::new(&mut settings.height_scale, 0.15..=1.6)
-                                .text("Height")
+                            egui::Slider::new(&mut settings.sun_azimuth_deg, 0.0..=360.0)
+                                .text("Sun Azimuth")
+                                .max_decimals(0)
+                                .suffix("°"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut settings.sun_elevation_deg, 3.0..=85.0)
+                                .text("Sun Elevation")
+                                .max_decimals(0)
+                                .suffix("°"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut settings.exposure, 0.4..=2.2)
+                                .text("Exposure")
                                 .max_decimals(2),
                         );
+                        ui.add(
+                            egui::Slider::new(&mut settings.ao_strength, 0.0..=1.5)
+                                .text("Cavity AO")
+                                .max_decimals(2),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut settings.fog_density, 0.0..=1.5)
+                                .text("Atmo Fog")
+                                .max_decimals(2),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut settings.height_scale, 0.15..=1.6)
+                                .text("Height Scale")
+                                .max_decimals(2),
+                        );
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut settings.shadows_enabled, "Shadows");
+                            ui.checkbox(&mut settings.diorama_base, "Diorama");
+                            ui.checkbox(&mut settings.ground_grid, "Grid");
+                        });
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("Viewport Mesh Density")
+                                .size(11.0)
+                                .strong()
+                                .color(p.text_muted),
+                        );
+                        ui.horizontal(|ui| {
+                            for q in MeshQuality::ALL {
+                                ui.selectable_value(&mut settings.mesh_quality, q, q.label());
+                            }
+                        });
                     });
             });
 
+            // 4. Water Quick Toggle & Level
             flex.add_ui(item(), |ui| {
                 ui.horizontal(|ui| {
                     if icons::icon_button(
                         ui,
                         Icon::Waves,
                         settings.water_enabled,
-                        "Toggle Water Plane & Level",
+                        "Toggle Animated Water Plane & Level",
                     )
                     .clicked()
                     {
@@ -127,139 +243,79 @@ pub fn show_viewport_bar(
                     }
                     if settings.water_enabled {
                         ui.add_sized(
-                            [64.0, 18.0],
+                            [66.0, 18.0],
                             egui::Slider::new(&mut settings.water_level, 0.0..=0.8)
                                 .show_value(false)
                                 .max_decimals(2),
                         )
-                        .on_hover_text("Water Elevation");
+                        .on_hover_text(format!("Water Level: {:.2}", settings.water_level));
                     }
                 });
             });
 
+            // 5. Diagnostic & QA Overlays Popover
             flex.add_ui(item(), |ui| {
-                if icons::icon_button(
-                    ui,
-                    Icon::Mountain,
-                    settings.contours,
-                    "Elevation Contour Lines",
-                )
-                .clicked()
-                {
-                    settings.contours = !settings.contours;
-                }
-            });
-
-            flex.add_ui(item(), |ui| {
-                ui.horizontal(|ui| {
-                    if icons::icon_button(
-                        ui,
-                        Icon::Footprints,
-                        settings.walkability_overlay,
-                        "Walkability Slope Validator",
-                    )
-                    .clicked()
-                    {
-                        settings.walkability_overlay = !settings.walkability_overlay;
-                    }
-                    if settings.walkability_overlay {
-                        ui.add(
-                            egui::DragValue::new(&mut settings.walkable_max_deg)
-                                .range(10.0..=60.0)
-                                .speed(0.5)
-                                .suffix("°"),
-                        )
-                        .on_hover_text("Max Walkable Slope");
-                    }
-                });
-            });
-
-            flex.add_ui(item(), |ui| {
-                if icons::icon_button(
-                    ui,
-                    Icon::Crosshair,
-                    settings.sightline_active,
-                    "2-Point Line-of-Sight & Profile Validator",
-                )
-                .clicked()
-                {
-                    settings.sightline_active = !settings.sightline_active;
-                }
-            });
-
-            flex.add_ui(item(), |ui| {
-                if icons::icon_button(
-                    ui,
-                    Icon::Contrast,
-                    settings.shadows_enabled,
-                    "Directional Soft Terrain Shadows",
-                )
-                .clicked()
-                {
-                    settings.shadows_enabled = !settings.shadows_enabled;
-                }
-            });
-
-            flex.add_ui(item(), |ui| {
-                if icons::icon_button(
-                    ui,
-                    Icon::Wind,
-                    settings.flow_overlay,
-                    "Downhill Flow Vectors",
-                )
-                .clicked()
-                {
-                    settings.flow_overlay = !settings.flow_overlay;
-                }
-            });
-
-            flex.add_ui(item(), |ui| {
-                if icons::icon_button(
-                    ui,
-                    Icon::Grid3x3,
-                    settings.seam_grid_overlay,
-                    "Tile Grid & Seam Overlay",
-                )
-                .clicked()
-                {
-                    settings.seam_grid_overlay = !settings.seam_grid_overlay;
-                }
-            });
-
-            flex.add_ui(item(), |ui| {
-                if icons::icon_button(
-                    ui,
-                    Icon::Trees,
-                    settings.show_scatter_proxies,
-                    "3D Scatter Instance Proxies",
-                )
-                .clicked()
-                {
-                    settings.show_scatter_proxies = !settings.show_scatter_proxies;
-                }
-            });
-
-            flex.add_ui(item(), |ui| {
-                let prop_id = ui.make_persistent_id("vp-prop-popup");
-                let prop_active = settings.scale_prop != ScaleRefPropKind::None;
+                let any_overlay = settings.contours
+                    || settings.walkability_overlay
+                    || settings.sightline_active
+                    || settings.flow_overlay
+                    || settings.seam_grid_overlay
+                    || settings.scale_prop != ScaleRefPropKind::None;
+                let ov_id = ui.make_persistent_id("vp-overlays-popup");
+                let ov_open = egui::Popup::is_id_open(ui.ctx(), ov_id);
                 let resp = icons::icon_button(
                     ui,
-                    Icon::Ruler,
-                    prop_active,
-                    "World Scale Reference Prop",
+                    Icon::Layers,
+                    ov_open || any_overlay,
+                    "Terrain Overlays & Validators",
                 );
                 egui::Popup::from_toggle_button_response(&resp)
-                    .id(prop_id)
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                    .id(ov_id)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
-                        for prop in ScaleRefPropKind::ALL {
-                            if ui
-                                .selectable_label(settings.scale_prop == prop, prop.label())
-                                .clicked()
-                            {
-                                settings.scale_prop = prop;
+                        ui.set_min_width(220.0);
+                        ui.checkbox(&mut settings.contours, "Elevation Contour Lines");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut settings.walkability_overlay, "Walkability Max");
+                            if settings.walkability_overlay {
+                                ui.add(
+                                    egui::DragValue::new(&mut settings.walkable_max_deg)
+                                        .range(10.0..=60.0)
+                                        .speed(0.5)
+                                        .suffix("°"),
+                                );
                             }
-                        }
+                        });
+                        ui.checkbox(&mut settings.sightline_active, "2-Point Line-of-Sight");
+                        ui.checkbox(&mut settings.flow_overlay, "Downhill Flow Vectors");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut settings.seam_grid_overlay, "Tile Seam Grid");
+                            if settings.seam_grid_overlay {
+                                ui.add(
+                                    egui::DragValue::new(&mut settings.seam_tiles)
+                                        .range(2..=16)
+                                        .suffix("x"),
+                                );
+                            }
+                        });
+                        ui.checkbox(&mut settings.show_scatter_proxies, "3D Scatter Proxies");
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("Scale Reference Prop")
+                                .size(11.0)
+                                .strong()
+                                .color(p.text_muted),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for prop in ScaleRefPropKind::ALL {
+                                if ui
+                                    .selectable_label(settings.scale_prop == prop, prop.label())
+                                    .clicked()
+                                {
+                                    settings.scale_prop = prop;
+                                }
+                            }
+                        });
                     });
             });
 
@@ -295,6 +351,7 @@ pub fn show_viewport_bar(
 
             flex.add_ui(item().grow(1.0), |_| {});
 
+            // 6. Right-aligned Inspected Node Badge + Lock + Reset Camera
             flex.add_ui(item(), |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;

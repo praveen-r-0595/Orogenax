@@ -3766,8 +3766,171 @@ fn test_exp06_tactical_minimap_and_tile_pyramid_export() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn test_alloc_field_no_buffer_aliasing_on_unbypass_and_reroute_slot_reuse() {
+    use std::sync::Arc;
+    use orogenax::core::hash::assert_finite_and_bounded;
 
+    let mut engine = GpuEngine::new_headless().expect("Headless wgpu adapter required");
 
+    let mut snarl = Snarl::new();
+    let per = snarl.insert_node(pos2(0.0, 0.0), TerrainNode::default_perlin());
+    let mtn = snarl.insert_node(pos2(0.0, 140.0), TerrainNode::default_mountain());
+    let comb = snarl.insert_node(pos2(220.0, 60.0), TerrainNode::default_combine());
+    let warp = snarl.insert_node(pos2(440.0, 60.0), TerrainNode::default_warp());
+    let out = snarl.insert_node(pos2(660.0, 60.0), TerrainNode::Output);
 
+    snarl.connect(OutPinId { node: per, output: 0 }, InPinId { node: comb, input: 0 });
+    snarl.connect(OutPinId { node: mtn, output: 0 }, InPinId { node: comb, input: 1 });
+    snarl.connect(OutPinId { node: comb, output: 0 }, InPinId { node: warp, input: 0 });
+    snarl.connect(OutPinId { node: warp, output: 0 }, InPinId { node: out, input: 0 });
+
+    let mut doc = make_single_sheet_doc(snarl);
+    engine.evaluate(&doc, 64);
+
+    let comb_buf_initial = engine
+        .get_cached_output(comb, 0)
+        .expect("Combine output cached")
+        .clone();
+    let comb_vals_initial = read_scalar_field(&engine.device, &engine.queue, &comb_buf_initial);
+
+    // 1. Bypass -> Unbypass on Warp (used to alias Combine buffer into Warp's cache slot)
+    doc.node_flags_mut(0, warp).bypassed = true;
+    engine.evaluate(&doc, 64);
+    let warp_bypassed = engine.get_cached_output(warp, 0).unwrap();
+    assert!(
+        Arc::ptr_eq(&comb_buf_initial.buffer, &warp_bypassed.buffer),
+        "Bypassed Warp should forward upstream Combine GpuField"
+    );
+
+    doc.node_flags_mut(0, warp).bypassed = false;
+    engine.evaluate(&doc, 64);
+
+    let comb_after_unbypass = engine.get_cached_output(comb, 0).unwrap().clone();
+    let warp_after_unbypass = engine.get_cached_output(warp, 0).unwrap().clone();
+    assert!(
+        !Arc::ptr_eq(&comb_after_unbypass.buffer, &warp_after_unbypass.buffer),
+        "Un-bypassed Warp must allocate its own output buffer rather than aliasing Combine's"
+    );
+    let comb_vals_after = read_scalar_field(&engine.device, &engine.queue, &comb_after_unbypass);
+    let warp_vals_after = read_scalar_field(&engine.device, &engine.queue, &warp_after_unbypass);
+    assert_eq!(comb_vals_initial, comb_vals_after, "Combine buffer must remain untouched");
+    assert_ne!(comb_vals_after, warp_vals_after, "Warp must compute warped terrain");
+
+    // 2. Delete pass-through Reroute and immediately reuse its NodeId slot for a new Warp
+    let rr = doc
+        .snarl
+        .insert_node(pos2(330.0, 200.0), TerrainNode::default_reroute());
+    doc.snarl
+        .connect(OutPinId { node: comb, output: 0 }, InPinId { node: rr, input: 0 });
+    engine.evaluate(&doc, 64);
+    assert!(Arc::ptr_eq(
+        &engine.get_cached_output(rr, 0).unwrap().buffer,
+        &comb_after_unbypass.buffer
+    ));
+
+    let _removed = doc.snarl.remove_node(rr);
+    let new_warp = doc
+        .snarl
+        .insert_node(pos2(330.0, 200.0), TerrainNode::default_warp());
+    assert_eq!(
+        new_warp, rr,
+        "Expected Snarl slab to reuse deleted Reroute NodeId slot"
+    );
+    doc.snarl
+        .connect(OutPinId { node: comb, output: 0 }, InPinId { node: new_warp, input: 0 });
+    engine.evaluate(&doc, 64);
+
+    let new_warp_out = engine.get_cached_output(new_warp, 0).unwrap().clone();
+    assert!(
+        !Arc::ptr_eq(&new_warp_out.buffer, &comb_after_unbypass.buffer),
+        "Reused NodeId slot must not alias upstream Combine buffer"
+    );
+    let new_warp_vals = read_scalar_field(&engine.device, &engine.queue, &new_warp_out);
+    assert_finite_and_bounded(&new_warp_vals, -1.0, 3.0).unwrap();
+
+    // 3. External GpuField clone held (simulating viewport / readback reader) while upstream updates
+    let held_clone = comb_after_unbypass;
+    if let Some(TerrainNode::Combine { ratio, .. }) = doc.snarl.get_node_mut(comb) {
+        *ratio = 0.85;
+    }
+    engine.evaluate(&doc, 64);
+    let comb_updated = engine.get_cached_output(comb, 0).unwrap();
+    assert!(
+        !Arc::ptr_eq(&held_clone.buffer, &comb_updated.buffer),
+        "Re-evaluating Combine while an external clone is held must allocate a fresh buffer"
+    );
+}
+
+#[test]
+fn test_diorama_skirt_mesh_watertight_and_env_presets_render() {
+    use orogenax::viewport::mesh::create_diorama_skirt_mesh;
+    use orogenax::viewport::{EnvironmentPreset, MeshQuality};
+
+    let mut engine = GpuEngine::new_headless().expect("Headless wgpu adapter required");
+    let skirt_64 = create_diorama_skirt_mesh(&engine.device, 64);
+    assert_eq!(
+        skirt_64.index_count,
+        (64 - 1) * 24 + 6,
+        "Watertight 4-wall diorama + bottom cap index count mismatch"
+    );
+
+    let doc = build_preset(PresetKind::AlpinePeaks);
+    engine.evaluate(&doc, 64);
+    let (h_opt, c_opt, _) = engine.get_output_node_fields(&doc);
+    let hf = h_opt.unwrap();
+    let dummy_s = engine.dummy_scalar_field(64);
+    let dummy_c = engine.dummy_color_field(64);
+
+    let mut vp = ViewportRenderer::new(engine.device.clone(), engine.queue.clone());
+    vp.resize_headless([160, 160]);
+    vp.set_mesh_quality(MeshQuality::Draft);
+    assert_eq!(vp.mesh_quality(), MeshQuality::Draft);
+    vp.set_mesh_quality(MeshQuality::High);
+    assert_eq!(vp.mesh_quality(), MeshQuality::High);
+
+    let cam = OrbitCamera::default();
+    let mut frames = Vec::new();
+    for preset in EnvironmentPreset::ALL {
+        let mut settings = ViewportSettings::default();
+        settings.env_preset = preset;
+        let (az, el) = preset.recommended_sun();
+        settings.sun_azimuth_deg = az;
+        settings.sun_elevation_deg = el;
+        settings.water_enabled = true;
+        settings.water_level = 0.25;
+        settings.diorama_base = true;
+        settings.ground_grid = true;
+        vp.render(&cam, &settings, &hf, c_opt.as_ref(), None, &dummy_s, &dummy_c);
+        let (w, h, px) = vp.readback_rgba();
+        assert_eq!((w, h), (160, 160));
+        frames.push((preset, px));
+    }
+
+    assert_ne!(
+        frames[0].1, frames[1].1,
+        "AlpineSky and GoldenHour must render distinct atmospheric frames"
+    );
+    assert_ne!(
+        frames[0].1, frames[3].1,
+        "AlpineSky and StudioDark must render distinct background/lighting"
+    );
+
+    let mut no_diorama = ViewportSettings::default();
+    no_diorama.diorama_base = false;
+    no_diorama.ground_grid = false;
+    vp.render(&cam, &no_diorama, &hf, c_opt.as_ref(), None, &dummy_s, &dummy_c);
+    let (_, _, px_no_diorama) = vp.readback_rgba();
+
+    let mut with_diorama = ViewportSettings::default();
+    with_diorama.diorama_base = true;
+    with_diorama.ground_grid = true;
+    vp.render(&cam, &with_diorama, &hf, c_opt.as_ref(), None, &dummy_s, &dummy_c);
+    let (_, _, px_with_diorama) = vp.readback_rgba();
+    assert_ne!(
+        px_no_diorama, px_with_diorama,
+        "Diorama skirt + ground grid must be visibly rendered when enabled"
+    );
+}
 
 

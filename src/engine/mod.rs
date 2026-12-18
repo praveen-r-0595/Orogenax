@@ -913,6 +913,26 @@ impl GpuEngine {
         self.lru_tick = self.lru_tick.wrapping_add(1);
         let tick = self.lru_tick;
 
+        let sheet_count = doc.sheet_count() as u64;
+        self.cache.retain(|&(scope, nid, _), _| {
+            if scope < sheet_count {
+                doc.snarl_at(scope as usize)
+                    .and_then(|s| s.get_node(nid))
+                    .is_some()
+            } else {
+                true
+            }
+        });
+        self.spilled_cache.retain(|&(scope, nid, _), _| {
+            if scope < sheet_count {
+                doc.snarl_at(scope as usize)
+                    .and_then(|s| s.get_node(nid))
+                    .is_some()
+            } else {
+                true
+            }
+        });
+
         let mut cache_hits = 0usize;
         let mut nodes_dispatched = 0usize;
         let mut portal_bus: HashMap<String, (u64, GpuField)> = HashMap::new();
@@ -3401,7 +3421,10 @@ impl GpuEngine {
         label: &str,
     ) -> GpuField {
         if let Some(existing) = self.cache.get(&(scope, node_id, output_idx)) {
-            if existing.resolution == res && existing.field.format == format {
+            if existing.resolution == res
+                && existing.field.format == format
+                && Arc::strong_count(&existing.field.buffer) == 1
+            {
                 return existing.field.clone();
             }
         }

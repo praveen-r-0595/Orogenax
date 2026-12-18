@@ -1651,7 +1651,13 @@ impl MatGenApp {
             &label,
             has_brush_node,
         );
-        ui.separator();
+
+        let (time_sec, stable_dt) = ui.input(|i| (i.time as f32, i.stable_dt));
+        self.vp_settings.elapsed_sec = time_sec;
+        if self.vp_settings.water_enabled {
+            ctx.request_repaint();
+        }
+        self.viewport.set_mesh_quality(self.vp_settings.mesh_quality);
 
         let avail = ui.available_size();
         let ppp = ctx.pixels_per_point();
@@ -2326,28 +2332,152 @@ impl MatGenApp {
                 }
             }
 
-            // Interactive Sun Azimuth/Elevation Compass Gizmo in top-right corner
-            let mut sun_gizmo_consumed = false;
+            // Interactive 3D Orientation Axis Gizmo + Sun & Sky Compass + Floating Telemetry HUD
+            let mut gizmo_consumed = false;
             {
-                let sun_center = resp.rect.right_top() + egui::vec2(-34.0, 34.0);
-                let sun_rad = 22.0;
                 let painter = ui.painter_at(resp.rect);
-                painter.circle_filled(sun_center, sun_rad, egui::Color32::from_black_alpha(170));
+                let hud_bg = egui::Color32::from_rgba_unmultiplied(12, 14, 18, 195);
+                let hud_border = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 28);
+
+                // --- 1. Top-Right 3D Orientation Axis Gizmo ---
+                let axis_center = resp.rect.right_top() + egui::vec2(-38.0, 38.0);
+                let axis_rad = 26.0;
+                painter.circle_filled(axis_center, axis_rad, hud_bg);
+                painter.circle_stroke(axis_center, axis_rad, egui::Stroke::new(1.0, hud_border));
+
+                let view = self.camera.view_matrix();
+                #[derive(Clone, Copy)]
+                struct AxisHandle {
+                    dir: glam::Vec3,
+                    label: &'static str,
+                    color: egui::Color32,
+                    primary: bool,
+                    yaw: f32,
+                    pitch: f32,
+                }
+                let mut handles = [
+                    AxisHandle {
+                        dir: glam::Vec3::X,
+                        label: "X",
+                        color: egui::Color32::from_rgb(239, 68, 68),
+                        primary: true,
+                        yaw: 0.0,
+                        pitch: 0.14,
+                    },
+                    AxisHandle {
+                        dir: glam::Vec3::NEG_X,
+                        label: "",
+                        color: egui::Color32::from_rgba_unmultiplied(239, 68, 68, 130),
+                        primary: false,
+                        yaw: std::f32::consts::PI,
+                        pitch: 0.14,
+                    },
+                    AxisHandle {
+                        dir: glam::Vec3::Y,
+                        label: "Y",
+                        color: egui::Color32::from_rgb(34, 197, 94),
+                        primary: true,
+                        yaw: 0.0,
+                        pitch: 1.50,
+                    },
+                    AxisHandle {
+                        dir: glam::Vec3::Z,
+                        label: "Z",
+                        color: egui::Color32::from_rgb(59, 130, 246),
+                        primary: true,
+                        yaw: std::f32::consts::FRAC_PI_2,
+                        pitch: 0.14,
+                    },
+                    AxisHandle {
+                        dir: glam::Vec3::NEG_Z,
+                        label: "",
+                        color: egui::Color32::from_rgba_unmultiplied(59, 130, 246, 130),
+                        primary: false,
+                        yaw: -std::f32::consts::FRAC_PI_2,
+                        pitch: 0.14,
+                    },
+                ];
+                handles.sort_by(|a, b| {
+                    let za = (view.transform_vector3(a.dir)).z;
+                    let zb = (view.transform_vector3(b.dir)).z;
+                    za.partial_cmp(&zb).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let arm = axis_rad - 7.5;
+                let mut axis_pts: Vec<(egui::Pos2, AxisHandle)> = Vec::with_capacity(handles.len());
+                for h in handles {
+                    let v = view.transform_vector3(h.dir);
+                    let pt = axis_center + egui::vec2(v.x, -v.y) * arm;
+                    if h.primary {
+                        painter.line_segment([axis_center, pt], egui::Stroke::new(1.6, h.color));
+                        painter.circle_filled(pt, 5.5, h.color);
+                        painter.text(
+                            pt,
+                            egui::Align2::CENTER_CENTER,
+                            h.label,
+                            egui::FontId::proportional(8.5),
+                            egui::Color32::WHITE,
+                        );
+                    } else {
+                        painter.circle_filled(pt, 3.2, h.color);
+                    }
+                    axis_pts.push((pt, h));
+                }
+                painter.circle_filled(axis_center, 2.5, egui::Color32::from_gray(200));
+
+                let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+                if primary_pressed && !alt_down {
+                    if let Some(mpos) = pointer_pos {
+                        if axis_center.distance(mpos) <= axis_rad + 2.0 {
+                            gizmo_consumed = true;
+                            if axis_center.distance(mpos) <= 5.5 {
+                                self.camera.snap_orbit(0.72, 0.48);
+                            } else if let Some((_, hit_h)) = axis_pts
+                                .iter()
+                                .rev()
+                                .find(|(pt, _)| pt.distance(mpos) <= 8.0)
+                            {
+                                self.camera.snap_orbit(hit_h.yaw, hit_h.pitch);
+                            }
+                        }
+                    }
+                }
+
+                // --- 2. Sun & Sky Compass directly below Orientation Gizmo ---
+                let sun_center = resp.rect.right_top() + egui::vec2(-38.0, 102.0);
+                let sun_rad = 22.0;
+                painter.circle_filled(sun_center, sun_rad, hud_bg);
+                painter.circle_stroke(sun_center, sun_rad, egui::Stroke::new(1.0, hud_border));
                 painter.circle_stroke(
                     sun_center,
-                    sun_rad,
-                    egui::Stroke::new(1.2, egui::Color32::from_gray(120)),
+                    sun_rad * 0.52,
+                    egui::Stroke::new(0.8, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
                 );
+                for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    let p0 = sun_center + egui::vec2(dx, dy) * (sun_rad - 3.5);
+                    let p1 = sun_center + egui::vec2(dx, dy) * (sun_rad - 0.5);
+                    painter.line_segment(
+                        [p0, p1],
+                        egui::Stroke::new(1.0, egui::Color32::from_gray(115)),
+                    );
+                }
+
                 let az_rad = self.vp_settings.sun_azimuth_deg.to_radians();
-                let el_t = (1.0 - (self.vp_settings.sun_elevation_deg - 5.0) / 80.0).clamp(0.15, 0.92);
-                let sun_pt = sun_center
-                    + egui::vec2(az_rad.cos(), az_rad.sin()) * (sun_rad * el_t);
+                let el_t =
+                    (1.0 - (self.vp_settings.sun_elevation_deg - 3.0) / 82.0).clamp(0.12, 0.90);
+                let sun_pt =
+                    sun_center + egui::vec2(az_rad.cos(), az_rad.sin()) * (sun_rad * el_t);
                 painter.line_segment(
                     [sun_center, sun_pt],
                     egui::Stroke::new(1.8, egui::Color32::from_rgb(251, 191, 36)),
                 );
-                painter.circle_filled(sun_pt, 4.0, egui::Color32::from_rgb(253, 224, 71));
-                if ui.input(|i| i.pointer.primary_pressed()) && !alt_down {
+                painter.circle_filled(
+                    sun_pt,
+                    5.5,
+                    egui::Color32::from_rgba_unmultiplied(253, 224, 71, 60),
+                );
+                painter.circle_filled(sun_pt, 3.6, egui::Color32::from_rgb(253, 224, 71));
+
+                if primary_pressed && !alt_down && !gizmo_consumed {
                     if let Some(mpos) = pointer_pos {
                         if sun_center.distance(mpos) <= sun_rad + 4.0 {
                             self.dragging_sun_gizmo = true;
@@ -2358,14 +2488,141 @@ impl MatGenApp {
                     self.dragging_sun_gizmo = false;
                 }
                 if self.dragging_sun_gizmo {
-                    sun_gizmo_consumed = true;
+                    gizmo_consumed = true;
                     if let Some(mpos) = pointer_pos {
                         let d = mpos - sun_center;
                         self.vp_settings.sun_azimuth_deg =
                             d.y.atan2(d.x).to_degrees().rem_euclid(360.0);
                         let norm_r = (d.length() / sun_rad).clamp(0.1, 1.0);
                         self.vp_settings.sun_elevation_deg =
-                            (5.0 + (1.0 - norm_r) * 80.0).clamp(5.0, 85.0);
+                            (3.0 + (1.0 - norm_r) * 82.0).clamp(3.0, 85.0);
+                    }
+                }
+                if self.dragging_sun_gizmo
+                    || pointer_pos
+                        .map(|m| sun_center.distance(m) <= sun_rad + 3.0)
+                        .unwrap_or(false)
+                {
+                    let sun_txt = format!(
+                        "{:.0}° Az · {:.0}° El",
+                        self.vp_settings.sun_azimuth_deg, self.vp_settings.sun_elevation_deg
+                    );
+                    let badge = egui::Rect::from_center_size(
+                        sun_center + egui::vec2(-32.0, sun_rad + 14.0),
+                        egui::vec2(104.0, 18.0),
+                    );
+                    painter.rect_filled(badge, 4.0, hud_bg);
+                    painter.text(
+                        badge.center(),
+                        egui::Align2::CENTER_CENTER,
+                        sun_txt,
+                        egui::FontId::proportional(10.0),
+                        egui::Color32::from_gray(225),
+                    );
+                }
+
+                // --- 3. Bottom-Left Live Terrain Telemetry Pill ---
+                let world_m = self.export_dialog.settings.world_size_meters;
+                let max_elev_m = self.export_dialog.settings.height_scale_meters;
+                let telem_text = if let Some((uv, h)) = ray_hit {
+                    let wx = (uv[0] - 0.5) * world_m;
+                    let wz = (uv[1] - 0.5) * world_m;
+                    let elev_m = h * max_elev_m;
+                    let slope_deg = if self.viewport_heights_res >= 4
+                        && !self.viewport_heights.is_empty()
+                    {
+                        let e = 1.0 / self.viewport_heights_res as f32;
+                        let hl = sample_grid_bilinear(
+                            &self.viewport_heights,
+                            self.viewport_heights_res,
+                            (uv[0] - e).clamp(0.0, 1.0),
+                            uv[1],
+                        );
+                        let hr = sample_grid_bilinear(
+                            &self.viewport_heights,
+                            self.viewport_heights_res,
+                            (uv[0] + e).clamp(0.0, 1.0),
+                            uv[1],
+                        );
+                        let hd = sample_grid_bilinear(
+                            &self.viewport_heights,
+                            self.viewport_heights_res,
+                            uv[0],
+                            (uv[1] - e).clamp(0.0, 1.0),
+                        );
+                        let hu = sample_grid_bilinear(
+                            &self.viewport_heights,
+                            self.viewport_heights_res,
+                            uv[0],
+                            (uv[1] + e).clamp(0.0, 1.0),
+                        );
+                        let gx = (hr - hl) * self.vp_settings.height_scale / (4.0 * e);
+                        let gz = (hu - hd) * self.vp_settings.height_scale / (4.0 * e);
+                        gx.hypot(gz).atan().to_degrees()
+                    } else {
+                        0.0
+                    };
+                    format!(
+                        "X {wx:+.0}m  Z {wz:+.0}m   |   Elev {elev_m:.1}m   |   Slope {slope_deg:.1}°"
+                    )
+                } else {
+                    format!(
+                        "{}  ·  {}  ·  {:.0}m World",
+                        self.vp_settings.env_preset.label(),
+                        self.vp_settings.shading.label(),
+                        world_m
+                    )
+                };
+                let pill_w = (telem_text.len() as f32 * 6.0 + 18.0).clamp(160.0, 340.0);
+                let pill_rect = egui::Rect::from_min_size(
+                    resp.rect.left_bottom() + egui::vec2(10.0, -30.0),
+                    egui::vec2(pill_w, 20.0),
+                );
+                painter.rect(
+                    pill_rect,
+                    6.0,
+                    hud_bg,
+                    egui::Stroke::new(0.8, hud_border),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    pill_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    telem_text,
+                    egui::FontId::proportional(10.5),
+                    egui::Color32::from_gray(220),
+                );
+
+                // --- 4. Bottom-Right Quality + Turntable Toggle Pill ---
+                let status_txt = format!(
+                    "{}² · 4x MSAA  {}",
+                    self.vp_settings.mesh_quality.subdivisions(),
+                    if self.vp_settings.turntable { "⏸" } else { "▶" }
+                );
+                let br_rect = egui::Rect::from_min_size(
+                    resp.rect.right_bottom() + egui::vec2(-118.0, -30.0),
+                    egui::vec2(108.0, 20.0),
+                );
+                painter.rect(
+                    br_rect,
+                    6.0,
+                    hud_bg,
+                    egui::Stroke::new(0.8, hud_border),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    br_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    status_txt,
+                    egui::FontId::proportional(10.0),
+                    egui::Color32::from_gray(215),
+                );
+                if primary_pressed && !alt_down && !gizmo_consumed {
+                    if let Some(mpos) = pointer_pos {
+                        if br_rect.contains(mpos) {
+                            self.vp_settings.turntable = !self.vp_settings.turntable;
+                            gizmo_consumed = true;
+                        }
                     }
                 }
             }
@@ -2374,8 +2631,17 @@ impl MatGenApp {
                 && !spline_consumed_drag
                 && !stamp_consumed_drag
                 && !sightline_consumed_drag
-                && !sun_gizmo_consumed
+                && !gizmo_consumed
             {
+                if resp.double_clicked() && matches!(self.camera.mode, CameraMode::Orbit) {
+                    if let Some((uv, h)) = ray_hit {
+                        self.camera.target = glam::Vec3::new(
+                            (uv[0] - 0.5) * 2.0,
+                            h * self.vp_settings.height_scale,
+                            (uv[1] - 0.5) * 2.0,
+                        );
+                    }
+                }
                 if resp.dragged_by(egui::PointerButton::Primary) {
                     let d = resp.drag_delta();
                     match self.camera.mode {
@@ -2390,7 +2656,20 @@ impl MatGenApp {
                             self.camera.look(d.x, d.y);
                         }
                     }
+                } else if self.vp_settings.turntable && matches!(self.camera.mode, CameraMode::Orbit)
+                {
+                    self.camera
+                        .turntable_step(stable_dt, self.vp_settings.turntable_speed);
+                    ctx.request_repaint();
                 }
+            } else if self.vp_settings.turntable
+                && matches!(self.camera.mode, CameraMode::Orbit)
+                && !resp.dragged_by(egui::PointerButton::Primary)
+                && !resp.dragged_by(egui::PointerButton::Secondary)
+            {
+                self.camera
+                    .turntable_step(stable_dt, self.vp_settings.turntable_speed);
+                ctx.request_repaint();
             }
             if resp.dragged_by(egui::PointerButton::Secondary) {
                 let d = resp.drag_delta();
