@@ -155,9 +155,9 @@ fn eval_sky(dir_in: vec3<f32>, sun: vec3<f32>, env_id: u32, light_mode: f32) -> 
     let horizon_t = pow(1.0 - abs(y), 5.0);
     let sun_dot = max(dot(dir, sun), 0.0);
 
-    var zenith = vec3<f32>(0.07, 0.22, 0.54);
-    var horizon = vec3<f32>(0.42, 0.62, 0.84);
-    var ground = vec3<f32>(0.05, 0.06, 0.08);
+    var zenith = vec3<f32>(0.11, 0.28, 0.62);
+    var horizon = vec3<f32>(0.52, 0.70, 0.88);
+    var ground = vec3<f32>(0.07, 0.08, 0.10);
     var sun_glow_col = vec3<f32>(1.0, 0.84, 0.58);
     var mie_strength = 0.36;
     var disc_strength = 2.4;
@@ -242,15 +242,15 @@ fn eval_sky(dir_in: vec3<f32>, sun: vec3<f32>, env_id: u32, light_mode: f32) -> 
 fn env_sun_color(env_id: u32, sun_y: f32) -> vec3<f32> {
     let low_sun = clamp(1.0 - sun_y * 2.2, 0.0, 1.0);
     if (env_id == 1u) {
-        return vec3<f32>(2.85, 1.38, 0.62);
+        return vec3<f32>(4.10, 2.05, 0.95);
     } else if (env_id == 2u) {
-        return vec3<f32>(1.15, 1.20, 1.28);
+        return vec3<f32>(1.85, 1.92, 2.02);
     } else if (env_id == 3u) {
-        return vec3<f32>(2.10, 2.04, 1.96);
+        return vec3<f32>(3.15, 3.08, 2.98);
     } else if (env_id == 4u) {
-        return vec3<f32>(0.68, 0.84, 1.18);
+        return vec3<f32>(1.18, 1.42, 1.95);
     }
-    return mix(vec3<f32>(2.55, 2.40, 2.15), vec3<f32>(2.75, 1.68, 0.98), low_sun * 0.65);
+    return mix(vec3<f32>(3.65, 3.45, 3.12), vec3<f32>(3.90, 2.35, 1.35), low_sun * 0.65);
 }
 
 // ---------- Sky Dome Pass ----------
@@ -465,7 +465,7 @@ fn compute_terrain_ao(
         let a3 = clamp((s3 - raw_h) * h_scale * 5.5, 0.0, 1.0) * 0.28;
         occ = occ + max(max(a1, a2), a3);
     }
-    let raw_ao = clamp(1.0 - (occ / 8.0) * 1.25 * ao_strength, 0.14, 1.0);
+    let raw_ao = clamp(1.0 - (occ / 8.0) * 1.15 * ao_strength, 0.32, 1.0);
     return raw_ao;
 }
 
@@ -627,12 +627,12 @@ fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
         color = aces_film(lit * exposure);
     } else if (mode == 1u) {
         // Sculptural Clay (3-point lighting + strong cavity AO + soft shadows)
-        let clay = vec3<f32>(0.42, 0.395, 0.365);
-        let rim = pow(1.0 - max(dot(n_detail, view_dir), 0.0), 3.0) * 0.20;
-        let sky_fill = eval_sky(n_detail, sun, env_id, u.params1.w) * 0.55;
-        let direct = brdf_ggx(n_detail, view_dir, sun, clay, 0.72) * sun_col * sun_shadow * 1.1;
-        let ambient = clay * (sky_fill + vec3<f32>(0.06, 0.06, 0.065)) * ao;
-        let lit = direct + ambient + vec3<f32>(rim * ao * 0.35);
+        let clay = vec3<f32>(0.52, 0.495, 0.465);
+        let rim = pow(1.0 - max(dot(n_detail, view_dir), 0.0), 3.0) * 0.22;
+        let sky_fill = eval_sky(n_detail, sun, env_id, u.params1.w) * 0.72;
+        let direct = brdf_ggx(n_detail, view_dir, sun, clay, 0.72) * sun_col * sun_shadow * 1.15;
+        let ambient = clay * (sky_fill + vec3<f32>(0.08, 0.08, 0.085)) * ao;
+        let lit = direct + ambient + vec3<f32>(rim * ao * 0.38);
         color = aces_film(lit * exposure);
     } else {
         // Full Studio Lit PBR
@@ -681,9 +681,9 @@ fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
         let refl_dir = reflect(-view_dir, n_detail);
         let sky_spec = eval_sky(refl_dir, sun, env_id, u.params1.w);
         let fresnel_ibl = 0.04 + 0.96 * pow(1.0 - max(dot(n_detail, view_dir), 0.0), 5.0);
-        let ground_bounce = sun_col * 0.035 * max(-n_detail.y * 0.5 + 0.5, 0.0);
+        let ground_bounce = sun_col * 0.075 * max(-n_detail.y * 0.5 + 0.5, 0.0);
 
-        let ibl_diff = surf_albedo * (sky_irr * 0.48 + ground_bounce) * ao_tint;
+        let ibl_diff = surf_albedo * (sky_irr * 0.68 + ground_bounce) * ao_tint;
         let ibl_spec = sky_spec * fresnel_ibl * pow(1.0 - rough, 2.0) * 0.55 * ao;
         var lit = direct + ibl_diff + ibl_spec;
 
@@ -691,8 +691,8 @@ fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
         let cam_to_p = in.world_pos - u.cam_pos.xyz;
         let dist = length(cam_to_p);
         let ray_dir = cam_to_p / max(dist, 1e-4);
-        let elev_atten = clamp(1.0 - in.raw_h * 0.55, 0.28, 1.0);
-        let fog_f = clamp((1.0 - exp(-max(dist - 1.65, 0.0) * 0.22 * fog_density * elev_atten)), 0.0, 0.68);
+        let elev_atten = clamp(1.0 - in.raw_h * 0.65, 0.20, 1.0);
+        let fog_f = clamp(1.0 - exp(-max(dist - 2.65, 0.0) * 0.095 * fog_density * elev_atten), 0.0, 0.36);
         let fog_col = eval_sky(ray_dir, sun, env_id, u.params1.w);
         lit = mix(lit, fog_col, fog_f);
 
@@ -793,11 +793,11 @@ fn fs_skirt(in: SkirtOut) -> @location(0) vec4<f32> {
 
     let strata_n = fbm2(vec2<f32>(in.uv.x + in.uv.y, in.world_pos.y) * 24.0);
     let bands = sin(in.world_pos.y * 65.0 + strata_n * 3.5) * 0.5 + 0.5;
-    let base_slate = mix(vec3<f32>(0.032, 0.035, 0.042), vec3<f32>(0.068, 0.064, 0.062), bands * 0.65);
+    let base_slate = mix(vec3<f32>(0.055, 0.060, 0.070), vec3<f32>(0.115, 0.108, 0.102), bands * 0.68);
 
     // Subtle rim darkening at the bottom contact edge
-    let base_ao = smoothstep(-0.075, 0.08, in.world_pos.y) * 0.45 + 0.55;
-    let sky_fill = eval_sky(n, sun, env_id, u.params1.w) * 0.42;
+    let base_ao = smoothstep(-0.075, 0.08, in.world_pos.y) * 0.40 + 0.60;
+    let sky_fill = eval_sky(n, sun, env_id, u.params1.w) * 0.58;
     let sun_col = env_sun_color(env_id, sun.y);
 
     let lit = base_slate * (sky_fill + sun_col * (ndotl * 0.72 + wrap)) * base_ao;

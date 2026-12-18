@@ -83,7 +83,11 @@ pub fn show_inspector_pane(
         let cat = node.category();
         ui.label(icons::rich(icons::category_icon(cat), 15.0, cat.header_color()))
             .on_hover_text(cat.label());
-        ui.heading(node.title());
+        ui.label(
+            egui::RichText::new(node.title())
+                .font(icons::semibold_font_id(14.5))
+                .color(p.text_primary),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icons::icon_button(ui, Icon::Grid3x3, false, "3x3 Seed Explorer")
                 .clicked()
@@ -95,12 +99,20 @@ pub fn show_inspector_pane(
             }
         });
     });
-    ui.add_space(4.0);
+    ui.add_space(6.0);
+    let sep_rect = ui.available_rect_before_wrap();
+    ui.painter().hline(
+        sep_rect.x_range(),
+        sep_rect.top(),
+        egui::Stroke::new(1.0, p.border_subtle),
+    );
+    ui.add_space(8.0);
 
     egui::ScrollArea::vertical()
         .id_salt("inspector-scroll")
         .show(ui, |ui| {
             let (changed, action) = theme::section_card(ui, "PARAMETERS", |ui| {
+                ui.spacing_mut().item_spacing.y = 7.0;
                 let mut changed = draw_schema_params(ui, node);
                 let (extra_changed, action) =
                     draw_node_extras(ui, node_id, node, portal_names, scatter_count);
@@ -114,7 +126,7 @@ pub fn show_inspector_pane(
                 out.action = action;
             }
             if let Some(p) = preview {
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 show_preview_block(ui, p);
             }
         });
@@ -217,18 +229,239 @@ fn show_preview_block(ui: &mut egui::Ui, preview: &Preview2D) {
     });
 }
 
+fn format_studio_float(v: f32, span: f32, unit: &str) -> String {
+    let base = if span <= 0.15 {
+        format!("{v:.4}")
+    } else if span <= 1.5 {
+        format!("{v:.3}")
+    } else if span <= 25.0 {
+        format!("{v:.2}")
+    } else {
+        format!("{v:.1}")
+    };
+    if unit.is_empty() {
+        base
+    } else {
+        format!("{base} {unit}")
+    }
+}
+
+fn param_row_layout<R>(
+    ui: &mut egui::Ui,
+    label: &str,
+    tooltip: &str,
+    add_control: impl FnOnce(&mut egui::Ui, f32) -> R,
+) -> R {
+    let p = theme::palette_for_ui(ui);
+    let total_w = ui.available_width().max(120.0);
+    let label_w = (total_w * 0.41).clamp(72.0, 128.0);
+    let ctrl_w = (total_w - label_w - 10.0).max(60.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let (lrect, lresp) = ui.allocate_exact_size(egui::vec2(label_w, 24.0), egui::Sense::hover());
+        ui.painter_at(lrect).text(
+            egui::pos2(lrect.left(), lrect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(11.5),
+            p.text_muted,
+        );
+        if !tooltip.is_empty() {
+            lresp.on_hover_text(tooltip);
+        }
+        add_control(ui, ctrl_w)
+    })
+    .inner
+}
+
+fn studio_float_slider(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    unit: &str,
+    tooltip: &str,
+) -> bool {
+    let p = theme::palette_for_ui(ui);
+    let span = (max - min).abs().max(1e-6);
+    let mut changed = false;
+
+    param_row_layout(ui, label, tooltip, |ui, ctrl_w| {
+        let edit_id = ui.make_persistent_id(("studio-edit-f32", id_salt));
+        let mut editing = ui.data(|d| d.get_temp::<Option<String>>(edit_id)).flatten();
+
+        if let Some(mut buf) = editing.take() {
+            let te_resp = ui.add_sized(
+                egui::vec2(ctrl_w, 24.0),
+                egui::TextEdit::singleline(&mut buf).align(egui::Align2::RIGHT_CENTER),
+            );
+            te_resp.request_focus();
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if enter {
+                if let Ok(parsed) = buf.trim().parse::<f32>() {
+                    let clamped = parsed.clamp(min, max);
+                    if (clamped - *value).abs() > 1e-6 {
+                        *value = clamped;
+                        changed = true;
+                    }
+                }
+                ui.data_mut(|d| d.remove_temp::<Option<String>>(edit_id));
+            } else if esc || te_resp.lost_focus() {
+                ui.data_mut(|d| d.remove_temp::<Option<String>>(edit_id));
+            } else {
+                ui.data_mut(|d| d.insert_temp(edit_id, Some(buf)));
+            }
+            return;
+        }
+
+        let (rect, mut resp) =
+            ui.allocate_exact_size(egui::vec2(ctrl_w, 24.0), egui::Sense::click_and_drag());
+        if !tooltip.is_empty() {
+            resp = resp.on_hover_text(tooltip);
+        }
+        let frac = ((*value - min) / span).clamp(0.0, 1.0);
+        let active = resp.hovered() || resp.dragged();
+
+        let painter = ui.painter_at(rect);
+        painter.rect(
+            rect,
+            4.0,
+            p.bg_base,
+            egui::Stroke::new(1.0, if active { p.border_strong } else { p.border_subtle }),
+            egui::StrokeKind::Inside,
+        );
+        if frac > 0.002 {
+            let fill_rect = egui::Rect::from_min_size(
+                rect.min + egui::vec2(1.0, 1.0),
+                egui::vec2(((rect.width() - 2.0) * frac).max(2.0), rect.height() - 2.0),
+            );
+            painter.rect_filled(fill_rect, 3.0, if active { p.bg_active } else { p.bg_track });
+        }
+        painter.text(
+            egui::pos2(rect.right() - 9.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            format_studio_float(*value, span, unit),
+            egui::FontId::proportional(11.0),
+            p.text_primary,
+        );
+
+        if resp.double_clicked() {
+            ui.data_mut(|d| d.insert_temp(edit_id, Some(format!("{value}"))));
+        } else if resp.dragged() {
+            let fine = if ui.input(|i| i.modifiers.shift) { 0.2 } else { 1.0 };
+            let delta = resp.drag_delta().x / rect.width().max(1.0) * span * fine;
+            let next = (*value + delta).clamp(min, max);
+            if (next - *value).abs() > 1e-6 {
+                *value = next;
+                changed = true;
+            }
+        }
+    });
+
+    changed
+}
+
+fn studio_int_slider(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    value: &mut i64,
+    min: i64,
+    max: i64,
+    unit: &str,
+    tooltip: &str,
+) -> bool {
+    let p = theme::palette_for_ui(ui);
+    let span = (max - min).max(1) as f32;
+    let mut changed = false;
+
+    param_row_layout(ui, label, tooltip, |ui, ctrl_w| {
+        let drag_acc_id = ui.make_persistent_id(("studio-int-acc", id_salt));
+        let (rect, mut resp) =
+            ui.allocate_exact_size(egui::vec2(ctrl_w, 24.0), egui::Sense::click_and_drag());
+        if !tooltip.is_empty() {
+            resp = resp.on_hover_text(tooltip);
+        }
+        let frac = ((*value - min) as f32 / span).clamp(0.0, 1.0);
+        let active = resp.hovered() || resp.dragged();
+
+        let painter = ui.painter_at(rect);
+        painter.rect(
+            rect,
+            4.0,
+            p.bg_base,
+            egui::Stroke::new(1.0, if active { p.border_strong } else { p.border_subtle }),
+            egui::StrokeKind::Inside,
+        );
+        if frac > 0.002 {
+            let fill_rect = egui::Rect::from_min_size(
+                rect.min + egui::vec2(1.0, 1.0),
+                egui::vec2(((rect.width() - 2.0) * frac).max(2.0), rect.height() - 2.0),
+            );
+            painter.rect_filled(fill_rect, 3.0, if active { p.bg_active } else { p.bg_track });
+        }
+        let txt = if unit.is_empty() {
+            format!("{value}")
+        } else {
+            format!("{value} {unit}")
+        };
+        painter.text(
+            egui::pos2(rect.right() - 9.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            txt,
+            egui::FontId::proportional(11.0),
+            p.text_primary,
+        );
+
+        if resp.drag_started() {
+            ui.data_mut(|d| d.insert_temp(drag_acc_id, *value as f32));
+        }
+        if resp.dragged() {
+            let fine = if ui.input(|i| i.modifiers.shift) { 0.25 } else { 1.0 };
+            let mut acc = ui.data(|d| d.get_temp::<f32>(drag_acc_id)).unwrap_or(*value as f32);
+            acc = (acc + resp.drag_delta().x / rect.width().max(1.0) * span * fine)
+                .clamp(min as f32, max as f32);
+            ui.data_mut(|d| d.insert_temp(drag_acc_id, acc));
+            let next = acc.round() as i64;
+            if next != *value {
+                *value = next;
+                changed = true;
+            }
+        } else if resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let t = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                let next = min + (t * span).round() as i64;
+                if next != *value {
+                    *value = next;
+                    changed = true;
+                }
+            }
+        }
+    });
+
+    changed
+}
+
 fn seed_row(ui: &mut egui::Ui, seed: &mut u32, tooltip: &str) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.label("Seed").on_hover_text(tooltip);
-        changed |= ui
-            .add(egui::DragValue::new(seed).range(0..=999_999))
-            .on_hover_text(tooltip)
-            .changed();
-        if icons::icon_button(ui, Icon::Dice5, false, "Randomize Seed").clicked() {
-            *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223) % 100_000;
-            changed = true;
-        }
+    param_row_layout(ui, "Seed", tooltip, |ui, ctrl_w| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            changed |= ui
+                .add_sized(
+                    egui::vec2((ctrl_w - 30.0).max(40.0), 24.0),
+                    egui::DragValue::new(seed).range(0..=999_999),
+                )
+                .on_hover_text(tooltip)
+                .changed();
+            if icons::icon_button(ui, Icon::Dice5, false, "Randomize Seed").clicked() {
+                *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223) % 100_000;
+                changed = true;
+            }
+        });
     });
     changed
 }
@@ -261,23 +494,13 @@ fn draw_single_param(
             },
             ParamValue::Float(mut v),
         ) => {
-            let mut slider = egui::Slider::new(&mut v, min..=max).text(desc.label);
-            if !unit.is_empty() {
-                slider = slider.suffix(format!(" {unit}"));
-            }
-            let resp = ui.add(slider).on_hover_text(desc.tooltip);
-            if resp.changed() {
+            if studio_float_slider(ui, desc.key, desc.label, &mut v, min, max, unit, desc.tooltip) {
                 return node.set_param(desc.key, ParamValue::Float(v));
             }
             false
         }
         (ParamKind::IntRange { min, max, unit }, ParamValue::Int(mut v)) => {
-            let mut slider = egui::Slider::new(&mut v, min..=max).text(desc.label);
-            if !unit.is_empty() {
-                slider = slider.suffix(format!(" {unit}"));
-            }
-            let resp = ui.add(slider).on_hover_text(desc.tooltip);
-            if resp.changed() {
+            if studio_int_slider(ui, desc.key, desc.label, &mut v, min, max, unit, desc.tooltip) {
                 return node.set_param(desc.key, ParamValue::Int(v));
             }
             false
@@ -285,45 +508,62 @@ fn draw_single_param(
         (ParamKind::Enum { variants }, ParamValue::EnumIdx(mut idx)) => {
             let selected_text = variants.get(idx).copied().unwrap_or("Unknown");
             let mut c = false;
-            let resp = egui::ComboBox::from_label(desc.label)
-                .selected_text(selected_text)
-                .show_ui(ui, |ui| {
-                    for (i, name) in variants.iter().enumerate() {
-                        if ui.selectable_value(&mut idx, i, *name).changed() {
-                            c = true;
+            param_row_layout(ui, desc.label, desc.tooltip, |ui, ctrl_w| {
+                let resp = egui::ComboBox::from_id_salt(("insp-enum", desc.key))
+                    .width(ctrl_w)
+                    .selected_text(selected_text)
+                    .show_ui(ui, |ui| {
+                        for (i, name) in variants.iter().enumerate() {
+                            if ui.selectable_value(&mut idx, i, *name).changed() {
+                                c = true;
+                            }
                         }
-                    }
-                });
-            resp.response.on_hover_text(desc.tooltip);
+                    });
+                resp.response.on_hover_text(desc.tooltip);
+            });
             if c {
                 return node.set_param(desc.key, ParamValue::EnumIdx(idx));
             }
             false
         }
         (ParamKind::Bool, ParamValue::Bool(mut v)) => {
-            let resp = ui.checkbox(&mut v, desc.label).on_hover_text(desc.tooltip);
-            if resp.changed() {
+            let mut c = false;
+            param_row_layout(ui, desc.label, desc.tooltip, |ui, _| {
+                if ui.checkbox(&mut v, "").on_hover_text(desc.tooltip).changed() {
+                    c = true;
+                }
+            });
+            if c {
                 return node.set_param(desc.key, ParamValue::Bool(v));
             }
             false
         }
         (ParamKind::Vec2 { speed, unit }, ParamValue::Vec2(mut v)) => {
             let mut c = false;
-            ui.horizontal(|ui| {
-                ui.label(desc.label).on_hover_text(desc.tooltip);
-                let suffix = if unit.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {unit}")
-                };
-                c |= ui
-                    .add(egui::DragValue::new(&mut v[0]).speed(speed).suffix(suffix.clone()))
-                    .on_hover_text(desc.tooltip)
-                    .changed();
-                c |= ui
-                    .add(egui::DragValue::new(&mut v[1]).speed(speed).suffix(suffix))
-                    .on_hover_text(desc.tooltip)
-                    .changed();
+            param_row_layout(ui, desc.label, desc.tooltip, |ui, ctrl_w| {
+                let half_w = ((ctrl_w - 4.0) * 0.5).max(32.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let suffix = if unit.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {unit}")
+                    };
+                    c |= ui
+                        .add_sized(
+                            egui::vec2(half_w, 24.0),
+                            egui::DragValue::new(&mut v[0]).speed(speed).suffix(suffix.clone()),
+                        )
+                        .on_hover_text(desc.tooltip)
+                        .changed();
+                    c |= ui
+                        .add_sized(
+                            egui::vec2(half_w, 24.0),
+                            egui::DragValue::new(&mut v[1]).speed(speed).suffix(suffix),
+                        )
+                        .on_hover_text(desc.tooltip)
+                        .changed();
+                });
             });
             if c {
                 return node.set_param(desc.key, ParamValue::Vec2(v));
@@ -332,8 +572,7 @@ fn draw_single_param(
         }
         (ParamKind::ColorRgb, ParamValue::ColorRgb(mut rgb)) => {
             let mut c = false;
-            ui.horizontal(|ui| {
-                ui.label(desc.label).on_hover_text(desc.tooltip);
+            param_row_layout(ui, desc.label, desc.tooltip, |ui, _| {
                 c |= ui.color_edit_button_rgb(&mut rgb).changed();
             });
             if c {

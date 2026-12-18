@@ -1,5 +1,4 @@
-use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke, Vec2};
-use egui_flex::{item, Flex};
+use eframe::egui::{self, Color32, CornerRadius, Sense, Stroke, Vec2};
 
 use crate::graph::node::{NodeCatalogEntry, NodeCategory, TerrainNode};
 use crate::ui::icons::{self, Icon};
@@ -38,66 +37,64 @@ pub fn show_node_library(
                 .desired_width(f32::INFINITY),
         );
     });
-    ui.add_space(4.0);
+    ui.add_space(7.0);
 
-    Flex::horizontal()
-        .wrap(true)
-        .gap(Vec2::new(4.0, 4.0))
-        .show(ui, |flex| {
-            let all_active = state.category_filter.is_none();
-            if flex
-                .add_ui(item(), |ui| {
-                    icons::icon_button(ui, Icon::Shapes, all_active, "All Categories")
-                })
-                .inner
-                .clicked()
-            {
-                state.category_filter = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let all_active = state.category_filter.is_none();
+        if icons::small_icon_button(ui, Icon::Shapes, all_active, "All Categories").clicked() {
+            state.category_filter = None;
+        }
+
+        for &cat in CATEGORIES {
+            let active = state.category_filter == Some(cat);
+            let cat_icon = icons::category_icon(cat);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+            let hovered = resp.hovered();
+            let fill = if active {
+                cat.header_color()
+            } else if hovered {
+                p.bg_hover
+            } else {
+                Color32::TRANSPARENT
+            };
+            let fg = if active {
+                Color32::WHITE
+            } else {
+                cat.header_color()
+            };
+            if fill != Color32::TRANSPARENT {
+                ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
             }
-
-            for &cat in CATEGORIES {
-                let active = state.category_filter == Some(cat);
-                let cat_icon = icons::category_icon(cat);
-                let col = if active {
-                    Color32::WHITE
-                } else {
-                    cat.header_color()
-                };
-                if flex
-                    .add(
-                        item(),
-                        egui::Button::new(icons::rich(cat_icon, 13.0, col))
-                            .fill(if active {
-                                cat.header_color()
-                            } else {
-                                p.bg_elevated
-                            })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if active {
-                                    cat.header_color()
-                                } else {
-                                    p.border_subtle
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(5)),
-                    )
-                    .on_hover_text(cat.label())
-                    .clicked()
-                {
-                    state.category_filter = if active { None } else { Some(cat) };
-                }
+            let (fam, ch) = icons::glyph(cat_icon);
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                ch,
+                egui::FontId::new(11.5, egui::FontFamily::Name(fam.into())),
+                fg,
+            );
+            if resp.on_hover_text(cat.label()).clicked() {
+                state.category_filter = if active { None } else { Some(cat) };
             }
-        });
+        }
+    });
 
-    ui.add_space(4.0);
-    ui.separator();
+    ui.add_space(6.0);
+    let div_r = ui.available_rect_before_wrap();
+    ui.painter().hline(
+        div_r.x_range(),
+        div_r.top(),
+        Stroke::new(1.0, p.border_subtle),
+    );
+    ui.add_space(6.0);
 
     let q = state.query.trim().to_lowercase();
     egui::ScrollArea::vertical()
         .id_salt("node-library-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
             for entry in TerrainNode::catalog() {
                 if let Some(filter) = state.category_filter {
                     if entry.category != filter {
@@ -112,56 +109,46 @@ pub fn show_node_library(
                     continue;
                 }
 
-                let frame = egui::Frame::new()
-                    .fill(p.bg_elevated)
-                    .stroke(Stroke::new(1.0, p.border_subtle))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(8, 5));
-
-                let resp = frame
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(icons::rich(
-                                icons::category_icon(entry.category),
-                                12.5,
-                                entry.category.header_color(),
-                            ));
-                            ui.label(
-                                egui::RichText::new(entry.name)
-                                    .size(12.0)
-                                    .color(p.text_primary),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new(entry.shortcode)
-                                            .monospace()
-                                            .size(10.0)
-                                            .color(p.text_muted),
-                                    );
-                                },
-                            );
-                        });
-                    })
-                    .response
-                    .interact(egui::Sense::click())
-                    .on_hover_text(format!("Click to add {} node", entry.name));
-
-                if resp.hovered() {
-                    ui.painter().rect_stroke(
-                        resp.rect,
-                        CornerRadius::same(6),
-                        Stroke::new(1.2, p.accent),
-                        egui::StrokeKind::Inside,
-                    );
+                let row_w = ui.available_width().max(60.0);
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(row_w, 27.0), Sense::click());
+                let hovered = resp.hovered();
+                if hovered {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(4), p.bg_elevated);
                 }
 
-                if resp.clicked() {
+                let cat_icon = icons::category_icon(entry.category);
+                let (fam, ch) = icons::glyph(cat_icon);
+                let painter = ui.painter_at(rect);
+                painter.text(
+                    egui::pos2(rect.left() + 13.0, rect.center().y),
+                    egui::Align2::CENTER_CENTER,
+                    ch,
+                    egui::FontId::new(12.0, egui::FontFamily::Name(fam.into())),
+                    entry.category.header_color(),
+                );
+                painter.text(
+                    egui::pos2(rect.left() + 28.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    entry.name,
+                    egui::FontId::proportional(11.8),
+                    if hovered { Color32::WHITE } else { p.text_primary },
+                );
+                painter.text(
+                    egui::pos2(rect.right() - 8.0, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    entry.shortcode,
+                    egui::FontId::monospace(9.5),
+                    p.text_muted.gamma_multiply(if hovered { 0.95 } else { 0.72 }),
+                );
+
+                if resp
+                    .on_hover_text(format!("Click to add {} node", entry.name))
+                    .clicked()
+                {
                     clicked = Some(*entry);
                 }
-                ui.add_space(3.0);
             }
         });
 

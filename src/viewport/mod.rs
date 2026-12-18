@@ -255,7 +255,7 @@ impl Default for ViewportSettings {
         Self {
             shading: ShadingMode::LitPbr,
             sun_azimuth_deg: 42.0,
-            sun_elevation_deg: 36.0,
+            sun_elevation_deg: 38.0,
             height_scale: 0.65,
             water_enabled: false,
             water_level: 0.22,
@@ -284,9 +284,9 @@ impl Default for ViewportSettings {
             brush_cursor: [0.5, 0.5, 0.08, 0.0],
             env_preset: EnvironmentPreset::AlpineSky,
             mesh_quality: MeshQuality::High,
-            exposure: 1.08,
-            fog_density: 0.42,
-            ao_strength: 0.80,
+            exposure: 1.12,
+            fog_density: 0.18,
+            ao_strength: 0.62,
             diorama_base: true,
             ground_grid: true,
             turntable: false,
@@ -333,6 +333,7 @@ pub struct ViewportRenderer {
     msaa_color_view: wgpu::TextureView,
     color_tex: wgpu::Texture,
     color_view: wgpu::TextureView,
+    egui_color_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
     size: [u32; 2],
     egui_tex_id: Option<egui::TextureId>,
@@ -652,7 +653,7 @@ impl ViewportRenderer {
         });
 
         let init_size = [800, 480];
-        let (msaa_color_tex, msaa_color_view, color_tex, color_view, depth_view) =
+        let (msaa_color_tex, msaa_color_view, color_tex, color_view, egui_color_view, depth_view) =
             create_targets(&device, init_size);
 
         Self {
@@ -674,6 +675,7 @@ impl ViewportRenderer {
             msaa_color_view,
             color_tex,
             color_view,
+            egui_color_view,
             depth_view,
             size: init_size,
             egui_tex_id: None,
@@ -701,11 +703,12 @@ impl ViewportRenderer {
         let clamped = [desired_size[0].max(64), desired_size[1].max(64)];
         if clamped != self.size {
             self.size = clamped;
-            let (mt, mv, ct, cv, dv) = create_targets(&self.device, clamped);
+            let (mt, mv, ct, cv, ecv, dv) = create_targets(&self.device, clamped);
             self._msaa_color_tex = mt;
             self.msaa_color_view = mv;
             self.color_tex = ct;
             self.color_view = cv;
+            self.egui_color_view = ecv;
             self.depth_view = dv;
         }
     }
@@ -796,16 +799,17 @@ impl ViewportRenderer {
         let clamped = [desired_size[0].max(64), desired_size[1].max(64)];
         if clamped != self.size {
             self.size = clamped;
-            let (mt, mv, ct, cv, dv) = create_targets(&self.device, clamped);
+            let (mt, mv, ct, cv, ecv, dv) = create_targets(&self.device, clamped);
             self._msaa_color_tex = mt;
             self.msaa_color_view = mv;
             self.color_tex = ct;
             self.color_view = cv;
+            self.egui_color_view = ecv;
             self.depth_view = dv;
             if let Some(id) = self.egui_tex_id {
                 egui_renderer.update_egui_texture_from_wgpu_texture(
                     &self.device,
-                    &self.color_view,
+                    &self.egui_color_view,
                     wgpu::FilterMode::Linear,
                     id,
                 );
@@ -816,7 +820,7 @@ impl ViewportRenderer {
         } else {
             let id = egui_renderer.register_native_texture(
                 &self.device,
-                &self.color_view,
+                &self.egui_color_view,
                 wgpu::FilterMode::Linear,
             );
             self.egui_tex_id = Some(id);
@@ -1076,6 +1080,7 @@ fn create_targets(
     wgpu::Texture,
     wgpu::TextureView,
     wgpu::TextureView,
+    wgpu::TextureView,
 ) {
     let extent = wgpu::Extent3d {
         width: size[0],
@@ -1104,9 +1109,15 @@ fn create_targets(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
+        view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
     });
     let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    // egui_wgpu expects a non-sRGB texture view because egui.wgsl applies linear_from_gamma_rgb itself.
+    let egui_color_view = color_tex.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("viewport-egui-color-unorm"),
+        format: Some(wgpu::TextureFormat::Rgba8Unorm),
+        ..Default::default()
+    });
 
     let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("viewport-depth"),
@@ -1119,5 +1130,12 @@ fn create_targets(
         view_formats: &[],
     });
     let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
-    (msaa_color_tex, msaa_color_view, color_tex, color_view, depth_view)
+    (
+        msaa_color_tex,
+        msaa_color_view,
+        color_tex,
+        color_view,
+        egui_color_view,
+        depth_view,
+    )
 }

@@ -1800,7 +1800,7 @@ fn test_blueprint_reroute_spline_double_click_drag_dissolve_and_gpu_passthrough(
     let rr_pos0 = doc.snarl.get_node_info(dbl_reroute).unwrap().pos;
     let rr_rect = canvas.node_screen_rects[&dbl_reroute];
     let grab = rr_rect.center();
-    let drag_to = grab + Vec2::new(0.0, 64.0);
+    let drag_to = grab + Vec2::new(0.0, 80.0);
     run_frame(
         base_input(0.40, vec![egui::Event::PointerMoved(grab)]),
         &mut doc,

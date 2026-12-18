@@ -152,7 +152,7 @@ pub fn show_title_bar(
             let bar_rect = ui.max_rect();
 
             ui.horizontal_centered(|ui| {
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                 draw_mountain_mark(ui.painter(), icon_rect, p.text_primary);
                 ui.add_space(7.0);
@@ -240,11 +240,12 @@ pub fn show_menu_bar(
         .frame(
             egui::Frame::NONE
                 .fill(p.bg_menu)
-                .inner_margin(Margin::symmetric(8, 2)),
+                .inner_margin(Margin::symmetric(12, 2)),
         )
         .show(ui, |ui| {
             let bar_rect = ui.max_rect();
             egui::MenuBar::new().ui(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.menu_button("File", |ui| {
                     if ui.button("Open Graph...  (Ctrl+O)").clicked() {
                         actions.push(ChromeAction::OpenGraph);
@@ -440,7 +441,7 @@ pub fn show_menu_bar(
                         0.0,
                         egui::TextFormat {
                             font_id: egui::FontId::new(12.0, egui::FontFamily::Name(dl_fam.into())),
-                            color: p.text_on_primary,
+                            color: p.text_primary,
                             ..Default::default()
                         },
                     );
@@ -449,14 +450,14 @@ pub fn show_menu_bar(
                         0.0,
                         egui::TextFormat {
                             font_id: egui::FontId::proportional(11.5),
-                            color: p.text_on_primary,
+                            color: p.text_primary,
                             ..Default::default()
                         },
                     );
                     if ui
                         .add(
                             egui::Button::new(exp_job)
-                                .fill(p.accent_primary)
+                                .fill(p.bg_elevated)
                                 .stroke(Stroke::new(1.0, p.border_strong))
                                 .corner_radius(CornerRadius::same(5)),
                         )
@@ -547,7 +548,7 @@ pub fn show_status_bar(
         .frame(
             egui::Frame::NONE
                 .fill(p.bg_chrome)
-                .inner_margin(Margin::symmetric(10, 0)),
+                .inner_margin(Margin::symmetric(12, 0)),
         )
         .show(ui, |ui| {
             let bar_rect = ui.max_rect();

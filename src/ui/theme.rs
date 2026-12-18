@@ -207,22 +207,22 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.window_corner_radius = CornerRadius::same(8);
     visuals.menu_corner_radius = CornerRadius::same(8);
 
-    let cr = CornerRadius::same(6);
+    let cr = CornerRadius::same(5);
     visuals.widgets.noninteractive.bg_fill = p.bg_surface;
     visuals.widgets.noninteractive.weak_bg_fill = p.bg_elevated;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border_subtle);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_primary);
     visuals.widgets.noninteractive.corner_radius = cr;
 
-    visuals.widgets.inactive.bg_fill = p.bg_track;
+    visuals.widgets.inactive.bg_fill = p.bg_elevated;
     visuals.widgets.inactive.weak_bg_fill = p.bg_elevated;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border_strong);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border_subtle);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.2, p.text_primary);
     visuals.widgets.inactive.corner_radius = cr;
 
     visuals.widgets.hovered.bg_fill = p.bg_hover;
     visuals.widgets.hovered.weak_bg_fill = p.bg_hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border_strong);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.3, p.text_primary);
     visuals.widgets.hovered.corner_radius = cr;
 
@@ -247,10 +247,11 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
 
     ctx.style_mut_of(egui_theme, |style| {
         style.interaction.selectable_labels = false;
-        style.spacing.item_spacing = Vec2::new(6.0, 5.0);
-        style.spacing.button_padding = Vec2::new(7.0, 4.0);
-        style.spacing.window_margin = Margin::same(8);
-        style.spacing.interact_size.y = 22.0;
+        style.spacing.item_spacing = Vec2::new(8.0, 7.0);
+        style.spacing.button_padding = Vec2::new(10.0, 5.0);
+        style.spacing.window_margin = Margin::same(12);
+        style.spacing.menu_margin = Margin::same(6);
+        style.spacing.interact_size.y = 24.0;
         style.spacing.slider_rail_height = 5.0;
         style.spacing.slider_width = 128.0;
     });
@@ -264,47 +265,52 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
 pub fn dock_style(egui_style: &egui::Style, mode: ThemeMode) -> egui_dock::Style {
     let p = palette(mode);
     let mut style = egui_dock::Style::from_egui(egui_style);
-    style.dock_area_padding = Some(Margin::same(4));
-    style.main_surface_border_stroke = Stroke::new(1.0, p.border_subtle);
-    style.main_surface_border_rounding = CornerRadius::same(6);
+    style.dock_area_padding = Some(Margin::ZERO);
+    style.main_surface_border_stroke = Stroke::NONE;
+    style.main_surface_border_rounding = CornerRadius::ZERO;
 
-    style.separator.width = 3.0;
+    style.separator.width = 1.5;
     style.separator.extra_interact_width = 4.0;
     style.separator.color_idle = p.border_subtle;
     style.separator.color_hovered = p.accent;
     style.separator.color_dragged = p.accent;
 
     style.tab_bar.bg_fill = p.bg_base;
-    style.tab_bar.height = 28.0;
-    style.tab_bar.inner_margin = Margin::symmetric(6, 3);
+    style.tab_bar.height = 31.0;
+    style.tab_bar.inner_margin = Margin::symmetric(10, 0);
     style.tab_bar.hline_color = p.border_subtle;
-    style.tab_bar.corner_radius = CornerRadius::same(6);
+    style.tab_bar.corner_radius = CornerRadius::ZERO;
 
-    style.tab.spacing = 4.0;
-    style.tab.hline_below_active_tab_name = true;
+    style.tab.spacing = 6.0;
+    style.tab.hline_below_active_tab_name = false;
     style.tab.tab_body.bg_fill = p.bg_surface;
-    style.tab.tab_body.stroke = Stroke::new(1.0, p.border_subtle);
-    style.tab.tab_body.corner_radius = CornerRadius::same(6);
-    style.tab.tab_body.inner_margin = Margin::same(6);
+    style.tab.tab_body.stroke = Stroke::NONE;
+    style.tab.tab_body.corner_radius = CornerRadius::ZERO;
+    style.tab.tab_body.inner_margin = Margin::same(14);
 
-    let tab_cr = CornerRadius::same(5);
+    let tab_cr = CornerRadius {
+        nw: 5,
+        ne: 5,
+        sw: 0,
+        se: 0,
+    };
     style.tab.inactive.bg_fill = Color32::TRANSPARENT;
     style.tab.inactive.outline_color = Color32::TRANSPARENT;
     style.tab.inactive.text_color = p.text_muted;
     style.tab.inactive.corner_radius = tab_cr;
 
     style.tab.hovered.bg_fill = p.bg_elevated;
-    style.tab.hovered.outline_color = p.border_subtle;
+    style.tab.hovered.outline_color = Color32::TRANSPARENT;
     style.tab.hovered.text_color = p.text_primary;
     style.tab.hovered.corner_radius = tab_cr;
 
     style.tab.active.bg_fill = p.bg_surface;
-    style.tab.active.outline_color = p.border_subtle;
+    style.tab.active.outline_color = Color32::TRANSPARENT;
     style.tab.active.text_color = p.text_primary;
     style.tab.active.corner_radius = tab_cr;
 
     style.tab.focused = style.tab.active.clone();
-    style.tab.focused.outline_color = p.accent;
+    style.tab.focused.outline_color = Color32::TRANSPARENT;
     style.tab.active_with_kb_focus = style.tab.focused.clone();
     style.tab.focused_with_kb_focus = style.tab.focused.clone();
     style.tab.inactive_with_kb_focus = style.tab.inactive.clone();
@@ -392,18 +398,15 @@ pub fn section_card<R>(
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
     let p = palette_for_ui(ui);
-    egui::Frame::new()
-        .fill(p.bg_card)
-        .stroke(Stroke::new(1.0, p.border_subtle))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new(title).strong().size(12.0).color(p.text_muted));
-            ui.add_space(4.0);
-            add_contents(ui)
-        })
-        .inner
+    ui.vertical(|ui| {
+        ui.set_width(ui.available_width());
+        if !title.is_empty() {
+            ui.label(egui::RichText::new(title).strong().size(10.5).color(p.text_muted));
+            ui.add_space(6.0);
+        }
+        add_contents(ui)
+    })
+    .inner
 }
 
 pub fn pill_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {

@@ -138,16 +138,19 @@ pub fn build_dock_layout(preset: LayoutPreset) -> DockState<StudioTab> {
             let surface = dock.main_surface_mut();
             let [center, _lib] = surface.split_left(
                 NodeIndex::root(),
-                0.17,
+                0.175,
                 vec![StudioTab::NodeLibrary, StudioTab::Outliner],
             );
-            let [center, right] = surface.split_right(center, 0.74, vec![StudioTab::Inspector]);
-            let [_vp, _graph] = surface.split_below(center, 0.48, vec![StudioTab::NodeGraph]);
-            let [_insp, _prev] = surface.split_below(
-                right,
-                0.66,
-                vec![StudioTab::Preview2D, StudioTab::ExportPanel],
+            let [center, _right] = surface.split_right(
+                center,
+                0.73,
+                vec![
+                    StudioTab::Inspector,
+                    StudioTab::Preview2D,
+                    StudioTab::ExportPanel,
+                ],
             );
+            let [_vp, _graph] = surface.split_below(center, 0.54, vec![StudioTab::NodeGraph]);
             dock
         }
         LayoutPreset::FullGraph => {
@@ -210,6 +213,20 @@ impl<'a> TabViewer for MatGenTabViewer<'a> {
 
     fn is_closeable(&self, tab: &Self::Tab) -> bool {
         !matches!(tab, StudioTab::Viewport3D | StudioTab::NodeGraph)
+    }
+
+    fn tab_style_override(
+        &self,
+        tab: &Self::Tab,
+        global_style: &egui_dock::TabStyle,
+    ) -> Option<egui_dock::TabStyle> {
+        if matches!(tab, StudioTab::Viewport3D | StudioTab::NodeGraph) {
+            let mut s = global_style.clone();
+            s.tab_body.inner_margin = egui::Margin::ZERO;
+            Some(s)
+        } else {
+            None
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
@@ -1168,31 +1185,31 @@ impl MatGenApp {
     }
 
     fn show_library_pane(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(self.theme_mode);
         ui.horizontal(|ui| {
-            if icons::icon_text_button(
-                ui,
-                Icon::Shapes,
-                "Nodes",
-                !self.library_state.show_materials_tab,
-                "Browse Terrain Nodes",
-            )
-            .clicked()
-            {
-                self.library_state.show_materials_tab = false;
-            }
-            if icons::icon_text_button(
-                ui,
-                Icon::Palette,
-                "PBR",
-                self.library_state.show_materials_tab,
-                "LookDev PBR Material Slots",
-            )
-            .clicked()
-            {
-                self.library_state.show_materials_tab = true;
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (is_mat, label, tip) in [
+                (false, "Catalog", "Browse Terrain Nodes"),
+                (true, "Materials", "LookDev PBR Material Slots"),
+            ] {
+                let active = self.library_state.show_materials_tab == is_mat;
+                let text = egui::RichText::new(label)
+                    .size(11.5)
+                    .color(if active { p.text_primary } else { p.text_muted });
+                let resp = ui
+                    .add(
+                        egui::Button::new(if active { text.strong() } else { text })
+                            .fill(if active { p.bg_elevated } else { egui::Color32::TRANSPARENT })
+                            .stroke(egui::Stroke::NONE)
+                            .corner_radius(egui::CornerRadius::same(5)),
+                    )
+                    .on_hover_text(tip);
+                if resp.clicked() {
+                    self.library_state.show_materials_tab = is_mat;
+                }
             }
         });
-        ui.separator();
+        ui.add_space(6.0);
         if self.library_state.show_materials_tab {
             show_material_slots_browser(ui, &mut self.vp_settings);
             return;
@@ -1644,12 +1661,24 @@ impl MatGenApp {
             .unwrap_or((false, 0.08));
 
         let label = self.preview_2d.source_label.clone();
-        show_viewport_bar(
-            ui,
-            &mut self.vp_settings,
-            &mut self.camera,
-            &label,
-            has_brush_node,
+        let p_bar = theme::palette(self.theme_mode);
+        let bar_resp = egui::Frame::NONE
+            .fill(p_bar.bg_base)
+            .inner_margin(egui::Margin::symmetric(12, 5))
+            .show(ui, |ui| {
+                show_viewport_bar(
+                    ui,
+                    &mut self.vp_settings,
+                    &mut self.camera,
+                    &label,
+                    has_brush_node,
+                );
+            })
+            .response;
+        ui.painter().hline(
+            bar_resp.rect.x_range(),
+            bar_resp.rect.bottom(),
+            egui::Stroke::new(1.0, p_bar.border_subtle),
         );
 
         let (time_sec, stable_dt) = ui.input(|i| (i.time as f32, i.stable_dt));
@@ -2340,7 +2369,7 @@ impl MatGenApp {
                 let hud_border = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 28);
 
                 // --- 1. Top-Right 3D Orientation Axis Gizmo ---
-                let axis_center = resp.rect.right_top() + egui::vec2(-38.0, 38.0);
+                let axis_center = resp.rect.right_top() + egui::vec2(-42.0, 42.0);
                 let axis_rad = 26.0;
                 painter.circle_filled(axis_center, axis_rad, hud_bg);
                 painter.circle_stroke(axis_center, axis_rad, egui::Stroke::new(1.0, hud_border));
@@ -2443,7 +2472,7 @@ impl MatGenApp {
                 }
 
                 // --- 2. Sun & Sky Compass directly below Orientation Gizmo ---
-                let sun_center = resp.rect.right_top() + egui::vec2(-38.0, 102.0);
+                let sun_center = resp.rect.right_top() + egui::vec2(-42.0, 108.0);
                 let sun_rad = 22.0;
                 painter.circle_filled(sun_center, sun_rad, hud_bg);
                 painter.circle_stroke(sun_center, sun_rad, egui::Stroke::new(1.0, hud_border));
@@ -2573,10 +2602,10 @@ impl MatGenApp {
                         world_m
                     )
                 };
-                let pill_w = (telem_text.len() as f32 * 6.0 + 18.0).clamp(160.0, 340.0);
+                let pill_w = (telem_text.len() as f32 * 6.2 + 24.0).clamp(172.0, 360.0);
                 let pill_rect = egui::Rect::from_min_size(
-                    resp.rect.left_bottom() + egui::vec2(10.0, -30.0),
-                    egui::vec2(pill_w, 20.0),
+                    resp.rect.left_bottom() + egui::vec2(14.0, -38.0),
+                    egui::vec2(pill_w, 24.0),
                 );
                 painter.rect(
                     pill_rect,
@@ -2594,14 +2623,10 @@ impl MatGenApp {
                 );
 
                 // --- 4. Bottom-Right Quality + Turntable Toggle Pill ---
-                let status_txt = format!(
-                    "{}² · 4x MSAA  {}",
-                    self.vp_settings.mesh_quality.subdivisions(),
-                    if self.vp_settings.turntable { "⏸" } else { "▶" }
-                );
+                let status_txt = format!("{}² · 4x MSAA", self.vp_settings.mesh_quality.subdivisions());
                 let br_rect = egui::Rect::from_min_size(
-                    resp.rect.right_bottom() + egui::vec2(-118.0, -30.0),
-                    egui::vec2(108.0, 20.0),
+                    resp.rect.right_bottom() + egui::vec2(-132.0, -38.0),
+                    egui::vec2(118.0, 24.0),
                 );
                 painter.rect(
                     br_rect,
@@ -2611,11 +2636,28 @@ impl MatGenApp {
                     egui::StrokeKind::Inside,
                 );
                 painter.text(
-                    br_rect.center(),
-                    egui::Align2::CENTER_CENTER,
+                    egui::pos2(br_rect.left() + 10.0, br_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
                     status_txt,
                     egui::FontId::proportional(10.0),
                     egui::Color32::from_gray(215),
+                );
+                let tt_icon = if self.vp_settings.turntable {
+                    Icon::Pause
+                } else {
+                    Icon::Play
+                };
+                let (_, tt_ch) = icons::glyph(tt_icon);
+                painter.text(
+                    egui::pos2(br_rect.right() - 12.0, br_rect.center().y),
+                    egui::Align2::CENTER_CENTER,
+                    tt_ch,
+                    icons::font_id(tt_icon, 11.0),
+                    if self.vp_settings.turntable {
+                        egui::Color32::from_rgb(253, 224, 71)
+                    } else {
+                        egui::Color32::from_gray(215)
+                    },
                 );
                 if primary_pressed && !alt_down && !gizmo_consumed {
                     if let Some(mpos) = pointer_pos {
@@ -2714,12 +2756,17 @@ impl MatGenApp {
     }
 
     fn show_graph_pane(&mut self, ui: &mut egui::Ui) {
-        Flex::horizontal()
-            .w_full()
-            .wrap(true)
-            .align_items(FlexAlign::Center)
-            .gap(Vec2::new(4.0, 4.0))
-            .show(ui, |flex| {
+        let p_bar = theme::palette(self.theme_mode);
+        let gbar_resp = egui::Frame::NONE
+            .fill(p_bar.bg_base)
+            .inner_margin(egui::Margin::symmetric(12, 5))
+            .show(ui, |ui| {
+                Flex::horizontal()
+                    .w_full()
+                    .wrap(true)
+                    .align_items(FlexAlign::Center)
+                    .gap(Vec2::new(6.0, 4.0))
+                    .show(ui, |flex| {
                 let sheet_count = self.doc.sheet_count();
                 let mut switch_to = None;
                 let mut remove_sheet_idx = None;
@@ -3099,8 +3146,13 @@ impl MatGenApp {
                     );
                 });
             });
-
-        ui.separator();
+            })
+            .response;
+        ui.painter().hline(
+            gbar_resp.rect.x_range(),
+            gbar_resp.rect.bottom(),
+            egui::Stroke::new(1.0, p_bar.border_subtle),
+        );
 
         let before_graph = self.doc.clone();
         let was_dragging = self.canvas.is_dragging_nodes();
@@ -3281,6 +3333,9 @@ impl eframe::App for MatGenApp {
                 };
                 DockArea::new(&mut dock_state)
                     .style(style)
+                    .show_leaf_collapse_buttons(false)
+                    .show_leaf_close_all_buttons(false)
+                    .show_close_buttons(false)
                     .show_inside(ui, &mut tab_viewer);
                 self.dock_state = dock_state;
             });

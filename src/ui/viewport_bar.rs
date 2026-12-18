@@ -34,7 +34,7 @@ pub fn show_viewport_bar(
         .w_full()
         .wrap(true)
         .align_items(FlexAlign::Center)
-        .gap(Vec2::new(4.0, 4.0))
+        .gap(Vec2::new(6.0, 4.0))
         .show(ui, |flex| {
             // 1. Shading Mode
             flex.add_ui(item(), |ui| {
