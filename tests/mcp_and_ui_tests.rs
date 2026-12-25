@@ -2785,3 +2785,47 @@ fn test_clipboard_text_roundtrip_and_centroid() {
     assert!(GraphClipboard::from_clipboard_text("not a graph clipboard").is_none());
 }
 
+#[test]
+fn test_paste_target_mouse_inside_or_node_bounds_center() {
+    use orogenax::graph::ops::compute_paste_target;
+    use orogenax::graph::GraphDoc;
+
+    let mut doc = GraphDoc::default();
+    doc.snarl = egui_snarl::Snarl::new();
+    let n1 = doc.snarl.insert_node(pos2(100.0, 200.0), TerrainNode::default_perlin());
+    let n2 = doc.snarl.insert_node(pos2(500.0, 400.0), TerrainNode::default_blur());
+    let mut sizes = HashMap::new();
+    sizes.insert(n1, Vec2::new(100.0, 100.0));
+    sizes.insert(n2, Vec2::new(100.0, 100.0));
+
+    // Union bounds: [100..600, 200..500] -> center = (350, 350)
+    let canvas_rect = Rect::from_min_max(pos2(0.0, 50.0), pos2(1000.0, 650.0));
+    let xform = egui::emath::TSTransform::new(Vec2::new(20.0, 30.0), 2.0);
+
+    // Mouse inside node graph -> transforms cursor screen pos to graph space
+    let inside_target = compute_paste_target(
+        Some(pos2(220.0, 230.0)),
+        canvas_rect,
+        xform,
+        &doc.snarl,
+        &sizes,
+        false,
+    );
+    assert!((inside_target.x - 100.0).abs() < 1e-3 && (inside_target.y - 100.0).abs() < 1e-3);
+
+    // Mouse outside node graph -> center of current node bounds (350, 350)
+    let outside_target = compute_paste_target(
+        Some(pos2(1200.0, 200.0)),
+        canvas_rect,
+        xform,
+        &doc.snarl,
+        &sizes,
+        false,
+    );
+    assert!((outside_target.x - 350.0).abs() < 1e-3 && (outside_target.y - 350.0).abs() < 1e-3);
+
+    // No pointer pos -> center of current node bounds (350, 350)
+    let none_target = compute_paste_target(None, canvas_rect, xform, &doc.snarl, &sizes, false);
+    assert!((none_target.x - 350.0).abs() < 1e-3 && (none_target.y - 350.0).abs() < 1e-3);
+}
+

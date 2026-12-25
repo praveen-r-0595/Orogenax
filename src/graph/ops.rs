@@ -176,6 +176,48 @@ pub fn paste_nodes_with_flags(
     new_ids
 }
 
+/// Computes the graph-space paste target centroid:
+/// - If `pointer_screen` is inside `canvas_rect`, returns that point transformed to graph space.
+/// - Otherwise returns the center of the current nodes' union bounding box (falling back to the
+///   visible canvas center or `(240, 120)` if the graph is empty).
+pub fn compute_paste_target(
+    pointer_screen: Option<Pos2>,
+    canvas_rect: Rect,
+    to_global: eframe::egui::emath::TSTransform,
+    snarl: &Snarl<TerrainNode>,
+    node_sizes: &HashMap<NodeId, Vec2>,
+    show_thumbnails: bool,
+) -> Pos2 {
+    if canvas_rect.is_positive() {
+        if let Some(sp) = pointer_screen {
+            if canvas_rect.contains(sp) {
+                return to_global.inverse() * sp;
+            }
+        }
+    }
+
+    let mut bb = Rect::NOTHING;
+    for (id, node) in snarl.node_ids() {
+        let Some(info) = snarl.get_node_info(id) else {
+            continue;
+        };
+        let sz = node_sizes
+            .get(&id)
+            .copied()
+            .filter(|s| s.x > 1.0 && s.y > 1.0)
+            .unwrap_or_else(|| estimate_node_size(node, show_thumbnails));
+        let r = Rect::from_min_size(info.pos, sz);
+        bb = if bb.is_positive() { bb.union(r) } else { r };
+    }
+    if bb.is_positive() {
+        bb.center()
+    } else if canvas_rect.is_positive() {
+        to_global.inverse() * canvas_rect.center()
+    } else {
+        pos2(240.0, 120.0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OptimizeArrangeStats {
     pub nodes_arranged: usize,

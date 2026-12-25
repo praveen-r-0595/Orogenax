@@ -20,9 +20,9 @@ use crate::export::export_game_pack;
 use crate::graph::diagnostics::{validate_graph, DiagnosticSeverity, NodeDiagnostic};
 use crate::graph::node::{BrushKind, SplineKind, TerrainNode};
 use crate::graph::ops::{
-    align_nodes, copy_nodes_with_flags, dissolve_reroute_node, distribute_nodes, nudge_nodes,
-    optimize_and_arrange_snarl, paste_nodes_with_flags, snap_nodes_to_grid, AlignAxis,
-    DistributeAxis, GraphClipboard,
+    align_nodes, compute_paste_target, copy_nodes_with_flags, dissolve_reroute_node,
+    distribute_nodes, nudge_nodes, optimize_and_arrange_snarl, paste_nodes_with_flags,
+    snap_nodes_to_grid, AlignAxis, DistributeAxis, GraphClipboard,
 };
 use crate::graph::presets::{build_preset, PresetKind};
 use crate::graph::viewer::{show_snarl_with_marquee, GraphOverlayData, SnarlCanvasState};
@@ -421,6 +421,7 @@ pub struct MatGenApp {
     cache_bytes: u64,
     clipboard: Option<GraphClipboard>,
     paste_count: u32,
+    last_paste_target: Option<egui::Pos2>,
     dummy_scalar: GpuField,
     dummy_color: GpuField,
     viewport_heights: Vec<f32>,
@@ -532,6 +533,7 @@ impl MatGenApp {
             cache_bytes: 0,
             clipboard: None,
             paste_count: 0,
+            last_paste_target: None,
             dummy_scalar,
             dummy_color,
             viewport_heights: Vec::new(),
@@ -1323,6 +1325,7 @@ impl MatGenApp {
             self.status_msg = Some(format!("Copied {} node(s)", clip.nodes.len()));
             self.clipboard = Some(clip);
             self.paste_count = 0;
+            self.last_paste_target = None;
         }
     }
 
@@ -1361,6 +1364,7 @@ impl MatGenApp {
 
     fn paste_clipboard_nodes(
         &mut self,
+        ctx: &egui::Context,
         at_graph_pos: Option<egui::Pos2>,
         external_text: Option<&str>,
     ) {
@@ -1372,17 +1376,34 @@ impl MatGenApp {
         if clip.nodes.is_empty() {
             return;
         }
-        let offset = if let Some(target) = at_graph_pos {
-            if let Some(c) = clip.centroid() {
-                target - c
-            } else {
-                egui::vec2(48.0, 48.0)
-            }
+        let base_target = if let Some(pos) = at_graph_pos {
+            pos
         } else {
-            self.paste_count = self.paste_count.saturating_add(1);
-            let d = 48.0 * self.paste_count as f32;
-            egui::vec2(d, d)
+            let pointer_screen = ctx.pointer_latest_pos();
+            let node_sizes = self.canvas.node_graph_sizes();
+            compute_paste_target(
+                pointer_screen,
+                self.canvas.last_canvas_rect,
+                self.canvas.last_transform,
+                self.doc.active_snarl(),
+                &node_sizes,
+                self.canvas.show_thumbnails,
+            )
         };
+        let stagger = if self
+            .last_paste_target
+            .is_some_and(|prev| prev.distance(base_target) < 2.0)
+        {
+            self.paste_count = self.paste_count.saturating_add(1);
+            let d = 24.0 * self.paste_count as f32;
+            egui::vec2(d, d)
+        } else {
+            self.paste_count = 0;
+            self.last_paste_target = Some(base_target);
+            egui::Vec2::ZERO
+        };
+        let target = base_target + stagger;
+        let offset = target - clip.centroid().unwrap_or(egui::Pos2::ZERO);
         let before = self.doc.clone();
         let sheet = self.doc.active_sheet;
         let is_top_level = self.macro_stack.is_empty();
@@ -1514,7 +1535,7 @@ impl MatGenApp {
                 ChromeAction::Redo => self.perform_redo(),
                 ChromeAction::CopySelected => self.copy_selected_nodes(ctx),
                 ChromeAction::CutSelected => self.cut_selected_nodes(ctx),
-                ChromeAction::PasteNodes => self.paste_clipboard_nodes(None, None),
+                ChromeAction::PasteNodes => self.paste_clipboard_nodes(ctx, None, None),
                 ChromeAction::DuplicateSelected => self.duplicate_selected_nodes(),
                 ChromeAction::GroupSelected => self.group_selected_nodes(),
                 ChromeAction::DeleteSelected => self.delete_selected_nodes(),
@@ -1881,7 +1902,7 @@ impl MatGenApp {
             self.cut_selected_nodes(ctx);
         }
         if do_paste {
-            self.paste_clipboard_nodes(None, pasted_text.as_deref());
+            self.paste_clipboard_nodes(ctx, None, pasted_text.as_deref());
         }
         if do_duplicate {
             self.duplicate_selected_nodes();
@@ -4250,7 +4271,7 @@ impl MatGenApp {
             self.cut_selected_nodes(ui.ctx());
         }
         if let Some(pos) = req_paste_pos {
-            self.paste_clipboard_nodes(Some(pos), None);
+            self.paste_clipboard_nodes(ui.ctx(), Some(pos), None);
         }
         if req_dup {
             self.duplicate_selected_nodes();
