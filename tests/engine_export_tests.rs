@@ -1690,6 +1690,7 @@ fn test_synth01_02_08_noise_warp_and_shapes_gpu() {
             rotation_deg: 15.0,
             offset: [0.02, 0.0],
             tile_mode: false,
+            clamp_edges: false,
             flip_x: true,
             flip_y: false,
             crop_min: [0.05, 0.05],
@@ -4831,6 +4832,455 @@ fn test_scatter_removed_and_bypassed_clears_viewport_instances() {
         "Deleted DebrisScatter must be pruned from scatter_clouds"
     );
 }
+
+#[test]
+fn test_gaea2_catalog_subgroups_and_unique_shortcodes() {
+    use std::collections::HashSet;
+    use std::hash::DefaultHasher;
+    use std::hash::Hasher;
+    use orogenax::graph::schema::TerrainNodeMeta;
+
+    let cat = TerrainNode::catalog();
+    assert!(
+        cat.len() >= 118,
+        "Expected at least 118 catalog nodes after Gaea 2 expansion, got {}",
+        cat.len()
+    );
+
+    let mut names = HashSet::new();
+    let mut codes = HashSet::new();
+    for entry in cat {
+        assert!(
+            names.insert(entry.name),
+            "Duplicate catalog node name: {}",
+            entry.name
+        );
+        assert!(
+            codes.insert(entry.shortcode),
+            "Duplicate catalog shortcode '{}' on node {}",
+            entry.shortcode,
+            entry.name
+        );
+        assert!(
+            !entry.description.trim().is_empty(),
+            "Empty description on {}",
+            entry.name
+        );
+        let node = (entry.make)();
+        let mut h = DefaultHasher::new();
+        node.hash_params(&mut h);
+        let _ = h.finish();
+        for p in node.param_schema() {
+            assert!(
+                node.get_param(p.key).is_some(),
+                "Schema key '{}' missing from get_param on {}",
+                p.key,
+                entry.name
+            );
+        }
+        let json = serde_json::to_string(&node).expect("serialize catalog node");
+        let back: TerrainNode = serde_json::from_str(&json).expect("deserialize catalog node");
+        assert_eq!(back.title(), node.title());
+    }
+}
+
+#[test]
+fn test_gaea2_all_new_nodes_gpu_evaluate() {
+    use orogenax::core::hash::assert_finite_and_bounded;
+    use orogenax::graph::node::{
+        ApertureMode, CombineMode, CompareOp, DenoiseMode, EdgeMode, SatMapPreset, SeamlessMode,
+        ShaperMode, SlopeBlurMode,
+    };
+
+    let mut engine = GpuEngine::new_headless().expect("Headless wgpu adapter required");
+    let res = 64u32;
+
+    let mut snarl = Snarl::new();
+    let perlin = snarl.insert_node(pos2(0.0, 0.0), TerrainNode::default_perlin());
+    let ridged = snarl.insert_node(pos2(0.0, 100.0), TerrainNode::default_ridged());
+    let grad = snarl.insert_node(pos2(0.0, 200.0), TerrainNode::default_gradient());
+    let c_const = snarl.insert_node(pos2(0.0, 300.0), TerrainNode::Constant { value: 0.42 });
+
+    let crater_f = snarl.insert_node(pos2(200.0, 0.0), TerrainNode::default_crater_field());
+    let outcrops = snarl.insert_node(pos2(200.0, 100.0), TerrainNode::default_outcrops());
+    let stones = snarl.insert_node(pos2(200.0, 200.0), TerrainNode::default_stones());
+    let fterr = snarl.insert_node(pos2(200.0, 300.0), TerrainNode::default_fractal_terraces());
+    let sand = snarl.insert_node(pos2(200.0, 400.0), TerrainNode::default_sandstone());
+    let shear = snarl.insert_node(pos2(200.0, 500.0), TerrainNode::default_shear());
+    let swirl = snarl.insert_node(pos2(200.0, 600.0), TerrainNode::default_swirl());
+    let swarp = snarl.insert_node(pos2(200.0, 700.0), TerrainNode::default_slope_warp());
+
+    let sblur = snarl.insert_node(
+        pos2(400.0, 0.0),
+        TerrainNode::SlopeBlur {
+            mode: SlopeBlurMode::Both,
+            samples: 6,
+            radius: 5.0,
+            strength: 0.8,
+            slope_scale: 1.4,
+        },
+    );
+    let aperture = snarl.insert_node(
+        pos2(400.0, 100.0),
+        TerrainNode::Aperture {
+            mode: ApertureMode::Open,
+            radius: 2,
+            strength: 1.0,
+            iterations: 1,
+        },
+    );
+    let denoise = snarl.insert_node(
+        pos2(400.0, 200.0),
+        TerrainNode::Denoise {
+            mode: DenoiseMode::Bilateral,
+            radius: 2,
+            edge_preserve: 0.08,
+            strength: 0.9,
+            iterations: 2,
+        },
+    );
+    let seamless = snarl.insert_node(
+        pos2(400.0, 300.0),
+        TerrainNode::Seamless {
+            mode: SeamlessMode::OffsetCrossfade,
+            margin: 0.25,
+            noise_breakup: 0.2,
+            seed: 9,
+        },
+    );
+    let shaper = snarl.insert_node(
+        pos2(400.0, 400.0),
+        TerrainNode::Shaper {
+            mode: ShaperMode::ConcavePeaks,
+            strength: 0.85,
+            exponent: 1.8,
+            midpoint: 0.5,
+        },
+    );
+    let layers = snarl.insert_node(
+        pos2(400.0, 500.0),
+        TerrainNode::Layers {
+            mode1: CombineMode::Add,
+            opacity1: 0.4,
+            mode2: CombineMode::Max,
+            opacity2: 0.5,
+            mode3: CombineMode::SoftLight,
+            opacity3: 0.3,
+            smoothness: 0.15,
+        },
+    );
+    let cmp_eq = snarl.insert_node(
+        pos2(400.0, 600.0),
+        TerrainNode::Compare {
+            op: CompareOp::DiffAbs,
+            tolerance: 0.02,
+            gain: 2.0,
+        },
+    );
+    let cmp_diff = snarl.insert_node(
+        pos2(400.0, 700.0),
+        TerrainNode::Compare {
+            op: CompareOp::DiffAbs,
+            tolerance: 0.02,
+            gain: 2.0,
+        },
+    );
+
+    let crumble = snarl.insert_node(pos2(600.0, 0.0), TerrainNode::default_crumble());
+    let alluvium = snarl.insert_node(pos2(600.0, 100.0), TerrainNode::default_alluvium());
+    let anasto = snarl.insert_node(pos2(600.0, 200.0), TerrainNode::default_anastomosis());
+    let dusting = snarl.insert_node(pos2(600.0, 300.0), TerrainNode::default_dusting());
+
+    let texbase = snarl.insert_node(pos2(800.0, 0.0), TerrainNode::default_texture_base());
+    let flowmap = snarl.insert_node(pos2(800.0, 100.0), TerrainNode::default_flow_map());
+    let sunlight = snarl.insert_node(pos2(800.0, 200.0), TerrainNode::default_sunlight());
+    let peaks = snarl.insert_node(pos2(800.0, 300.0), TerrainNode::default_peaks());
+    let edge = snarl.insert_node(
+        pos2(800.0, 400.0),
+        TerrainNode::Edge {
+            threshold: 0.5,
+            width: 3.0,
+            mode: EdgeMode::Both,
+            feather: 0.4,
+        },
+    );
+
+    let satmap = snarl.insert_node(
+        pos2(1000.0, 0.0),
+        TerrainNode::SatMap {
+            preset: SatMapPreset::Canyon,
+            range_min: 0.0,
+            range_max: 1.0,
+            bias: 0.5,
+            jitter: 0.05,
+            reverse: false,
+            seed: 42,
+        },
+    );
+    let hsl = snarl.insert_node(
+        pos2(1000.0, 100.0),
+        TerrainNode::HSL {
+            hue_deg: 25.0,
+            saturation: 1.2,
+            lightness: 0.05,
+            contrast: 1.1,
+            gamma: 1.0,
+            tint: [1.0, 0.9, 0.8],
+            tint_strength: 0.1,
+        },
+    );
+    let cpack = snarl.insert_node(pos2(1000.0, 200.0), TerrainNode::default_channel_packer());
+    let rgbsplit = snarl.insert_node(pos2(1000.0, 300.0), TerrainNode::RGBSplit { normalize: false });
+    let weather = snarl.insert_node(pos2(1000.0, 400.0), TerrainNode::default_weathering());
+    let out = snarl.insert_node(pos2(1200.0, 0.0), TerrainNode::Output);
+
+    let c = |snarl: &mut Snarl<TerrainNode>, from: egui_snarl::NodeId, fo: usize, to: egui_snarl::NodeId, ti: usize| {
+        snarl.connect(OutPinId { node: from, output: fo }, InPinId { node: to, input: ti });
+    };
+
+    c(&mut snarl, perlin, 0, crater_f, 0);
+    c(&mut snarl, perlin, 0, outcrops, 0);
+    c(&mut snarl, perlin, 0, stones, 0);
+    c(&mut snarl, perlin, 0, fterr, 0);
+    c(&mut snarl, perlin, 0, sand, 0);
+    c(&mut snarl, perlin, 0, shear, 0);
+    c(&mut snarl, perlin, 0, swirl, 0);
+    c(&mut snarl, perlin, 0, swarp, 0);
+    c(&mut snarl, ridged, 0, swarp, 1);
+
+    c(&mut snarl, perlin, 0, sblur, 0);
+    c(&mut snarl, perlin, 0, aperture, 0);
+    c(&mut snarl, perlin, 0, denoise, 0);
+    c(&mut snarl, perlin, 0, seamless, 0);
+    c(&mut snarl, perlin, 0, shaper, 0);
+    c(&mut snarl, perlin, 0, layers, 0);
+    c(&mut snarl, ridged, 0, layers, 1);
+    c(&mut snarl, grad, 0, layers, 3);
+    c(&mut snarl, c_const, 0, layers, 5);
+    c(&mut snarl, perlin, 0, cmp_eq, 0);
+    c(&mut snarl, perlin, 0, cmp_eq, 1);
+    c(&mut snarl, perlin, 0, cmp_diff, 0);
+    c(&mut snarl, c_const, 0, cmp_diff, 1);
+
+    c(&mut snarl, ridged, 0, crumble, 0);
+    c(&mut snarl, perlin, 0, alluvium, 0);
+    c(&mut snarl, perlin, 0, anasto, 0);
+    c(&mut snarl, perlin, 0, dusting, 0);
+
+    c(&mut snarl, perlin, 0, texbase, 0);
+    c(&mut snarl, perlin, 0, flowmap, 0);
+    c(&mut snarl, perlin, 0, sunlight, 0);
+    c(&mut snarl, ridged, 0, peaks, 0);
+    c(&mut snarl, grad, 0, edge, 0);
+
+    c(&mut snarl, texbase, 0, satmap, 0);
+    c(&mut snarl, satmap, 0, hsl, 0);
+    c(&mut snarl, grad, 0, cpack, 0);
+    c(&mut snarl, perlin, 0, cpack, 1);
+    c(&mut snarl, ridged, 0, cpack, 2);
+    c(&mut snarl, c_const, 0, cpack, 3);
+    c(&mut snarl, cpack, 0, rgbsplit, 0);
+    c(&mut snarl, hsl, 0, weather, 0);
+    c(&mut snarl, perlin, 0, weather, 1);
+    c(&mut snarl, flowmap, 0, weather, 2);
+
+    c(&mut snarl, outcrops, 0, out, 0);
+    c(&mut snarl, weather, 0, out, 1);
+
+    let doc = make_single_sheet_doc(snarl);
+    engine.evaluate(&doc, res);
+
+    // 1. Constant == 0.42
+    let cv = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(c_const, 0).unwrap());
+    assert!(cv.iter().all(|&v| (v - 0.42).abs() < 1e-4), "Constant mismatch");
+
+    // 2. Compare identical == 0, Compare different > 0
+    let ceq = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(cmp_eq, 0).unwrap());
+    let cdf = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(cmp_diff, 0).unwrap());
+    assert!(ceq.iter().all(|&v| v.abs() < 1e-5), "Compare(DiffAbs) on same input must be 0");
+    assert!(cdf.iter().copied().fold(0.0_f32, f32::max) > 0.05, "Compare(DiffAbs) on different inputs must be > 0");
+
+    // 3. RGBSplit recovers ChannelPacker channels accurately
+    let src_g = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(grad, 0).unwrap());
+    let sr = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(rgbsplit, 0).unwrap());
+    let sa = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(rgbsplit, 3).unwrap());
+    let max_r_err = src_g
+        .iter()
+        .zip(sr.iter())
+        .map(|(a, b)| (a.clamp(0.0, 1.0) - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_r_err < 0.02, "RGBSplit R channel error too large: {max_r_err}");
+    assert!(sa.iter().all(|&v| (v - 0.42).abs() < 0.02), "RGBSplit A channel mismatch");
+
+    // 4. Scalar outputs finite & valid range
+    for (name, nid, pin, lo, hi) in [
+        ("CraterField.H", crater_f, 0, -1.0, 2.5),
+        ("CraterField.M", crater_f, 1, 0.0, 1.01),
+        ("Outcrops.H", outcrops, 0, -1.0, 2.5),
+        ("Outcrops.M", outcrops, 1, 0.0, 1.01),
+        ("Stones.H", stones, 0, -1.0, 2.5),
+        ("Stones.M", stones, 1, 0.0, 1.01),
+        ("FractalTerraces.H", fterr, 0, -1.0, 2.5),
+        ("FractalTerraces.M", fterr, 1, 0.0, 1.01),
+        ("Sandstone.H", sand, 0, -1.0, 2.5),
+        ("Sandstone.M", sand, 1, 0.0, 1.01),
+        ("Shear.H", shear, 0, -1.0, 2.5),
+        ("Swirl.H", swirl, 0, -1.0, 2.5),
+        ("SlopeWarp.H", swarp, 0, -1.0, 2.5),
+        ("SlopeBlur.H", sblur, 0, -1.0, 2.5),
+        ("Aperture.H", aperture, 0, -1.0, 2.5),
+        ("Denoise.H", denoise, 0, -1.0, 2.5),
+        ("Seamless.H", seamless, 0, -1.0, 2.5),
+        ("Shaper.H", shaper, 0, -1.0, 2.5),
+        ("Layers.H", layers, 0, -1.0, 3.0),
+        ("Crumble.H", crumble, 0, -1.0, 2.5),
+        ("Crumble.D", crumble, 1, 0.0, 1.01),
+        ("Alluvium.H", alluvium, 0, -1.0, 2.5),
+        ("Alluvium.M", alluvium, 1, 0.0, 1.01),
+        ("Anastomosis.H", anasto, 0, -1.0, 2.5),
+        ("Anastomosis.M", anasto, 1, 0.0, 1.01),
+        ("Dusting.H", dusting, 0, -1.0, 2.5),
+        ("Dusting.M", dusting, 1, 0.0, 1.01),
+        ("TextureBase", texbase, 0, 0.0, 1.01),
+        ("FlowMap.Flow", flowmap, 0, 0.0, 1.01),
+        ("FlowMap.Primary", flowmap, 1, 0.0, 1.01),
+        ("Sunlight.Lit", sunlight, 0, 0.0, 1.01),
+        ("Sunlight.Shadow", sunlight, 1, 0.0, 1.01),
+        ("Peaks", peaks, 0, 0.0, 1.01),
+        ("Edge", edge, 0, 0.0, 1.01),
+    ] {
+        let f = engine
+            .get_cached_output(nid, pin)
+            .unwrap_or_else(|| panic!("Missing cached output for {name}"));
+        let vals = read_scalar_field(&engine.device, &engine.queue, f);
+        assert_finite_and_bounded(&vals, lo, hi)
+            .unwrap_or_else(|e| panic!("{name} failed bounds: {e}"));
+    }
+
+    // 5. Color outputs non-empty & non-black
+    for (name, nid) in [("SatMap", satmap), ("HSL", hsl), ("Weathering", weather)] {
+        let f = engine
+            .get_cached_output(nid, 0)
+            .unwrap_or_else(|| panic!("Missing color output for {name}"));
+        let rgba = read_color_field(&engine.device, &engine.queue, f);
+        assert_eq!(rgba.len(), (res * res * 4) as usize);
+        let sum_rgb: u64 = rgba.chunks_exact(4).map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64).sum();
+        assert!(sum_rgb > 10_000, "{name} color output unexpectedly dark: sum_rgb={sum_rgb}");
+    }
+}
+
+#[test]
+fn test_transform_clamp_edges_toggle_gpu() {
+    use orogenax::graph::node::ResampleFilter;
+
+    let mut engine = GpuEngine::new_headless().expect("Headless wgpu adapter required");
+    let res = 64u32;
+
+    for (clamp_edges, expected_left) in [(false, 0.0_f32), (true, 0.8_f32)] {
+        let mut snarl = Snarl::new();
+        let src = snarl.insert_node(pos2(0.0, 0.0), TerrainNode::Constant { value: 0.8 });
+        let xform = snarl.insert_node(
+            pos2(200.0, 0.0),
+            TerrainNode::Transform {
+                scale: 1.0,
+                rotation_deg: 0.0,
+                offset: [0.35, 0.0],
+                tile_mode: false,
+                clamp_edges,
+                flip_x: false,
+                flip_y: false,
+                crop_min: [0.0, 0.0],
+                crop_max: [1.0, 1.0],
+                filter: ResampleFilter::Bilinear,
+            },
+        );
+        let out = snarl.insert_node(pos2(400.0, 0.0), TerrainNode::Output);
+        snarl.connect(OutPinId { node: src, output: 0 }, InPinId { node: xform, input: 0 });
+        snarl.connect(OutPinId { node: xform, output: 0 }, InPinId { node: out, input: 0 });
+
+        let doc = make_single_sheet_doc(snarl);
+        engine.clear_cache();
+        engine.evaluate(&doc, res);
+        let h = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(xform, 0).unwrap());
+        let left_val = h[32 * res as usize + 2];
+        let right_val = h[32 * res as usize + 50];
+        assert!(
+            (left_val - expected_left).abs() < 1e-3,
+            "clamp_edges={clamp_edges}: expected left={expected_left}, got {left_val}"
+        );
+        assert!(
+            (right_val - 0.8).abs() < 1e-3,
+            "clamp_edges={clamp_edges}: expected right=0.8, got {right_val}"
+        );
+    }
+}
+
+#[test]
+fn test_multicombine_8_inputs_modes_and_mask_gpu() {
+    use orogenax::graph::node::{CombineMode, GradientKind};
+
+    let mut engine = GpuEngine::new_headless().expect("Headless wgpu adapter required");
+    let res = 64u32;
+
+    for (mode, use_mask, expected_right) in [
+        (CombineMode::Average, false, 0.5_f32),
+        (CombineMode::Max, false, 0.8_f32),
+        (CombineMode::Min, false, 0.2_f32),
+        (CombineMode::Max, true, 0.8_f32),
+    ] {
+        let mut snarl = Snarl::new();
+        let c0 = snarl.insert_node(pos2(0.0, 0.0), TerrainNode::Constant { value: 0.2 });
+        let c1 = snarl.insert_node(pos2(0.0, 80.0), TerrainNode::Constant { value: 0.4 });
+        let c2 = snarl.insert_node(pos2(0.0, 160.0), TerrainNode::Constant { value: 0.6 });
+        let c3 = snarl.insert_node(pos2(0.0, 240.0), TerrainNode::Constant { value: 0.8 });
+        let mc = snarl.insert_node(
+            pos2(240.0, 100.0),
+            TerrainNode::MultiCombine {
+                mode,
+                ratio: 1.0,
+                smoothness: 0.15,
+                equal_weight: true,
+            },
+        );
+        let out = snarl.insert_node(pos2(480.0, 100.0), TerrainNode::Output);
+        snarl.connect(OutPinId { node: c0, output: 0 }, InPinId { node: mc, input: 0 });
+        snarl.connect(OutPinId { node: c1, output: 0 }, InPinId { node: mc, input: 1 });
+        snarl.connect(OutPinId { node: c2, output: 0 }, InPinId { node: mc, input: 2 });
+        snarl.connect(OutPinId { node: c3, output: 0 }, InPinId { node: mc, input: 3 });
+        if use_mask {
+            let g = snarl.insert_node(
+                pos2(0.0, 340.0),
+                TerrainNode::Gradient {
+                    kind: GradientKind::Linear,
+                    angle: 0.0,
+                    falloff: 1.0,
+                    invert: false,
+                },
+            );
+            snarl.connect(OutPinId { node: g, output: 0 }, InPinId { node: mc, input: 8 });
+        }
+        snarl.connect(OutPinId { node: mc, output: 0 }, InPinId { node: out, input: 0 });
+
+        let doc = make_single_sheet_doc(snarl);
+        engine.clear_cache();
+        engine.evaluate(&doc, res);
+        let h = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(mc, 0).unwrap());
+        let left_v = h[32 * res as usize];
+        let right_v = h[32 * res as usize + (res as usize - 1)];
+        assert!(
+            (right_v - expected_right).abs() < 0.01,
+            "mode={mode:?} mask={use_mask}: expected right={expected_right}, got {right_v}"
+        );
+        if use_mask {
+            assert!(
+                (left_v - 0.2).abs() < 0.01,
+                "masked left edge should stay In0 (0.2), got {left_v}"
+            );
+        }
+    }
+}
+
+
 
 
 

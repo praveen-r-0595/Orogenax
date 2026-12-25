@@ -33,9 +33,10 @@ use wgpu::util::DeviceExt;
 use crate::core::{derive_node_seed, derive_node_seed_u32};
 
 use crate::graph::node::{
-    ColorBlendMode, CombineMode, CurvatureMode, DistanceMetric, FalloffShape, FractalMode,
-    GeoPrimitiveKind, GradientKind, MaskUtilityOp, NoiseBasis, ResampleFilter, SocketType,
-    SplatPackMode, TerrainNode, VoronoiMode,
+    ApertureMode, ColorBlendMode, CombineMode, CompareOp, CurvatureMode, DenoiseMode,
+    DistanceMetric, EdgeMode, FalloffShape, FractalMode, GeoPrimitiveKind, GradientKind,
+    MaskUtilityOp, NoiseBasis, ResampleFilter, SeamlessMode, ShaperMode, SlopeBlurMode,
+    SocketType, SplatPackMode, TerrainNode, VoronoiMode,
 };
 use crate::graph::{
     apply_inline_modifiers, expr::resolve_graph_expressions, topo_order, upstream_in_snarl, GraphDoc,
@@ -267,6 +268,38 @@ pub struct GpuEngine {
     cs_glacier_flux: wgpu::ComputePipeline,
     cs_glacier_apply: wgpu::ComputePipeline,
 
+    // Gaea 2 surface/modify pipelines (bgl_filter)
+    cs_constant: wgpu::ComputePipeline,
+    cs_crater_field: wgpu::ComputePipeline,
+    cs_outcrops: wgpu::ComputePipeline,
+    cs_stones: wgpu::ComputePipeline,
+    cs_fractal_terraces: wgpu::ComputePipeline,
+    cs_sandstone: wgpu::ComputePipeline,
+    cs_shear: wgpu::ComputePipeline,
+    cs_swirl: wgpu::ComputePipeline,
+    cs_slope_warp: wgpu::ComputePipeline,
+    cs_slope_blur: wgpu::ComputePipeline,
+    cs_aperture_step: wgpu::ComputePipeline,
+    cs_denoise: wgpu::ComputePipeline,
+    cs_seamless: wgpu::ComputePipeline,
+    cs_shaper: wgpu::ComputePipeline,
+    cs_compare: wgpu::ComputePipeline,
+    cs_crumble: wgpu::ComputePipeline,
+    cs_alluvium: wgpu::ComputePipeline,
+    cs_anastomosis: wgpu::ComputePipeline,
+    cs_dusting: wgpu::ComputePipeline,
+
+    // Gaea 2 derive/color pipelines (bgl_data_color)
+    cs_sat_map: wgpu::ComputePipeline,
+    cs_texture_base: wgpu::ComputePipeline,
+    cs_hsl: wgpu::ComputePipeline,
+    cs_rgb_split: wgpu::ComputePipeline,
+    cs_weathering: wgpu::ComputePipeline,
+    cs_flow_step: wgpu::ComputePipeline,
+    cs_sunlight: wgpu::ComputePipeline,
+    cs_peaks: wgpu::ComputePipeline,
+    cs_edge: wgpu::ComputePipeline,
+
     dummy_scalar: HashMap<u32, GpuField>,
     dummy_color: HashMap<u32, GpuField>,
     dummy_out_scalar: HashMap<u32, GpuField>,
@@ -429,6 +462,16 @@ impl GpuEngine {
             "\n",
             include_str!("../shaders/multi_switch.wgsl")
         );
+        let gsm_src = concat!(
+            include_str!("../shaders/common.wgsl"),
+            "\n",
+            include_str!("../shaders/gaea_surface_modify.wgsl")
+        );
+        let gdc_src = concat!(
+            include_str!("../shaders/common.wgsl"),
+            "\n",
+            include_str!("../shaders/gaea_derive_color.wgsl")
+        );
 
         let mod_prim = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("primitives.wgsl"),
@@ -457,6 +500,14 @@ impl GpuEngine {
         let mod_ms = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("multi_switch.wgsl"),
             source: wgpu::ShaderSource::Wgsl(ms_src.into()),
+        });
+        let mod_gsm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gaea_surface_modify.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(gsm_src.into()),
+        });
+        let mod_gdc = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gaea_derive_color.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(gdc_src.into()),
         });
 
         let bgl_prim = make_bgl(&device, "bgl-prim", &[true]);
@@ -602,6 +653,36 @@ impl GpuEngine {
             cs_snow_compose: make_pipeline(&device, &mod_adv, &bgl_snow_compose, "cs_snow_compose"),
             cs_glacier_flux: make_pipeline(&device, &mod_adv, &bgl_glacier_flux, "cs_glacier_flux"),
             cs_glacier_apply: make_pipeline(&device, &mod_adv, &bgl_glacier_apply, "cs_glacier_apply"),
+
+            cs_constant: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_constant"),
+            cs_crater_field: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_crater_field"),
+            cs_outcrops: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_outcrops"),
+            cs_stones: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_stones"),
+            cs_fractal_terraces: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_fractal_terraces"),
+            cs_sandstone: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_sandstone"),
+            cs_shear: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_shear"),
+            cs_swirl: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_swirl"),
+            cs_slope_warp: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_slope_warp"),
+            cs_slope_blur: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_slope_blur"),
+            cs_aperture_step: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_aperture_step"),
+            cs_denoise: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_denoise"),
+            cs_seamless: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_seamless"),
+            cs_shaper: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_shaper"),
+            cs_compare: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_compare"),
+            cs_crumble: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_crumble"),
+            cs_alluvium: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_alluvium"),
+            cs_anastomosis: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_anastomosis"),
+            cs_dusting: make_pipeline(&device, &mod_gsm, &bgl_filter, "cs_dusting"),
+
+            cs_sat_map: make_pipeline(&device, &mod_gdc, &bgl_data_color, "cs_sat_map"),
+            cs_texture_base: make_pipeline(&device, &mod_gdc, &bgl_data_color, "cs_texture_base"),
+            cs_hsl: make_pipeline(&device, &mod_gdc, &bgl_data_color, "cs_hsl"),
+            cs_rgb_split: make_pipeline(&device, &mod_gdc, &bgl_data_color, "cs_rgb_split"),
+            cs_weathering: make_pipeline(&device, &mod_gdc, &bgl_data_color, "cs_weathering"),
+            cs_flow_step: make_pipeline(&device, &mod_gdc, &bgl_data_color, "cs_flow_step"),
+            cs_sunlight: make_pipeline(&device, &mod_gdc, &bgl_data_color, "cs_sunlight"),
+            cs_peaks: make_pipeline(&device, &mod_gdc, &bgl_data_color, "cs_peaks"),
+            cs_edge: make_pipeline(&device, &mod_gdc, &bgl_data_color, "cs_edge"),
 
             bgl_prim,
             bgl_filter,
@@ -994,6 +1075,10 @@ impl GpuEngine {
                 | TerrainNode::Snowfield { .. }
                 | TerrainNode::Glacier { .. }
                 | TerrainNode::AmbientOcclusion { .. }
+                | TerrainNode::FlowMap { .. }
+                | TerrainNode::Sunlight { .. }
+                | TerrainNode::Crumble { .. }
+                | TerrainNode::Alluvium { .. }
         )
     }
 
@@ -2781,6 +2866,7 @@ impl GpuEngine {
                     rotation_deg,
                     offset,
                     tile_mode,
+                    clamp_edges,
                     flip_x,
                     flip_y,
                     crop_min,
@@ -2797,7 +2883,8 @@ impl GpuEngine {
                     uniform.u[3] = (if *tile_mode { 1 } else { 0 })
                         | (if *flip_x { 2 } else { 0 })
                         | (if *flip_y { 4 } else { 0 })
-                        | (filter_bits << 3);
+                        | (filter_bits << 3)
+                        | (if *clamp_edges { 32 } else { 0 });
                     uniform.p0 = [*scale, *rotation_deg, offset[0], offset[1]];
                     uniform.p1 = [crop_min[0], crop_min[1], crop_max[0], crop_max[1]];
                     let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "transform");
@@ -4821,6 +4908,770 @@ impl GpuEngine {
                     self.queue.write_buffer(&out_c.buffer, 0, cast_slice(&bio.color_rgba));
                     outputs.push((7, out_c));
                 }
+                TerrainNode::Constant { value } => {
+                    uniform.p0 = [*value, 0.0, 0.0, 0.0];
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "constant");
+                    self.run_filter(&mut encoder, &self.cs_constant, &uniform, &dummy_s, &dummy_s, &dummy_s, &out, resolution);
+                    outputs.push((0, out));
+                }
+                TerrainNode::CraterField {
+                    count,
+                    min_radius,
+                    max_radius,
+                    depth,
+                    rim_height,
+                    age_soften,
+                    seed,
+                } => {
+                    let has_base = input_fields[0].is_some();
+                    let base = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let base_bit = if has_base { 1u32 } else { 0u32 };
+                    uniform.u[1] = (*count).clamp(1, 64);
+                    uniform.u[2] = derive_node_seed_u32(world_seed, 0, 0, *seed);
+                    uniform.u[3] = base_bit;
+                    uniform.p0 = [*min_radius, *max_radius, *depth, *rim_height];
+                    uniform.p1 = [*age_soften, 0.0, 0.0, 0.0];
+                    let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "craterfield-h");
+                    self.run_filter(&mut encoder, &self.cs_crater_field, &uniform, base, &dummy_s, &dummy_s, &out_h, resolution);
+                    let mut mask_u = uniform;
+                    mask_u.u[3] = base_bit | 2u32;
+                    let out_m = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "craterfield-mask");
+                    self.run_filter(&mut encoder, &self.cs_crater_field, &mask_u, base, &dummy_s, &dummy_s, &out_m, resolution);
+                    outputs.push((0, out_h));
+                    outputs.push((1, out_m));
+                }
+                TerrainNode::Outcrops {
+                    scale,
+                    strength,
+                    min_slope_deg,
+                    sharpness,
+                    octaves,
+                    strata_bias,
+                    seed,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[1].is_some();
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let mbit = if has_mask { 1u32 } else { 0u32 };
+                    uniform.u[1] = (*octaves).clamp(1, 6);
+                    uniform.u[2] = derive_node_seed_u32(world_seed, 0, 0, *seed);
+                    uniform.u[3] = mbit;
+                    uniform.p0 = [*scale, *strength, *min_slope_deg, *sharpness];
+                    uniform.p1 = [*strata_bias, 0.0, 0.0, 0.0];
+                    let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "outcrops-h");
+                    self.run_filter(&mut encoder, &self.cs_outcrops, &uniform, a, &dummy_s, mask, &out_h, resolution);
+                    let mut mu = uniform;
+                    mu.u[3] = mbit | 2u32;
+                    let out_m = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "outcrops-m");
+                    self.run_filter(&mut encoder, &self.cs_outcrops, &mu, a, &dummy_s, mask, &out_m, resolution);
+                    outputs.push((0, out_h));
+                    outputs.push((1, out_m));
+                }
+                TerrainNode::Stones {
+                    scale,
+                    density,
+                    height,
+                    min_slope_deg,
+                    max_slope_deg,
+                    angularity,
+                    embed,
+                    seed,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[1].is_some();
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let mbit = if has_mask { 1u32 } else { 0u32 };
+                    uniform.u[2] = derive_node_seed_u32(world_seed, 0, 0, *seed);
+                    uniform.u[3] = mbit;
+                    uniform.p0 = [*scale, *density, *height, *min_slope_deg];
+                    uniform.p1 = [*max_slope_deg, *angularity, *embed, 0.0];
+                    let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "stones-h");
+                    self.run_filter(&mut encoder, &self.cs_stones, &uniform, a, &dummy_s, mask, &out_h, resolution);
+                    let mut mu = uniform;
+                    mu.u[3] = mbit | 2u32;
+                    let out_m = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "stones-m");
+                    self.run_filter(&mut encoder, &self.cs_stones, &mu, a, &dummy_s, mask, &out_m, resolution);
+                    outputs.push((0, out_h));
+                    outputs.push((1, out_m));
+                }
+                TerrainNode::FractalTerraces {
+                    steps,
+                    strength,
+                    sharpness,
+                    warp_strength,
+                    warp_scale,
+                    jitter,
+                    seed,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[1].is_some();
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let mbit = if has_mask { 1u32 } else { 0u32 };
+                    uniform.u[1] = (*steps).clamp(2, 48);
+                    uniform.u[2] = derive_node_seed_u32(world_seed, 0, 0, *seed);
+                    uniform.u[3] = mbit;
+                    uniform.p0 = [*strength, *sharpness, *warp_strength, *warp_scale];
+                    uniform.p1 = [*jitter, 0.0, 0.0, 0.0];
+                    let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "fterr-h");
+                    self.run_filter(&mut encoder, &self.cs_fractal_terraces, &uniform, a, &dummy_s, mask, &out_h, resolution);
+                    let mut mu = uniform;
+                    mu.u[3] = mbit | 2u32;
+                    let out_m = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "fterr-m");
+                    self.run_filter(&mut encoder, &self.cs_fractal_terraces, &mu, a, &dummy_s, mask, &out_m, resolution);
+                    outputs.push((0, out_h));
+                    outputs.push((1, out_m));
+                }
+                TerrainNode::Sandstone {
+                    layers,
+                    strength,
+                    fluting,
+                    weathering,
+                    tilt_deg,
+                    seed,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[1].is_some();
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let mbit = if has_mask { 1u32 } else { 0u32 };
+                    uniform.u[1] = (*layers).clamp(4, 64);
+                    uniform.u[2] = derive_node_seed_u32(world_seed, 0, 0, *seed);
+                    uniform.u[3] = mbit;
+                    uniform.p0 = [*strength, *fluting, *weathering, *tilt_deg];
+                    let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "sandstone-h");
+                    self.run_filter(&mut encoder, &self.cs_sandstone, &uniform, a, &dummy_s, mask, &out_h, resolution);
+                    let mut mu = uniform;
+                    mu.u[3] = mbit | 2u32;
+                    let out_m = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "sandstone-m");
+                    self.run_filter(&mut encoder, &self.cs_sandstone, &mu, a, &dummy_s, mask, &out_m, resolution);
+                    outputs.push((0, out_h));
+                    outputs.push((1, out_m));
+                }
+                TerrainNode::Shear {
+                    angle_deg,
+                    strength,
+                    height_power,
+                    curve,
+                    seed,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[1].is_some();
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    uniform.u[2] = derive_node_seed_u32(world_seed, 0, 0, *seed);
+                    uniform.u[3] = if has_mask { 1 } else { 0 };
+                    uniform.p0 = [*angle_deg, *strength, *height_power, *curve];
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "shear");
+                    self.run_filter(&mut encoder, &self.cs_shear, &uniform, a, &dummy_s, mask, &out, resolution);
+                    outputs.push((0, out));
+                }
+                TerrainNode::Swirl {
+                    center,
+                    radius,
+                    angle_deg,
+                    falloff,
+                    multi_vortex,
+                    seed,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[1].is_some();
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    uniform.u[1] = (*multi_vortex).clamp(1, 6);
+                    uniform.u[2] = derive_node_seed_u32(world_seed, 0, 0, *seed);
+                    uniform.u[3] = if has_mask { 1 } else { 0 };
+                    uniform.p0 = [center[0], center[1], *radius, *angle_deg];
+                    uniform.p1 = [*falloff, 0.0, 0.0, 0.0];
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "swirl");
+                    self.run_filter(&mut encoder, &self.cs_swirl, &uniform, a, &dummy_s, mask, &out, resolution);
+                    outputs.push((0, out));
+                }
+                TerrainNode::SlopeWarp {
+                    strength,
+                    slope_power,
+                    smooth_radius,
+                    uphill,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_guide = input_fields[1].is_some();
+                    let guide = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[2].is_some();
+                    let mask = input_fields[2].as_ref().unwrap_or(&dummy_s);
+                    uniform.u[3] = (if has_guide { 1 } else { 0 })
+                        | (if has_mask { 2 } else { 0 })
+                        | (if *uphill { 4 } else { 0 });
+                    uniform.p0 = [*strength, *slope_power, *smooth_radius, 0.0];
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "slopewarp");
+                    self.run_filter(&mut encoder, &self.cs_slope_warp, &uniform, a, guide, mask, &out, resolution);
+                    outputs.push((0, out));
+                }
+                TerrainNode::SlopeBlur {
+                    mode,
+                    samples,
+                    radius,
+                    strength,
+                    slope_scale,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_guide = input_fields[1].is_some();
+                    let guide = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[2].is_some();
+                    let mask = input_fields[2].as_ref().unwrap_or(&dummy_s);
+                    uniform.u[1] = match mode {
+                        SlopeBlurMode::Downhill => 0,
+                        SlopeBlurMode::Uphill => 1,
+                        SlopeBlurMode::Both => 2,
+                    };
+                    uniform.u[2] = (*samples).clamp(2, 16);
+                    uniform.u[3] = (if has_guide { 1 } else { 0 }) | (if has_mask { 2 } else { 0 });
+                    uniform.p0 = [*radius, *strength, *slope_scale, 0.0];
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "slopeblur");
+                    self.run_filter(&mut encoder, &self.cs_slope_blur, &uniform, a, guide, mask, &out, resolution);
+                    outputs.push((0, out));
+                }
+                TerrainNode::Aperture {
+                    mode,
+                    radius,
+                    strength,
+                    iterations,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[1].is_some();
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let r = (*radius).clamp(1, 6);
+                    let iters = (*iterations).clamp(1, 6);
+                    let buf_a = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::ScalarF32, "ap-a");
+                    let buf_b = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::ScalarF32, "ap-b");
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "aperture");
+                    encoder.copy_buffer_to_buffer(&a.buffer, 0, &buf_a.buffer, 0, a.byte_len());
+                    let mut in_a = true;
+                    let run_morph = |enc: &mut wgpu::CommandEncoder, op: u32, src: &GpuField, dst: &GpuField| {
+                        let mut mu = uniform;
+                        mu.u[1] = op;
+                        mu.u[2] = r;
+                        self.run_filter(enc, &self.cs_aperture_step, &mu, src, &dummy_s, &dummy_s, dst, resolution);
+                    };
+                    for _ in 0..iters {
+                        let (src, dst) = if in_a { (&buf_a, &buf_b) } else { (&buf_b, &buf_a) };
+                        match mode {
+                            ApertureMode::Open => {
+                                run_morph(&mut encoder, 1, src, dst);
+                                run_morph(&mut encoder, 0, dst, src);
+                            }
+                            ApertureMode::Close => {
+                                run_morph(&mut encoder, 0, src, dst);
+                                run_morph(&mut encoder, 1, dst, src);
+                            }
+                            ApertureMode::Expand => {
+                                run_morph(&mut encoder, 0, src, dst);
+                                in_a = !in_a;
+                            }
+                            ApertureMode::Shrink => {
+                                run_morph(&mut encoder, 1, src, dst);
+                                in_a = !in_a;
+                            }
+                        }
+                    }
+                    let res_buf = if in_a { &buf_a } else { &buf_b };
+                    let mut bu = uniform;
+                    bu.u[1] = 2;
+                    bu.u[3] = if has_mask { 1 } else { 0 };
+                    bu.p0 = [*strength, 0.0, 0.0, 0.0];
+                    self.run_filter(&mut encoder, &self.cs_aperture_step, &bu, a, res_buf, mask, &out, resolution);
+                    outputs.push((0, out));
+                }
+                TerrainNode::Denoise {
+                    mode,
+                    radius,
+                    edge_preserve,
+                    strength,
+                    iterations,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[1].is_some();
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let iters = (*iterations).clamp(1, 6);
+                    uniform.u[1] = match mode {
+                        DenoiseMode::Bilateral => 0,
+                        DenoiseMode::Median => 1,
+                        DenoiseMode::Heal => 2,
+                    };
+                    uniform.u[2] = (*radius).clamp(1, 4);
+                    uniform.u[3] = if has_mask { 1 } else { 0 };
+                    uniform.p0 = [*edge_preserve, *strength, 0.0, 0.0];
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "denoise");
+                    if iters == 1 {
+                        self.run_filter(&mut encoder, &self.cs_denoise, &uniform, a, &dummy_s, mask, &out, resolution);
+                    } else {
+                        let tmp = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::ScalarF32, "denoise-tmp");
+                        let mut cur_src = a;
+                        for i in 0..iters {
+                            let is_last = i + 1 == iters;
+                            let dst = if is_last {
+                                &out
+                            } else if i % 2 == 0 {
+                                &tmp
+                            } else {
+                                &out
+                            };
+                            self.run_filter(&mut encoder, &self.cs_denoise, &uniform, cur_src, &dummy_s, mask, dst, resolution);
+                            cur_src = dst;
+                        }
+                    }
+                    outputs.push((0, out));
+                }
+                TerrainNode::Seamless {
+                    mode,
+                    margin,
+                    noise_breakup,
+                    seed,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    uniform.u[1] = match mode {
+                        SeamlessMode::MirrorBlend => 0,
+                        SeamlessMode::OffsetCrossfade => 1,
+                        SeamlessMode::EdgeMargin => 2,
+                    };
+                    uniform.u[2] = derive_node_seed_u32(world_seed, 0, 0, *seed);
+                    uniform.p0 = [*margin, *noise_breakup, 0.0, 0.0];
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "seamless");
+                    self.run_filter(&mut encoder, &self.cs_seamless, &uniform, a, &dummy_s, &dummy_s, &out, resolution);
+                    outputs.push((0, out));
+                }
+                TerrainNode::Shaper {
+                    mode,
+                    strength,
+                    exponent,
+                    midpoint,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[1].is_some();
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    uniform.u[1] = match mode {
+                        ShaperMode::ConcavePeaks => 0,
+                        ShaperMode::ConvexDomes => 1,
+                        ShaperMode::ThermalProfile => 2,
+                        ShaperMode::PlateauLift => 3,
+                        ShaperMode::SCurve => 4,
+                    };
+                    uniform.u[3] = if has_mask { 1 } else { 0 };
+                    uniform.p0 = [*strength, *exponent, *midpoint, 0.0];
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "shaper");
+                    self.run_filter(&mut encoder, &self.cs_shaper, &uniform, a, &dummy_s, mask, &out, resolution);
+                    outputs.push((0, out));
+                }
+                TerrainNode::MultiCombine {
+                    mode,
+                    ratio,
+                    smoothness,
+                    equal_weight,
+                } => {
+                    let base = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "multi-combine");
+                    let tmp = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::ScalarF32, "multi-combine-tmp");
+                    encoder.copy_buffer_to_buffer(&base.buffer, 0, &out.buffer, 0, base.byte_len());
+                    let mode_id = Self::combine_mode_shader_id(*mode);
+                    let mut cur_in_out = true;
+                    let mut k = 0usize;
+                    for i in 1..8usize {
+                        if let Some(layer_f) = input_fields.get(i).and_then(|o| o.as_ref()) {
+                            k += 1;
+                            let mut cu = uniform;
+                            if *equal_weight && matches!(mode, CombineMode::Average | CombineMode::Blend) {
+                                cu.u[1] = 7; // Blend
+                                let step_ratio = if matches!(mode, CombineMode::Average) {
+                                    1.0 / (k as f32 + 1.0)
+                                } else {
+                                    (*ratio / (k as f32 + 1.0)).clamp(0.0, 1.0)
+                                };
+                                cu.p0 = [step_ratio, *smoothness, 0.0, 0.0];
+                            } else {
+                                cu.u[1] = mode_id;
+                                cu.p0 = [*ratio, *smoothness, 0.0, 0.0];
+                            }
+                            cu.u[3] = 0;
+                            let (src, dst) = if cur_in_out { (&out, &tmp) } else { (&tmp, &out) };
+                            self.run_filter(&mut encoder, &self.cs_combine, &cu, src, layer_f, &dummy_s, dst, resolution);
+                            cur_in_out = !cur_in_out;
+                        }
+                    }
+                    if let Some(mask_f) = input_fields.get(8).and_then(|o| o.as_ref()) {
+                        let (src, dst) = if cur_in_out { (&out, &tmp) } else { (&tmp, &out) };
+                        let mut cu = uniform;
+                        cu.u[1] = 7; // Blend base -> combined by Mask
+                        cu.u[3] = 1;
+                        cu.p0 = [1.0, *smoothness, 0.0, 0.0];
+                        self.run_filter(&mut encoder, &self.cs_combine, &cu, base, src, mask_f, dst, resolution);
+                        cur_in_out = !cur_in_out;
+                    }
+                    if !cur_in_out {
+                        encoder.copy_buffer_to_buffer(&tmp.buffer, 0, &out.buffer, 0, out.byte_len());
+                    }
+                    outputs.push((0, out));
+                }
+                TerrainNode::Layers {
+                    mode1,
+                    opacity1,
+                    mode2,
+                    opacity2,
+                    mode3,
+                    opacity3,
+                    smoothness,
+                } => {
+                    let base = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "layers");
+                    let tmp = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::ScalarF32, "layers-tmp");
+                    encoder.copy_buffer_to_buffer(&base.buffer, 0, &out.buffer, 0, base.byte_len());
+                    let specs = [
+                        (1usize, 2usize, *mode1, *opacity1),
+                        (3usize, 4usize, *mode2, *opacity2),
+                        (5usize, 6usize, *mode3, *opacity3),
+                    ];
+                    let mut cur_in_out = true;
+                    for (li, mi, mode, op) in specs {
+                        if let Some(layer_f) = input_fields.get(li).and_then(|o| o.as_ref()) {
+                            let has_m = input_fields.get(mi).and_then(|o| o.as_ref()).is_some();
+                            let mask_f = input_fields.get(mi).and_then(|o| o.as_ref()).unwrap_or(&dummy_s);
+                            let mut cu = uniform;
+                            cu.u[1] = Self::combine_mode_shader_id(mode);
+                            cu.u[3] = if has_m { 1 } else { 0 };
+                            cu.p0 = [op, *smoothness, 0.0, 0.0];
+                            let (src, dst) = if cur_in_out { (&out, &tmp) } else { (&tmp, &out) };
+                            self.run_filter(&mut encoder, &self.cs_combine, &cu, src, layer_f, mask_f, dst, resolution);
+                            cur_in_out = !cur_in_out;
+                        }
+                    }
+                    if !cur_in_out {
+                        encoder.copy_buffer_to_buffer(&tmp.buffer, 0, &out.buffer, 0, out.byte_len());
+                    }
+                    outputs.push((0, out));
+                }
+                TerrainNode::Compare {
+                    op,
+                    tolerance,
+                    gain,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let b = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    uniform.u[1] = match op {
+                        CompareOp::DiffAbs => 0,
+                        CompareOp::DiffSigned => 1,
+                        CompareOp::GreaterThan => 2,
+                        CompareOp::LessThan => 3,
+                        CompareOp::Equal => 4,
+                        CompareOp::Min => 5,
+                        CompareOp::Max => 6,
+                        CompareOp::Ratio => 7,
+                    };
+                    uniform.p0 = [*tolerance, *gain, 0.0, 0.0];
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "compare");
+                    self.run_filter(&mut encoder, &self.cs_compare, &uniform, a, b, &dummy_s, &out, resolution);
+                    outputs.push((0, out));
+                }
+                TerrainNode::Crumble {
+                    iterations,
+                    threshold_deg,
+                    strength,
+                    roughness,
+                    talus_spread,
+                    seed,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[1].is_some();
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let iters = (*iterations).clamp(1, 64);
+                    uniform.u[2] = derive_node_seed_u32(world_seed, 0, 0, *seed);
+                    uniform.u[3] = if has_mask { 1 } else { 0 };
+                    uniform.p0 = [*threshold_deg, *strength, *roughness, *talus_spread];
+                    let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "crumble-h");
+                    let out_d = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "crumble-debris");
+                    let tmp = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::ScalarF32, "crumble-tmp");
+                    encoder.copy_buffer_to_buffer(&a.buffer, 0, &out_h.buffer, 0, a.byte_len());
+                    let mut in_out = true;
+                    for _ in 0..iters {
+                        let (src, dst) = if in_out { (&out_h, &tmp) } else { (&tmp, &out_h) };
+                        self.run_filter(&mut encoder, &self.cs_crumble, &uniform, src, &dummy_s, mask, dst, resolution);
+                        in_out = !in_out;
+                    }
+                    if !in_out {
+                        encoder.copy_buffer_to_buffer(&tmp.buffer, 0, &out_h.buffer, 0, out_h.byte_len());
+                    }
+                    let mut cu = uniform;
+                    cu.u[1] = 0; // DiffAbs
+                    cu.p0 = [0.001, 14.0, 0.0, 0.0];
+                    self.run_filter(&mut encoder, &self.cs_compare, &cu, &out_h, a, &dummy_s, &out_d, resolution);
+                    outputs.push((0, out_h));
+                    outputs.push((1, out_d));
+                }
+                TerrainNode::Alluvium {
+                    iterations,
+                    strength,
+                    min_slope_deg,
+                    smoothing,
+                    leveling,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_flow = input_fields[1].is_some();
+                    let flow = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[2].is_some();
+                    let mask = input_fields[2].as_ref().unwrap_or(&dummy_s);
+                    let iters = (*iterations).clamp(1, 64);
+                    uniform.u[3] = (if has_flow { 1 } else { 0 }) | (if has_mask { 2 } else { 0 });
+                    uniform.p0 = [*strength, *min_slope_deg, *smoothing, *leveling];
+                    let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "alluvium-h");
+                    let out_m = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "alluvium-m");
+                    let tmp = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::ScalarF32, "alluvium-tmp");
+                    encoder.copy_buffer_to_buffer(&a.buffer, 0, &out_h.buffer, 0, a.byte_len());
+                    let mut in_out = true;
+                    for _ in 0..iters {
+                        let (src, dst) = if in_out { (&out_h, &tmp) } else { (&tmp, &out_h) };
+                        self.run_filter(&mut encoder, &self.cs_alluvium, &uniform, src, flow, mask, dst, resolution);
+                        in_out = !in_out;
+                    }
+                    if !in_out {
+                        encoder.copy_buffer_to_buffer(&tmp.buffer, 0, &out_h.buffer, 0, out_h.byte_len());
+                    }
+                    let mut cu = uniform;
+                    cu.u[1] = 0;
+                    cu.p0 = [0.001, 16.0, 0.0, 0.0];
+                    self.run_filter(&mut encoder, &self.cs_compare, &cu, &out_h, a, &dummy_s, &out_m, resolution);
+                    outputs.push((0, out_h));
+                    outputs.push((1, out_m));
+                }
+                TerrainNode::Anastomosis {
+                    channels,
+                    braid_freq,
+                    depth,
+                    width,
+                    angle_deg,
+                    spread,
+                    seed,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[1].is_some();
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let mbit = if has_mask { 1u32 } else { 0u32 };
+                    uniform.u[1] = (*channels).clamp(2, 10);
+                    uniform.u[2] = derive_node_seed_u32(world_seed, 0, 0, *seed);
+                    uniform.u[3] = mbit;
+                    uniform.p0 = [*braid_freq, *depth, *width, *angle_deg];
+                    uniform.p1 = [*spread, 0.0, 0.0, 0.0];
+                    let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "anasto-h");
+                    self.run_filter(&mut encoder, &self.cs_anastomosis, &uniform, a, &dummy_s, mask, &out_h, resolution);
+                    let mut mu = uniform;
+                    mu.u[3] = mbit | 2u32;
+                    let out_m = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "anasto-m");
+                    self.run_filter(&mut encoder, &self.cs_anastomosis, &mu, a, &dummy_s, mask, &out_m, resolution);
+                    outputs.push((0, out_h));
+                    outputs.push((1, out_m));
+                }
+                TerrainNode::Dusting {
+                    wind_angle,
+                    amount,
+                    max_slope_deg,
+                    crevice_bias,
+                    smoothing,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[1].is_some();
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let mbit = if has_mask { 1u32 } else { 0u32 };
+                    uniform.u[3] = mbit;
+                    uniform.p0 = [*wind_angle, *amount, *max_slope_deg, *crevice_bias];
+                    uniform.p1 = [*smoothing, 0.0, 0.0, 0.0];
+                    let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "dust-h");
+                    self.run_filter(&mut encoder, &self.cs_dusting, &uniform, a, &dummy_s, mask, &out_h, resolution);
+                    let mut mu = uniform;
+                    mu.u[3] = mbit | 2u32;
+                    let out_m = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "dust-m");
+                    self.run_filter(&mut encoder, &self.cs_dusting, &mu, a, &dummy_s, mask, &out_m, resolution);
+                    outputs.push((0, out_h));
+                    outputs.push((1, out_m));
+                }
+                TerrainNode::TextureBase {
+                    slope_weight,
+                    curvature_weight,
+                    height_weight,
+                    detail_scale,
+                    detail_strength,
+                    contrast,
+                    seed,
+                } => {
+                    let h = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    uniform.u[2] = derive_node_seed_u32(world_seed, 0, 0, *seed);
+                    uniform.p0 = [*slope_weight, *curvature_weight, *height_weight, *detail_scale];
+                    uniform.p1 = [*detail_strength, *contrast, 0.0, 0.0];
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "texbase");
+                    self.run_data_color(&mut encoder, &self.cs_texture_base, &uniform, h, &dummy_s, &dummy_s, &dummy_s, &out, &dummy_rw_c, resolution);
+                    outputs.push((0, out));
+                }
+                TerrainNode::FlowMap {
+                    iterations,
+                    rain,
+                    decay,
+                    contrast,
+                    min_slope,
+                } => {
+                    let h = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let iters = (*iterations).clamp(4, 128);
+                    let flow_a = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::ScalarF32, "fm-a");
+                    let flow_b = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::ScalarF32, "fm-b");
+                    encoder.clear_buffer(&flow_a.buffer, 0, None);
+                    let mut su = uniform;
+                    su.u[1] = 0;
+                    su.p0 = [*rain, *decay, *contrast, *min_slope];
+                    let mut in_a = true;
+                    for _ in 0..iters {
+                        let (src, dst) = if in_a { (&flow_a, &flow_b) } else { (&flow_b, &flow_a) };
+                        self.run_data_color(&mut encoder, &self.cs_flow_step, &su, h, src, &dummy_s, &dummy_s, dst, &dummy_rw_c, resolution);
+                        in_a = !in_a;
+                    }
+                    let final_flow = if in_a { &flow_a } else { &flow_b };
+                    let out_flow = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "flowmap-all");
+                    let out_prim = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "flowmap-prim");
+                    let mut fu = su;
+                    fu.u[1] = 1;
+                    self.run_data_color(&mut encoder, &self.cs_flow_step, &fu, h, final_flow, &dummy_s, &dummy_s, &out_flow, &dummy_rw_c, resolution);
+                    let mut pu = su;
+                    pu.u[1] = 2;
+                    self.run_data_color(&mut encoder, &self.cs_flow_step, &pu, h, final_flow, &dummy_s, &dummy_s, &out_prim, &dummy_rw_c, resolution);
+                    outputs.push((0, out_flow));
+                    outputs.push((1, out_prim));
+                }
+                TerrainNode::Sunlight {
+                    azimuth_deg,
+                    elevation_deg,
+                    height_scale,
+                    softness,
+                    shadow_steps,
+                    ambient,
+                } => {
+                    let h = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    uniform.u[2] = (*shadow_steps).clamp(8, 48);
+                    uniform.p0 = [*azimuth_deg, *elevation_deg, *height_scale, *softness];
+                    uniform.p1 = [*ambient, 0.0, 0.0, 0.0];
+                    let out_lit = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "sun-lit");
+                    let out_shd = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "sun-shd");
+                    uniform.u[1] = 0;
+                    self.run_data_color(&mut encoder, &self.cs_sunlight, &uniform, h, &dummy_s, &dummy_s, &dummy_s, &out_lit, &dummy_rw_c, resolution);
+                    let mut su = uniform;
+                    su.u[1] = 1;
+                    self.run_data_color(&mut encoder, &self.cs_sunlight, &su, h, &dummy_s, &dummy_s, &dummy_s, &out_shd, &dummy_rw_c, resolution);
+                    outputs.push((0, out_lit));
+                    outputs.push((1, out_shd));
+                }
+                TerrainNode::Peaks {
+                    radius,
+                    prominence,
+                    sharpness,
+                    min_height,
+                    ridge_mix,
+                } => {
+                    let h = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    uniform.p0 = [*radius, *prominence, *sharpness, *min_height];
+                    uniform.p1 = [*ridge_mix, 0.0, 0.0, 0.0];
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "peaks");
+                    self.run_data_color(&mut encoder, &self.cs_peaks, &uniform, h, &dummy_s, &dummy_s, &dummy_s, &out, &dummy_rw_c, resolution);
+                    outputs.push((0, out));
+                }
+                TerrainNode::Edge {
+                    threshold,
+                    width,
+                    mode,
+                    feather,
+                } => {
+                    let m = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    uniform.u[1] = match mode {
+                        EdgeMode::Both => 0,
+                        EdgeMode::Outer => 1,
+                        EdgeMode::Inner => 2,
+                    };
+                    uniform.p0 = [*threshold, *width, *feather, 0.0];
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "edge");
+                    self.run_data_color(&mut encoder, &self.cs_edge, &uniform, m, &dummy_s, &dummy_s, &dummy_s, &out, &dummy_rw_c, resolution);
+                    outputs.push((0, out));
+                }
+                TerrainNode::SatMap {
+                    preset,
+                    range_min,
+                    range_max,
+                    bias,
+                    jitter,
+                    reverse,
+                    seed,
+                } => {
+                    let h = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[1].is_some();
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let stops = preset.stops();
+                    let count = stops.len().min(8);
+                    uniform.u[1] = count as u32;
+                    uniform.u[2] = derive_node_seed_u32(world_seed, 0, 0, *seed);
+                    uniform.u[3] = (if has_mask { 1 } else { 0 }) | (if *reverse { 2 } else { 0 });
+                    uniform.p0 = [*range_min, *range_max, *bias, *jitter];
+                    for (i, st) in stops.iter().take(8).enumerate() {
+                        uniform.stops_color[i] = st.color;
+                        uniform.stops_pos[i >> 2][i & 3] = st.pos;
+                    }
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::RgbaU8Packed, "satmap");
+                    self.run_data_color(&mut encoder, &self.cs_sat_map, &uniform, h, mask, &dummy_s, &dummy_s, &dummy_rw_s, &out, resolution);
+                    outputs.push((0, out));
+                }
+                TerrainNode::HSL {
+                    hue_deg,
+                    saturation,
+                    lightness,
+                    contrast,
+                    gamma,
+                    tint,
+                    tint_strength,
+                } => {
+                    let col = input_fields[0].as_ref().unwrap_or(&dummy_c);
+                    let has_mask = input_fields[1].is_some();
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    uniform.u[3] = if has_mask { 1 } else { 0 };
+                    uniform.p0 = [*hue_deg, *saturation, *lightness, *contrast];
+                    uniform.p1 = [*gamma, tint[0], tint[1], tint[2]];
+                    uniform.p2 = [*tint_strength, 0.0, 0.0, 0.0];
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::RgbaU8Packed, "hsl");
+                    self.run_data_color(&mut encoder, &self.cs_hsl, &uniform, col, mask, &dummy_s, &dummy_s, &dummy_rw_s, &out, resolution);
+                    outputs.push((0, out));
+                }
+                TerrainNode::RGBSplit { .. } => {
+                    let col = input_fields[0].as_ref().unwrap_or(&dummy_c);
+                    for ch in 0..4usize {
+                        let mut cu = uniform;
+                        cu.u[1] = ch as u32;
+                        let out = self.alloc_field(scope, node_id, ch, resolution, FieldFormat::ScalarF32, "rgbsplit");
+                        self.run_data_color(&mut encoder, &self.cs_rgb_split, &cu, col, &dummy_s, &dummy_s, &dummy_s, &out, &dummy_rw_c, resolution);
+                        outputs.push((ch, out));
+                    }
+                }
+                TerrainNode::Weathering {
+                    grime_strength,
+                    moss_strength,
+                    dust_strength,
+                    streak_strength,
+                    slope_max_deg,
+                    grime_color,
+                    moss_color,
+                    dust_color,
+                } => {
+                    let col = input_fields[0].as_ref().unwrap_or(&dummy_c);
+                    let has_h = input_fields[1].is_some();
+                    let h = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let has_fl = input_fields[2].is_some();
+                    let fl = input_fields[2].as_ref().unwrap_or(&dummy_s);
+                    let has_m = input_fields[3].is_some();
+                    let m = input_fields[3].as_ref().unwrap_or(&dummy_s);
+                    uniform.u[3] = (if has_h { 1 } else { 0 })
+                        | (if has_fl { 2 } else { 0 })
+                        | (if has_m { 4 } else { 0 });
+                    uniform.p0 = [*grime_strength, *moss_strength, *dust_strength, *streak_strength];
+                    uniform.p1 = [*slope_max_deg, grime_color[0], grime_color[1], grime_color[2]];
+                    uniform.p2 = [moss_color[0], moss_color[1], moss_color[2], 0.0];
+                    uniform.stops_color[0] = [dust_color[0], dust_color[1], dust_color[2], 1.0];
+                    let out = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::RgbaU8Packed, "weathering");
+                    self.run_data_color(&mut encoder, &self.cs_weathering, &uniform, col, h, fl, m, &dummy_rw_s, &out, resolution);
+                    outputs.push((0, out));
+                }
                 TerrainNode::PortalOut { .. }
                 | TerrainNode::PortalIn { .. }
                 | TerrainNode::Reroute { .. }
@@ -5021,6 +5872,35 @@ impl GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn combine_mode_shader_id(mode: CombineMode) -> u32 {
+        match mode {
+            CombineMode::Add => 0,
+            CombineMode::Subtract => 1,
+            CombineMode::Multiply => 2,
+            CombineMode::Max => 3,
+            CombineMode::Min => 4,
+            CombineMode::Screen => 5,
+            CombineMode::Overlay => 6,
+            CombineMode::Blend => 7,
+            CombineMode::Divide => 8,
+            CombineMode::Average => 9,
+            CombineMode::SmoothMin => 10,
+            CombineMode::SmoothMax => 11,
+            CombineMode::Difference => 12,
+            CombineMode::HeightBlend => 13,
+            CombineMode::SignedAdd => 14,
+            CombineMode::SoftLight => 15,
+            CombineMode::HardLight => 16,
+            CombineMode::Exclusion => 17,
+            CombineMode::Dodge => 18,
+            CombineMode::Burn => 19,
+            CombineMode::LinearLight => 20,
+            CombineMode::PinLight => 21,
+            CombineMode::Hypotenuse => 22,
+            CombineMode::Power => 23,
+        }
+    }
+
     fn run_filter(
         &self,
         encoder: &mut wgpu::CommandEncoder,

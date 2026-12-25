@@ -1317,6 +1317,69 @@ fn draw_node_extras(
                 }
             });
         }
+        TerrainNode::SatMap {
+            preset,
+            range_min,
+            range_max,
+            bias,
+            reverse,
+            ..
+        } => {
+            ui.add_space(4.0);
+            let p = theme::palette_for_ui(ui);
+            let stops = preset.stops();
+            let bar_w = ui.available_width().max(80.0);
+            let (bar_rect, resp) =
+                ui.allocate_exact_size(egui::vec2(bar_w, 20.0), egui::Sense::hover());
+            let painter = ui.painter_at(bar_rect);
+            let n_steps = 64usize;
+            let lo = range_min.clamp(0.0, 0.99);
+            let hi = range_max.max(lo + 0.01).clamp(0.01, 1.0);
+            let b = bias.clamp(0.05, 0.95);
+            for i in 0..n_steps {
+                let u = i as f32 / (n_steps - 1) as f32;
+                let mut t = ((u - lo) / (hi - lo)).clamp(0.0, 1.0);
+                t = (t / ((((1.0 / b) - 2.0) * (1.0 - t)) + 1.0)).clamp(0.0, 1.0);
+                if *reverse {
+                    t = 1.0 - t;
+                }
+                let mut col = stops[0].color;
+                for w in stops.windows(2) {
+                    if t >= w[0].pos && t <= w[1].pos {
+                        let f = ((t - w[0].pos) / (w[1].pos - w[0].pos).max(1e-5)).clamp(0.0, 1.0);
+                        for ch in 0..4 {
+                            col[ch] = w[0].color[ch] + (w[1].color[ch] - w[0].color[ch]) * f;
+                        }
+                        break;
+                    }
+                    if t > w[1].pos {
+                        col = w[1].color;
+                    }
+                }
+                let x0 = bar_rect.left() + bar_rect.width() * (i as f32 / n_steps as f32);
+                let x1 = bar_rect.left() + bar_rect.width() * ((i + 1) as f32 / n_steps as f32) + 0.5;
+                let c32 = egui::Color32::from_rgb(
+                    (col[0].clamp(0.0, 1.0) * 255.0) as u8,
+                    (col[1].clamp(0.0, 1.0) * 255.0) as u8,
+                    (col[2].clamp(0.0, 1.0) * 255.0) as u8,
+                );
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(x0, bar_rect.top()),
+                        egui::pos2(x1, bar_rect.bottom()),
+                    ),
+                    0.0,
+                    c32,
+                );
+            }
+            painter.rect_stroke(
+                bar_rect,
+                egui::CornerRadius::same(4),
+                egui::Stroke::new(1.0, p.border_subtle),
+                egui::StrokeKind::Inside,
+            );
+            resp.on_hover_text(format!("{} satellite palette preview", preset.label()));
+        }
         TerrainNode::DebrisScatter { .. } | TerrainNode::AssetScatter { .. } => {
             if let Some(cnt) = scatter_count {
                 ui.label(egui::RichText::new(format!("Scatter Points: {cnt}")).monospace());

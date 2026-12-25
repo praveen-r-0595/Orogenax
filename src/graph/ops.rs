@@ -1,19 +1,88 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use eframe::egui::{pos2, Pos2, Rect, Vec2};
 use egui_snarl::ui::WireStyle;
 use egui_snarl::{InPinId, NodeId, OutPinId, Snarl};
+use serde::{Deserialize, Serialize};
 
 use super::node::{SocketType, TerrainNode};
-use super::{can_connect, topo_order};
+use super::{can_connect, topo_order, GraphDoc, NodeFlags};
+
+pub const CLIPBOARD_PREFIX: &str = "OROGENAX_CLIP_V1:";
 
 #[derive(Clone, Debug)]
 pub struct GraphClipboard {
     pub nodes: Vec<(usize, Pos2, TerrainNode)>,
     pub wires: Vec<(usize, usize, usize, usize)>,
+    pub flags: Vec<Option<NodeFlags>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ClipboardWirePayload {
+    nodes: Vec<(usize, [f32; 2], TerrainNode)>,
+    wires: Vec<(usize, usize, usize, usize)>,
+    #[serde(default)]
+    flags: Vec<Option<NodeFlags>>,
+}
+
+impl GraphClipboard {
+    pub fn centroid(&self) -> Option<Pos2> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut sx = 0.0f32;
+        let mut sy = 0.0f32;
+        for (_, pos, _) in &self.nodes {
+            sx += pos.x;
+            sy += pos.y;
+        }
+        let n = self.nodes.len() as f32;
+        Some(pos2(sx / n, sy / n))
+    }
+
+    pub fn to_clipboard_text(&self) -> Option<String> {
+        let payload = ClipboardWirePayload {
+            nodes: self
+                .nodes
+                .iter()
+                .map(|(idx, pos, node)| (*idx, [pos.x, pos.y], node.clone()))
+                .collect(),
+            wires: self.wires.clone(),
+            flags: self.flags.clone(),
+        };
+        let json = serde_json::to_string(&payload).ok()?;
+        Some(format!("{CLIPBOARD_PREFIX}{json}"))
+    }
+
+    pub fn from_clipboard_text(text: &str) -> Option<Self> {
+        let trimmed = text.trim();
+        let json = trimmed.strip_prefix(CLIPBOARD_PREFIX)?;
+        let payload: ClipboardWirePayload = serde_json::from_str(json).ok()?;
+        if payload.nodes.is_empty() {
+            return None;
+        }
+        Some(Self {
+            nodes: payload
+                .nodes
+                .into_iter()
+                .map(|(idx, p, node)| (idx, pos2(p[0], p[1]), node))
+                .collect(),
+            wires: payload.wires,
+            flags: payload.flags,
+        })
+    }
 }
 
 pub fn copy_nodes(snarl: &Snarl<TerrainNode>, selected: &HashSet<NodeId>) -> GraphClipboard {
+    copy_nodes_with_flags(snarl, selected, None, 0)
+}
+
+pub fn copy_nodes_with_flags(
+    snarl: &Snarl<TerrainNode>,
+    selected: &HashSet<NodeId>,
+    node_flags: Option<&BTreeMap<String, NodeFlags>>,
+    sheet: usize,
+) -> GraphClipboard {
     let mut ordered: Vec<NodeId> = selected
         .iter()
         .copied()
@@ -28,6 +97,7 @@ pub fn copy_nodes(snarl: &Snarl<TerrainNode>, selected: &HashSet<NodeId>) -> Gra
 
     let mut id_to_idx: HashMap<NodeId, usize> = HashMap::new();
     let mut nodes = Vec::with_capacity(ordered.len());
+    let mut flags = Vec::with_capacity(ordered.len());
     for (idx, id) in ordered.iter().enumerate() {
         if let Some(node) = snarl.get_node(*id) {
             let pos = snarl
@@ -36,6 +106,9 @@ pub fn copy_nodes(snarl: &Snarl<TerrainNode>, selected: &HashSet<NodeId>) -> Gra
                 .unwrap_or_else(|| pos2(200.0, 120.0));
             id_to_idx.insert(*id, idx);
             nodes.push((idx, pos, node.clone()));
+            let fl = node_flags
+                .and_then(|map| map.get(&GraphDoc::node_flag_key(sheet, *id)).cloned());
+            flags.push(fl);
         }
     }
 
@@ -48,7 +121,11 @@ pub fn copy_nodes(snarl: &Snarl<TerrainNode>, selected: &HashSet<NodeId>) -> Gra
         }
     }
 
-    GraphClipboard { nodes, wires }
+    GraphClipboard {
+        nodes,
+        wires,
+        flags,
+    }
 }
 
 pub fn paste_nodes(
@@ -56,13 +133,27 @@ pub fn paste_nodes(
     clip: &GraphClipboard,
     offset: Vec2,
 ) -> Vec<NodeId> {
+    paste_nodes_with_flags(snarl, clip, offset, None, 0)
+}
+
+pub fn paste_nodes_with_flags(
+    snarl: &mut Snarl<TerrainNode>,
+    clip: &GraphClipboard,
+    offset: Vec2,
+    node_flags: Option<&mut BTreeMap<String, NodeFlags>>,
+    sheet: usize,
+) -> Vec<NodeId> {
     let mut idx_to_new: HashMap<usize, NodeId> = HashMap::new();
     let mut new_ids = Vec::with_capacity(clip.nodes.len());
 
-    for (idx, pos, node) in &clip.nodes {
+    let mut flags_map = node_flags;
+    for (i, (idx, pos, node)) in clip.nodes.iter().enumerate() {
         let new_id = snarl.insert_node(*pos + offset, node.clone());
         idx_to_new.insert(*idx, new_id);
         new_ids.push(new_id);
+        if let (Some(map), Some(Some(fl))) = (flags_map.as_deref_mut(), clip.flags.get(i)) {
+            map.insert(GraphDoc::node_flag_key(sheet, new_id), fl.clone());
+        }
     }
 
     for &(from_i, from_pin, to_i, to_pin) in &clip.wires {

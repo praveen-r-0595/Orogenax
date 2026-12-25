@@ -179,6 +179,10 @@ pub struct SnarlCanvasState {
     pub pending_fit_all: bool,
     pub pending_optimize_arrange: bool,
     pub pending_dive_group: Option<NodeId>,
+    pub pending_copy: bool,
+    pub pending_cut: bool,
+    pub pending_paste_pos: Option<Pos2>,
+    pub pending_duplicate: bool,
 }
 
 impl Default for SnarlCanvasState {
@@ -216,6 +220,10 @@ impl Default for SnarlCanvasState {
             pending_fit_all: false,
             pending_optimize_arrange: false,
             pending_dive_group: None,
+            pending_copy: false,
+            pending_cut: false,
+            pending_paste_pos: None,
+            pending_duplicate: false,
         }
     }
 }
@@ -770,6 +778,27 @@ pub fn show_snarl_with_marquee(
         ui.ctx().data_mut(|d| d.remove::<NodeId>(ctx_dive_id));
         canvas.pending_dive_group = Some(gid);
         ui.ctx().request_repaint();
+    }
+
+    let ctx_copy_id = egui::Id::unique("orogenax-ctx-copy");
+    if ui.ctx().data(|d| d.get_temp::<bool>(ctx_copy_id).unwrap_or(false)) {
+        ui.ctx().data_mut(|d| d.remove::<bool>(ctx_copy_id));
+        canvas.pending_copy = true;
+    }
+    let ctx_cut_id = egui::Id::unique("orogenax-ctx-cut");
+    if ui.ctx().data(|d| d.get_temp::<bool>(ctx_cut_id).unwrap_or(false)) {
+        ui.ctx().data_mut(|d| d.remove::<bool>(ctx_cut_id));
+        canvas.pending_cut = true;
+    }
+    let ctx_paste_id = egui::Id::unique("orogenax-ctx-paste-pos");
+    if let Some(pp) = ui.ctx().data(|d| d.get_temp::<Pos2>(ctx_paste_id)) {
+        ui.ctx().data_mut(|d| d.remove::<Pos2>(ctx_paste_id));
+        canvas.pending_paste_pos = Some(pp);
+    }
+    let ctx_dup_id = egui::Id::unique("orogenax-ctx-duplicate");
+    if ui.ctx().data(|d| d.get_temp::<bool>(ctx_dup_id).unwrap_or(false)) {
+        ui.ctx().data_mut(|d| d.remove::<bool>(ctx_dup_id));
+        canvas.pending_duplicate = true;
     }
 
     // Active multi-node group drag, 16px grid snap & magnetic smart alignment guides
@@ -1936,47 +1965,29 @@ impl<'a, 'ov> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a, 'ov> {
         icons::ensure_icon_fonts(ui.ctx());
         ui.label(egui::RichText::new("Add Node").strong());
         ui.separator();
-        for &cat in NodeCategory::ALL {
-            let count = TerrainNode::catalog()
-                .iter()
-                .filter(|e| e.category == cat)
-                .count();
-            let job = icons::icon_label_job(
-                icons::category_icon(cat),
-                13.0,
-                cat.header_color(),
-                &format!("{}  ({count})", cat.label()),
-                12.5,
-                self.palette.text_primary,
-            );
-            ui.menu_button(
-                job,
-                |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(400.0)
-                        .id_salt(("graph-menu-cat", cat.label()))
-                        .show(ui, |ui| {
-                            for entry in TerrainNode::catalog()
-                                .iter()
-                                .filter(|e| e.category == cat)
-                            {
-                                let label = format!("{}  [{}]", entry.name, entry.shortcode);
-                                if ui.button(label).on_hover_text(entry.description).clicked() {
-                                    let insert_pos = self
-                                        .context_menu_screen_pos
-                                        .map(|sp| self.to_global.inverse() * sp)
-                                        .unwrap_or(pos);
-                                    let id = snarl.insert_node(insert_pos, (entry.make)());
-                                    self.select_node(id, false);
-                                    *self.graph_changed = true;
-                                    ui.close();
-                                }
-                            }
-                        });
-                },
-            );
+        let all_entries: Vec<_> = TerrainNode::catalog().iter().copied().collect();
+        if let Some(make_fn) =
+            show_categorized_catalog_menu(ui, &all_entries, &self.palette, "graph-menu")
+        {
+            let insert_pos = self
+                .context_menu_screen_pos
+                .map(|sp| self.to_global.inverse() * sp)
+                .unwrap_or(pos);
+            let id = snarl.insert_node(insert_pos, make_fn());
+            self.select_node(id, false);
+            *self.graph_changed = true;
+            ui.close();
         }
         ui.separator();
+        if ui.button("Paste  (Ctrl+V)").clicked() {
+            let paste_pos = self
+                .context_menu_screen_pos
+                .map(|sp| self.to_global.inverse() * sp)
+                .unwrap_or(pos);
+            let id = egui::Id::unique("orogenax-ctx-paste-pos");
+            ui.ctx().data_mut(|d| d.insert_temp(id, paste_pos));
+            ui.close();
+        }
         if ui.button("Fit All Nodes  [Home]").clicked() {
             let id = egui::Id::unique("orogenax-ctx-fit-all");
             ui.ctx().data_mut(|d| d.insert_temp(id, true));
@@ -2079,38 +2090,9 @@ impl<'a, 'ov> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a, 'ov> {
         let mut chosen: Option<fn() -> TerrainNode> = None;
 
         if q.is_empty() {
-            for &cat in NodeCategory::ALL {
-                let entries: Vec<_> = compatible_entries
-                    .iter()
-                    .copied()
-                    .filter(|e| e.category == cat)
-                    .collect();
-                if entries.is_empty() {
-                    continue;
-                }
-                let job = icons::icon_label_job(
-                    icons::category_icon(cat),
-                    13.0,
-                    cat.header_color(),
-                    &format!("{}  ({})", cat.label(), entries.len()),
-                    12.5,
-                    self.palette.text_primary,
-                );
-                ui.menu_button(job, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(400.0)
-                        .id_salt(("dropped-wire-cat", cat.label()))
-                        .show(ui, |ui| {
-                            for entry in entries {
-                                let label = format!("{}  [{}]", entry.name, entry.shortcode);
-                                if ui.button(label).on_hover_text(entry.description).clicked() {
-                                    chosen = Some(entry.make);
-                                    ui.close();
-                                }
-                            }
-                        });
-                });
-            }
+            let compat_copied: Vec<_> = compatible_entries.iter().copied().copied().collect();
+            chosen =
+                show_categorized_catalog_menu(ui, &compat_copied, &self.palette, "dropped-wire");
         } else {
             let mut clear_filter = false;
             ui.horizontal(|ui| {
@@ -2423,6 +2405,33 @@ impl<'a, 'ov> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a, 'ov> {
             }
             ui.close();
         }
+        if !is_reroute && !matches!(snarl.get_node(node), Some(TerrainNode::Output)) {
+            if ui.button("Copy  (Ctrl+C)").clicked() {
+                if !self.selected_set.contains(&node) {
+                    self.select_node(node, false);
+                }
+                let id = egui::Id::unique("orogenax-ctx-copy");
+                ui.ctx().data_mut(|d| d.insert_temp(id, true));
+                ui.close();
+            }
+            if ui.button("Cut  (Ctrl+X)").clicked() {
+                if !self.selected_set.contains(&node) {
+                    self.select_node(node, false);
+                }
+                let id = egui::Id::unique("orogenax-ctx-cut");
+                ui.ctx().data_mut(|d| d.insert_temp(id, true));
+                ui.close();
+            }
+            if ui.button("Duplicate  (Ctrl+D)").clicked() {
+                if !self.selected_set.contains(&node) {
+                    self.select_node(node, false);
+                }
+                let id = egui::Id::unique("orogenax-ctx-duplicate");
+                ui.ctx().data_mut(|d| d.insert_temp(id, true));
+                ui.close();
+            }
+            ui.separator();
+        }
         let del_label = if is_reroute {
             "Delete Point & Cut Wire"
         } else {
@@ -2443,4 +2452,76 @@ impl<'a, 'ov> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a, 'ov> {
             ui.close();
         }
     }
+}
+
+fn show_categorized_catalog_menu(
+    ui: &mut Ui,
+    entries: &[super::node::NodeCatalogEntry],
+    palette: &StudioPalette,
+    id_prefix: &'static str,
+) -> Option<fn() -> TerrainNode> {
+    let mut chosen: Option<fn() -> TerrainNode> = None;
+    for &cat in NodeCategory::ALL {
+        let cat_entries: Vec<_> = entries.iter().filter(|e| e.category == cat).collect();
+        if cat_entries.is_empty() {
+            continue;
+        }
+        let job = icons::icon_label_job(
+            icons::category_icon(cat),
+            13.0,
+            cat.header_color(),
+            &format!("{}  ({})", cat.label(), cat_entries.len()),
+            12.5,
+            palette.text_primary,
+        );
+        ui.menu_button(job, |ui| {
+            let mut subgroups: Vec<&str> = Vec::new();
+            for e in &cat_entries {
+                if !e.subgroup.is_empty() && !subgroups.contains(&e.subgroup) {
+                    subgroups.push(e.subgroup);
+                }
+            }
+            if subgroups.len() > 1 {
+                for sub in subgroups {
+                    let sub_entries: Vec<_> =
+                        cat_entries.iter().copied().filter(|e| e.subgroup == sub).collect();
+                    ui.menu_button(format!("{sub}  ({})", sub_entries.len()), |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(380.0)
+                            .id_salt((id_prefix, cat.label(), sub))
+                            .show(ui, |ui| {
+                                for entry in sub_entries {
+                                    let label = format!("{}  [{}]", entry.name, entry.shortcode);
+                                    if ui.button(label).on_hover_text(entry.description).clicked() {
+                                        chosen = Some(entry.make);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                    });
+                }
+                for entry in cat_entries.iter().copied().filter(|e| e.subgroup.is_empty()) {
+                    let label = format!("{}  [{}]", entry.name, entry.shortcode);
+                    if ui.button(label).on_hover_text(entry.description).clicked() {
+                        chosen = Some(entry.make);
+                        ui.close();
+                    }
+                }
+            } else {
+                egui::ScrollArea::vertical()
+                    .max_height(400.0)
+                    .id_salt((id_prefix, cat.label()))
+                    .show(ui, |ui| {
+                        for entry in cat_entries {
+                            let label = format!("{}  [{}]", entry.name, entry.shortcode);
+                            if ui.button(label).on_hover_text(entry.description).clicked() {
+                                chosen = Some(entry.make);
+                                ui.close();
+                            }
+                        }
+                    });
+            }
+        });
+    }
+    chosen
 }

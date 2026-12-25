@@ -20,9 +20,9 @@ use crate::export::export_game_pack;
 use crate::graph::diagnostics::{validate_graph, DiagnosticSeverity, NodeDiagnostic};
 use crate::graph::node::{BrushKind, SplineKind, TerrainNode};
 use crate::graph::ops::{
-    align_nodes, copy_nodes, dissolve_reroute_node, distribute_nodes, nudge_nodes,
-    optimize_and_arrange_snarl, paste_nodes, snap_nodes_to_grid, AlignAxis, DistributeAxis,
-    GraphClipboard,
+    align_nodes, copy_nodes_with_flags, dissolve_reroute_node, distribute_nodes, nudge_nodes,
+    optimize_and_arrange_snarl, paste_nodes_with_flags, snap_nodes_to_grid, AlignAxis,
+    DistributeAxis, GraphClipboard,
 };
 use crate::graph::presets::{build_preset, PresetKind};
 use crate::graph::viewer::{show_snarl_with_marquee, GraphOverlayData, SnarlCanvasState};
@@ -420,6 +420,7 @@ pub struct MatGenApp {
     diagnostics: Vec<NodeDiagnostic>,
     cache_bytes: u64,
     clipboard: Option<GraphClipboard>,
+    paste_count: u32,
     dummy_scalar: GpuField,
     dummy_color: GpuField,
     viewport_heights: Vec<f32>,
@@ -530,6 +531,7 @@ impl MatGenApp {
             diagnostics: Vec::new(),
             cache_bytes: 0,
             clipboard: None,
+            paste_count: 0,
             dummy_scalar,
             dummy_color,
             viewport_heights: Vec::new(),
@@ -1297,6 +1299,170 @@ impl MatGenApp {
         }
     }
 
+    fn copy_selected_nodes(&mut self, ctx: &egui::Context) {
+        let sel: HashSet<NodeId> = if !self.selected_set.is_empty() {
+            self.selected_set.clone()
+        } else {
+            self.doc.selected.into_iter().collect()
+        };
+        let flags_opt = if self.macro_stack.is_empty() {
+            Some(&self.doc.node_flags)
+        } else {
+            None
+        };
+        let clip = copy_nodes_with_flags(
+            self.doc.active_snarl(),
+            &sel,
+            flags_opt,
+            self.doc.active_sheet,
+        );
+        if !clip.nodes.is_empty() {
+            if let Some(text) = clip.to_clipboard_text() {
+                ctx.copy_text(text);
+            }
+            self.status_msg = Some(format!("Copied {} node(s)", clip.nodes.len()));
+            self.clipboard = Some(clip);
+            self.paste_count = 0;
+        }
+    }
+
+    fn cut_selected_nodes(&mut self, ctx: &egui::Context) {
+        self.copy_selected_nodes(ctx);
+        let sel: HashSet<NodeId> = if !self.selected_set.is_empty() {
+            self.selected_set.clone()
+        } else {
+            self.doc.selected.into_iter().collect()
+        };
+        let removable: Vec<NodeId> = sel
+            .into_iter()
+            .filter(|&id| {
+                self.doc
+                    .active_snarl()
+                    .get_node(id)
+                    .map(|n| !matches!(n, TerrainNode::Output))
+                    .unwrap_or(false)
+            })
+            .collect();
+        if !removable.is_empty() {
+            let before = self.doc.clone();
+            for id in &removable {
+                self.doc.active_snarl_mut().remove_node(*id);
+                self.selected_set.remove(id);
+                if self.doc.selected == Some(*id) {
+                    self.doc.selected = None;
+                }
+            }
+            self.sync_macro_stack_to_parent();
+            self.history.push_discrete(before);
+            self.dirty_eval = true;
+            self.status_msg = Some(format!("Cut {} node(s)", removable.len()));
+        }
+    }
+
+    fn paste_clipboard_nodes(
+        &mut self,
+        at_graph_pos: Option<egui::Pos2>,
+        external_text: Option<&str>,
+    ) {
+        let parsed = external_text.and_then(GraphClipboard::from_clipboard_text);
+        let clip_opt = parsed.or_else(|| self.clipboard.clone());
+        let Some(clip) = clip_opt else {
+            return;
+        };
+        if clip.nodes.is_empty() {
+            return;
+        }
+        let offset = if let Some(target) = at_graph_pos {
+            if let Some(c) = clip.centroid() {
+                target - c
+            } else {
+                egui::vec2(48.0, 48.0)
+            }
+        } else {
+            self.paste_count = self.paste_count.saturating_add(1);
+            let d = 48.0 * self.paste_count as f32;
+            egui::vec2(d, d)
+        };
+        let before = self.doc.clone();
+        let sheet = self.doc.active_sheet;
+        let is_top_level = self.macro_stack.is_empty();
+        let new_ids = if is_top_level {
+            let mut flags_copy = std::mem::take(&mut self.doc.node_flags);
+            let ids = paste_nodes_with_flags(
+                self.doc.active_snarl_mut(),
+                &clip,
+                offset,
+                Some(&mut flags_copy),
+                sheet,
+            );
+            self.doc.node_flags = flags_copy;
+            ids
+        } else {
+            paste_nodes_with_flags(self.doc.active_snarl_mut(), &clip, offset, None, sheet)
+        };
+        if !new_ids.is_empty() {
+            self.clipboard = Some(clip);
+            self.sync_macro_stack_to_parent();
+            self.history.push_discrete(before);
+            self.selected_set = new_ids.iter().copied().collect();
+            self.doc.selected = new_ids.first().copied();
+            self.dirty_eval = true;
+            self.status_msg = Some(format!("Pasted {} node(s)", new_ids.len()));
+        }
+    }
+
+    fn duplicate_selected_nodes(&mut self) {
+        let sel: HashSet<NodeId> = if !self.selected_set.is_empty() {
+            self.selected_set.clone()
+        } else {
+            self.doc.selected.into_iter().collect()
+        };
+        let flags_opt = if self.macro_stack.is_empty() {
+            Some(&self.doc.node_flags)
+        } else {
+            None
+        };
+        let clip = copy_nodes_with_flags(
+            self.doc.active_snarl(),
+            &sel,
+            flags_opt,
+            self.doc.active_sheet,
+        );
+        if !clip.nodes.is_empty() {
+            let before = self.doc.clone();
+            let sheet = self.doc.active_sheet;
+            let is_top_level = self.macro_stack.is_empty();
+            let new_ids = if is_top_level {
+                let mut flags_copy = std::mem::take(&mut self.doc.node_flags);
+                let ids = paste_nodes_with_flags(
+                    self.doc.active_snarl_mut(),
+                    &clip,
+                    egui::vec2(48.0, 48.0),
+                    Some(&mut flags_copy),
+                    sheet,
+                );
+                self.doc.node_flags = flags_copy;
+                ids
+            } else {
+                paste_nodes_with_flags(
+                    self.doc.active_snarl_mut(),
+                    &clip,
+                    egui::vec2(48.0, 48.0),
+                    None,
+                    sheet,
+                )
+            };
+            if !new_ids.is_empty() {
+                self.sync_macro_stack_to_parent();
+                self.history.push_discrete(before);
+                self.selected_set = new_ids.iter().copied().collect();
+                self.doc.selected = new_ids.first().copied();
+                self.dirty_eval = true;
+                self.status_msg = Some(format!("Duplicated {} node(s)", new_ids.len()));
+            }
+        }
+    }
+
     fn delete_selected_nodes(&mut self) {
         let targets: Vec<NodeId> = if !self.selected_set.is_empty() {
             self.selected_set.iter().copied().collect()
@@ -1346,6 +1512,10 @@ impl MatGenApp {
                 ChromeAction::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 ChromeAction::Undo => self.perform_undo(),
                 ChromeAction::Redo => self.perform_redo(),
+                ChromeAction::CopySelected => self.copy_selected_nodes(ctx),
+                ChromeAction::CutSelected => self.cut_selected_nodes(ctx),
+                ChromeAction::PasteNodes => self.paste_clipboard_nodes(None, None),
+                ChromeAction::DuplicateSelected => self.duplicate_selected_nodes(),
                 ChromeAction::GroupSelected => self.group_selected_nodes(),
                 ChromeAction::DeleteSelected => self.delete_selected_nodes(),
                 ChromeAction::QuickAddNode => {
@@ -1487,7 +1657,9 @@ impl MatGenApp {
         let mut do_save = false;
         let mut do_open = false;
         let mut do_copy = false;
+        let mut do_cut = false;
         let mut do_paste = false;
+        let mut pasted_text: Option<String> = None;
         let mut do_duplicate = false;
         let mut do_select_all = false;
         let mut do_escape = false;
@@ -1508,6 +1680,17 @@ impl MatGenApp {
             crate::ui::inspector::is_enum_dropdown_hovered(ctx) || egui::Popup::is_any_open(ctx);
 
         ctx.input(|i| {
+            for ev in &i.events {
+                match ev {
+                    egui::Event::Copy => do_copy = true,
+                    egui::Event::Cut => do_cut = true,
+                    egui::Event::Paste(text) => {
+                        do_paste = true;
+                        pasted_text = Some(text.clone());
+                    }
+                    _ => {}
+                }
+            }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::Z) {
                 if i.modifiers.shift {
                     do_redo = true;
@@ -1518,11 +1701,13 @@ impl MatGenApp {
                 do_redo = true;
             } else if i.modifiers.ctrl && i.key_pressed(egui::Key::G) {
                 do_group = true;
-            } else if i.modifiers.ctrl && i.key_pressed(egui::Key::C) {
+            } else if i.modifiers.command && i.key_pressed(egui::Key::C) {
                 do_copy = true;
-            } else if i.modifiers.ctrl && i.key_pressed(egui::Key::V) {
+            } else if i.modifiers.command && i.key_pressed(egui::Key::X) {
+                do_cut = true;
+            } else if i.modifiers.command && i.key_pressed(egui::Key::V) {
                 do_paste = true;
-            } else if i.modifiers.ctrl && i.key_pressed(egui::Key::D) {
+            } else if i.modifiers.command && i.key_pressed(egui::Key::D) {
                 do_duplicate = true;
             } else if i.modifiers.ctrl && i.key_pressed(egui::Key::K) {
                 self.command_palette_open = !self.command_palette_open;
@@ -1690,45 +1875,16 @@ impl MatGenApp {
             self.delete_selected_nodes();
         }
         if do_copy {
-            let sel: HashSet<NodeId> = if !self.selected_set.is_empty() {
-                self.selected_set.clone()
-            } else {
-                self.doc.selected.into_iter().collect()
-            };
-            let clip = copy_nodes(self.doc.active_snarl(), &sel);
-            if !clip.nodes.is_empty() {
-                self.status_msg = Some(format!("Copied {} node(s)", clip.nodes.len()));
-                self.clipboard = Some(clip);
-            }
+            self.copy_selected_nodes(ctx);
+        }
+        if do_cut {
+            self.cut_selected_nodes(ctx);
         }
         if do_paste {
-            if let Some(clip) = self.clipboard.clone() {
-                let before = self.doc.clone();
-                let new_ids = paste_nodes(self.doc.active_snarl_mut(), &clip, egui::vec2(48.0, 48.0));
-                if !new_ids.is_empty() {
-                    self.history.push_discrete(before);
-                    self.selected_set = new_ids.iter().copied().collect();
-                    self.doc.selected = new_ids.first().copied();
-                    self.dirty_eval = true;
-                    self.status_msg = Some(format!("Pasted {} node(s)", new_ids.len()));
-                }
-            }
+            self.paste_clipboard_nodes(None, pasted_text.as_deref());
         }
         if do_duplicate {
-            let sel: HashSet<NodeId> = if !self.selected_set.is_empty() {
-                self.selected_set.clone()
-            } else {
-                self.doc.selected.into_iter().collect()
-            };
-            let clip = copy_nodes(self.doc.active_snarl(), &sel);
-            if !clip.nodes.is_empty() {
-                let before = self.doc.clone();
-                let new_ids = paste_nodes(self.doc.active_snarl_mut(), &clip, egui::vec2(48.0, 48.0));
-                self.history.push_discrete(before);
-                self.selected_set = new_ids.iter().copied().collect();
-                self.doc.selected = new_ids.first().copied();
-                self.dirty_eval = true;
-            }
+            self.duplicate_selected_nodes();
         }
         if do_select_all {
             let ids: Vec<NodeId> = self
@@ -4049,6 +4205,10 @@ impl MatGenApp {
         self.doc.backdrops = backdrops;
         self.doc.compare_node = compare_node;
         let dive_req = self.canvas.pending_dive_group.take();
+        let req_copy = std::mem::take(&mut self.canvas.pending_copy);
+        let req_cut = std::mem::take(&mut self.canvas.pending_cut);
+        let req_paste_pos = self.canvas.pending_paste_pos.take();
+        let req_dup = std::mem::take(&mut self.canvas.pending_duplicate);
 
         let is_dragging = self.canvas.is_dragging_nodes();
         if !was_dragging && is_dragging {
@@ -4082,6 +4242,18 @@ impl MatGenApp {
         }
         if let Some(gid) = expand_req {
             self.handle_group_action(InspectorAction::ExpandGroup(gid), ui.ctx());
+        }
+        if req_copy {
+            self.copy_selected_nodes(ui.ctx());
+        }
+        if req_cut {
+            self.cut_selected_nodes(ui.ctx());
+        }
+        if let Some(pos) = req_paste_pos {
+            self.paste_clipboard_nodes(Some(pos), None);
+        }
+        if req_dup {
+            self.duplicate_selected_nodes();
         }
         if let Some(gid) = save_macro_req {
             self.handle_group_action(InspectorAction::SaveMacro(gid), ui.ctx());
@@ -4145,6 +4317,7 @@ impl eframe::App for MatGenApp {
             active_preset: self.active_preset,
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
+            can_paste: self.clipboard.is_some(),
             can_group: self.can_group_selection(),
             node_count,
             wire_count,

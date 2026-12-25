@@ -17,6 +17,10 @@ pub enum ChromeAction {
     Exit,
     Undo,
     Redo,
+    CopySelected,
+    CutSelected,
+    PasteNodes,
+    DuplicateSelected,
     GroupSelected,
     DeleteSelected,
     QuickAddNode,
@@ -48,6 +52,7 @@ pub struct ChromeState<'a> {
     pub active_preset: Option<PresetKind>,
     pub can_undo: bool,
     pub can_redo: bool,
+    pub can_paste: bool,
     pub can_group: bool,
     pub node_count: usize,
     pub wire_count: usize,
@@ -344,6 +349,44 @@ pub fn show_menu_bar(
                         .clicked()
                     {
                         actions.push(ChromeAction::Redo);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            state.selected_count > 0,
+                            egui::Button::new("Copy  (Ctrl+C)"),
+                        )
+                        .clicked()
+                    {
+                        actions.push(ChromeAction::CopySelected);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            state.selected_count > 0,
+                            egui::Button::new("Cut  (Ctrl+X)"),
+                        )
+                        .clicked()
+                    {
+                        actions.push(ChromeAction::CutSelected);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(state.can_paste, egui::Button::new("Paste  (Ctrl+V)"))
+                        .clicked()
+                    {
+                        actions.push(ChromeAction::PasteNodes);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            state.selected_count > 0,
+                            egui::Button::new("Duplicate  (Ctrl+D)"),
+                        )
+                        .clicked()
+                    {
+                        actions.push(ChromeAction::DuplicateSelected);
                         ui.close();
                     }
                     ui.separator();

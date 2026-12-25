@@ -185,7 +185,46 @@ pub fn show_node_library(
             || entry.name.to_lowercase().contains(&q)
             || entry.shortcode.eq_ignore_ascii_case(&q)
             || entry.category.label().to_lowercase().contains(&q)
+            || entry.subgroup.to_lowercase().contains(&q)
     };
+
+    let draw_grouped_entries =
+        |ui: &mut egui::Ui, p: &theme::StudioPalette, group: &[&NodeCatalogEntry]| -> Option<NodeCatalogEntry> {
+            let mut hit = None;
+            let mut subgroups: Vec<&str> = Vec::new();
+            for e in group {
+                if !e.subgroup.is_empty() && !subgroups.contains(&e.subgroup) {
+                    subgroups.push(e.subgroup);
+                }
+            }
+            if q.is_empty() && subgroups.len() > 1 {
+                for sub in subgroups {
+                    ui.add_space(3.0);
+                    ui.label(
+                        egui::RichText::new(sub.to_ascii_uppercase())
+                            .font(icons::semibold_font_id(9.2))
+                            .color(p.text_muted.gamma_multiply(0.75)),
+                    );
+                    for entry in group.iter().filter(|e| e.subgroup == sub) {
+                        if draw_catalog_entry_row(ui, p, entry) {
+                            hit = Some(**entry);
+                        }
+                    }
+                }
+                for entry in group.iter().filter(|e| e.subgroup.is_empty()) {
+                    if draw_catalog_entry_row(ui, p, entry) {
+                        hit = Some(**entry);
+                    }
+                }
+            } else {
+                for entry in group {
+                    if draw_catalog_entry_row(ui, p, entry) {
+                        hit = Some(**entry);
+                    }
+                }
+            }
+            hit
+        };
 
     egui::ScrollArea::vertical()
         .id_salt("node-library-scroll")
@@ -195,11 +234,11 @@ pub fn show_node_library(
             let mut total_shown = 0usize;
 
             if let Some(filter_cat) = state.category_filter {
-                for entry in catalog.iter().filter(|e| matches_entry(e)) {
-                    total_shown += 1;
-                    if draw_catalog_entry_row(ui, &p, entry) {
-                        clicked = Some(*entry);
-                    }
+                let group: Vec<&NodeCatalogEntry> =
+                    catalog.iter().filter(|e| matches_entry(e)).collect();
+                total_shown = group.len();
+                if let Some(entry) = draw_grouped_entries(ui, &p, &group) {
+                    clicked = Some(entry);
                 }
                 if total_shown == 0 {
                     ui.label(
@@ -270,10 +309,8 @@ pub fn show_node_library(
                     }
 
                     if !is_collapsed {
-                        for entry in group {
-                            if draw_catalog_entry_row(ui, &p, entry) {
-                                clicked = Some(*entry);
-                            }
+                        if let Some(entry) = draw_grouped_entries(ui, &p, &group) {
+                            clicked = Some(entry);
                         }
                         ui.add_space(4.0);
                     }

@@ -916,6 +916,7 @@ fn test_dark_light_themes_and_studio_chrome_headless() {
                     active_preset: Some(PresetKind::AlpinePeaks),
                     can_undo: false,
                     can_redo: false,
+                    can_paste: false,
                     can_group: false,
                     node_count: 10,
                     wire_count: 9,
@@ -1033,6 +1034,7 @@ fn test_view05_layout_presets_and_vram_hud() {
             active_preset: Some(PresetKind::AlpinePeaks),
             can_undo: false,
             can_redo: false,
+            can_paste: false,
             can_group: false,
             node_count: 10,
             wire_count: 9,
@@ -1938,6 +1940,7 @@ fn test_multi_window_detach_and_redock_state_and_embedded_viewport_headless() {
             active_preset: Some(PresetKind::AlpinePeaks),
             can_undo: false,
             can_redo: false,
+            can_paste: false,
             can_group: false,
             node_count: 10,
             wire_count: 9,
@@ -2165,6 +2168,7 @@ fn test_status_bar_progress_bar_determinate_indeterminate_and_cancel_headless() 
                     active_preset: Some(PresetKind::ErodedCanyon),
                     can_undo: false,
                     can_redo: false,
+                    can_paste: false,
                     can_group: false,
                     node_count: 8,
                     wire_count: 9,
@@ -2200,6 +2204,7 @@ fn test_status_bar_progress_bar_determinate_indeterminate_and_cancel_headless() 
             active_preset: Some(PresetKind::ErodedCanyon),
             can_undo: false,
             can_redo: false,
+            can_paste: false,
             can_group: false,
             node_count: 8,
             wire_count: 9,
@@ -2259,6 +2264,7 @@ fn test_status_bar_progress_bar_determinate_indeterminate_and_cancel_headless() 
             active_preset: Some(PresetKind::ErodedCanyon),
             can_undo: false,
             can_redo: false,
+            can_paste: false,
             can_group: false,
             node_count: 8,
             wire_count: 9,
@@ -2439,6 +2445,7 @@ fn test_app_svg_icon_rasterizes_and_renders_in_titlebar() {
             active_preset: Some(PresetKind::AlpinePeaks),
             can_undo: false,
             can_redo: false,
+            can_paste: false,
             can_group: false,
             node_count: 5,
             wire_count: 4,
@@ -2730,5 +2737,51 @@ fn test_inspector_enum_hover_arrow_cycles_mode() {
         !is_enum_dropdown_hovered(&ctx),
         "Moving away from Mode dropdown must clear hover state"
     );
+}
+
+#[test]
+fn test_clipboard_text_roundtrip_and_centroid() {
+    use orogenax::graph::ops::{copy_nodes_with_flags, paste_nodes_with_flags, GraphClipboard};
+    use orogenax::graph::{GraphDoc, NodeFlags};
+
+    let mut doc = GraphDoc::default();
+    let p = doc.snarl.insert_node(pos2(100.0, 200.0), TerrainNode::default_perlin());
+    let b = doc.snarl.insert_node(pos2(300.0, 400.0), TerrainNode::default_blur());
+    doc.snarl.connect(OutPinId { node: p, output: 0 }, InPinId { node: b, input: 0 });
+    doc.node_flags.insert(
+        GraphDoc::node_flag_key(0, b),
+        NodeFlags {
+            bypassed: true,
+            ..Default::default()
+        },
+    );
+
+    let sel: HashSet<NodeId> = [p, b].into_iter().collect();
+    let clip = copy_nodes_with_flags(&doc.snarl, &sel, Some(&doc.node_flags), 0);
+    assert_eq!(clip.nodes.len(), 2);
+    assert_eq!(clip.wires.len(), 1);
+    let c = clip.centroid().expect("centroid");
+    assert!((c.x - 200.0).abs() < 1e-3 && (c.y - 300.0).abs() < 1e-3);
+
+    let text = clip.to_clipboard_text().expect("serialize clipboard");
+    assert!(text.starts_with(orogenax::graph::ops::CLIPBOARD_PREFIX));
+    let parsed = GraphClipboard::from_clipboard_text(&text).expect("deserialize clipboard");
+    assert_eq!(parsed.nodes.len(), 2);
+    assert_eq!(parsed.wires.len(), 1);
+
+    let mut doc2 = GraphDoc::default();
+    let initial_wires = doc2.snarl.wires().count();
+    let pasted = paste_nodes_with_flags(
+        &mut doc2.snarl,
+        &parsed,
+        Vec2::new(50.0, -50.0),
+        Some(&mut doc2.node_flags),
+        0,
+    );
+    assert_eq!(pasted.len(), 2);
+    assert_eq!(doc2.snarl.wires().count(), initial_wires + 1);
+    let bypassed_count = doc2.node_flags.values().filter(|f| f.bypassed).count();
+    assert_eq!(bypassed_count, 1, "NodeFlags.bypassed should survive clipboard round-trip");
+    assert!(GraphClipboard::from_clipboard_text("not a graph clipboard").is_none());
 }
 

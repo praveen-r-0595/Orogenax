@@ -146,6 +146,10 @@ pub fn estimate_graph_bake_budget(doc: &GraphDoc, settings: &ExportSettings) -> 
                     | TerrainNode::ColorErosion { .. }
                     | TerrainNode::RiversLakes { .. }
                     | TerrainNode::AmbientOcclusion { .. }
+                    | TerrainNode::FlowMap { .. }
+                    | TerrainNode::Sunlight { .. }
+                    | TerrainNode::Crumble { .. }
+                    | TerrainNode::Alluvium { .. }
             ) {
                 heavy_sims += 1;
             }

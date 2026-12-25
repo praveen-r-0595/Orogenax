@@ -373,6 +373,7 @@ fn cs_transform(@builtin(global_invocation_id) gid: vec3<u32>) {
     let flip_x = (flags & 2u) != 0u;
     let flip_y = (flags & 4u) != 0u;
     let filter_mode = (flags >> 3u) & 3u;
+    let clamp_edges = (flags & 32u) != 0u;
 
     if (flip_x) { uv.x = 1.0 - uv.x; }
     if (flip_y) { uv.y = 1.0 - uv.y; }
@@ -385,6 +386,9 @@ fn cs_transform(@builtin(global_invocation_id) gid: vec3<u32>) {
     var suv = rot + vec2<f32>(0.5, 0.5) - offset;
     if (tile) {
         suv = fract(suv);
+    } else if (!clamp_edges && (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0)) {
+        out_field[gid.y * res + gid.x] = 0.0;
+        return;
     }
     out_field[gid.y * res + gid.x] = sample_filtered(suv, res, filter_mode);
 }

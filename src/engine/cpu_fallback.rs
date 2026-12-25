@@ -5,8 +5,8 @@ use crate::engine::droplet_erosion::{simulate_droplet_erosion, DropletParams};
 use crate::engine::gameplay::{evaluate_poi_zone, evaluate_spline_node};
 use crate::engine::hydrology::solve_hydrology;
 use crate::graph::node::{
-    CombineMode, CurvatureMode, DistanceMetric, FalloffShape, FractalMode, GeoPrimitiveKind,
-    GradientKind, NoiseBasis, TerrainNode, VoronoiMode,
+    CombineMode, CompareOp, CurvatureMode, DistanceMetric, EdgeMode, FalloffShape, FractalMode,
+    GeoPrimitiveKind, GradientKind, NoiseBasis, ShaperMode, TerrainNode, VoronoiMode,
 };
 use crate::graph::{upstream_in_snarl, GraphDoc, MacroDef};
 
@@ -34,6 +34,12 @@ fn grad2(ix: i32, iy: i32, fx: f32, fy: f32, seed: u32) -> f32 {
 #[inline]
 fn fade(t: f32) -> f32 {
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+#[inline]
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 #[inline]
@@ -824,6 +830,7 @@ fn cpu_eval_snarl(
                 rotation_deg,
                 offset,
                 tile_mode,
+                clamp_edges,
                 flip_x,
                 flip_y,
                 ..
@@ -846,6 +853,10 @@ fn cpu_eval_snarl(
                         if *tile_mode {
                             su = su.rem_euclid(1.0);
                             sv = sv.rem_euclid(1.0);
+                        } else if !*clamp_edges
+                            && (!(0.0..=1.0).contains(&su) || !(0.0..=1.0).contains(&sv))
+                        {
+                            return 0.0;
                         }
                         cpu_sample_bilinear(&src, n, su, sv)
                     })
@@ -1536,6 +1547,199 @@ fn cpu_eval_snarl(
                 }
                 cache.insert((nid, 0), out_h);
                 cache.insert((nid, 1), out_m);
+            }
+            TerrainNode::Constant { value } => {
+                cache.insert((nid, 0), vec![*value; total]);
+            }
+            TerrainNode::Compare { op, tolerance, gain } => {
+                let a = get_in(0, &cache).unwrap_or_else(|| vec![0.0; total]);
+                let b = get_in(1, &cache).unwrap_or_else(|| vec![0.0; total]);
+                let tol = (*tolerance).max(1e-4);
+                let out: Vec<f32> = (0..total)
+                    .map(|i| {
+                        let va = a[i];
+                        let vb = b[i];
+                        let v = match op {
+                            CompareOp::DiffAbs => (va - vb).abs() * *gain,
+                            CompareOp::DiffSigned => 0.5 + (va - vb) * *gain * 0.5,
+                            CompareOp::GreaterThan => smoothstep(-tol, tol, va - vb),
+                            CompareOp::LessThan => smoothstep(-tol, tol, vb - va),
+                            CompareOp::Equal => 1.0 - smoothstep(0.0, tol, (va - vb).abs()),
+                            CompareOp::Min => va.min(vb),
+                            CompareOp::Max => va.max(vb),
+                            CompareOp::Ratio => (va / vb.abs().max(1e-4)) * *gain * 0.25,
+                        };
+                        v.clamp(0.0, 1.0)
+                    })
+                    .collect();
+                cache.insert((nid, 0), out);
+            }
+            TerrainNode::Shaper { mode, strength, exponent, midpoint } => {
+                let src = get_in(0, &cache).unwrap_or_else(|| vec![0.0; total]);
+                let mask = get_in(1, &cache);
+                let exp_v = (*exponent).max(0.2);
+                let mid = midpoint.clamp(0.05, 0.95);
+                let out: Vec<f32> = (0..total)
+                    .map(|i| {
+                        let h = src[i];
+                        let hc = h.clamp(0.0, 1.0);
+                        let m = mask.as_ref().map(|mv| mv[i].clamp(0.0, 1.0)).unwrap_or(1.0);
+                        let shaped = match mode {
+                            ShaperMode::ConcavePeaks => hc.max(1e-5).powf(exp_v),
+                            ShaperMode::ConvexDomes => 1.0 - (1.0 - hc).max(1e-5).powf(exp_v),
+                            ShaperMode::ThermalProfile => {
+                                if hc < mid {
+                                    (hc / mid).max(1e-5).powf(0.72) * mid
+                                } else {
+                                    mid + (1.0 - ((1.0 - hc) / (1.0 - mid)).max(1e-5).powf(exp_v)) * (1.0 - mid)
+                                }
+                            }
+                            ShaperMode::PlateauLift => {
+                                let t = smoothstep(0.0, mid, hc);
+                                (hc * 0.4 + ((0.85 + (hc - mid) * 0.25) - hc * 0.4) * t).clamp(0.0, 1.0)
+                            }
+                            ShaperMode::SCurve => {
+                                let s = hc * hc * (3.0 - 2.0 * hc);
+                                (hc * 0.15 + s * 0.85).max(1e-5).powf(1.0 + (exp_v * 0.75 - 1.0) * 0.5)
+                            }
+                        };
+                        h + (shaped - h) * (strength.clamp(0.0, 1.0) * m)
+                    })
+                    .collect();
+                cache.insert((nid, 0), out);
+            }
+            TerrainNode::MultiCombine {
+                mode,
+                ratio,
+                smoothness,
+                equal_weight,
+            } => {
+                let base = get_in(0, &cache).unwrap_or_else(|| vec![0.0; total]);
+                let mut cur = base.clone();
+                let mut k = 0usize;
+                for i in 1..8usize {
+                    if let Some(layer) = get_in(i, &cache) {
+                        k += 1;
+                        let (step_mode, step_ratio) =
+                            if *equal_weight && matches!(mode, CombineMode::Average | CombineMode::Blend) {
+                                let r = if matches!(mode, CombineMode::Average) {
+                                    1.0 / (k as f32 + 1.0)
+                                } else {
+                                    (*ratio / (k as f32 + 1.0)).clamp(0.0, 1.0)
+                                };
+                                (CombineMode::Blend, r)
+                            } else {
+                                (*mode, *ratio)
+                            };
+                        cur = cpu_combine_with_smoothness(&cur, &layer, None, step_mode, step_ratio, *smoothness);
+                    }
+                }
+                if let Some(mask) = get_in(8, &cache) {
+                    cur = cpu_combine_with_smoothness(&base, &cur, Some(&mask), CombineMode::Blend, 1.0, *smoothness);
+                }
+                cache.insert((nid, 0), cur);
+            }
+            TerrainNode::Layers {
+                mode1,
+                opacity1,
+                mode2,
+                opacity2,
+                mode3,
+                opacity3,
+                smoothness,
+            } => {
+                let mut cur = get_in(0, &cache).unwrap_or_else(|| vec![0.0; total]);
+                for (li, mi, mode, op) in [
+                    (1, 2, *mode1, *opacity1),
+                    (3, 4, *mode2, *opacity2),
+                    (5, 6, *mode3, *opacity3),
+                ] {
+                    if let Some(layer) = get_in(li, &cache) {
+                        let m = get_in(mi, &cache);
+                        cur = cpu_combine_with_smoothness(&cur, &layer, m.as_deref(), mode, op, *smoothness);
+                    }
+                }
+                cache.insert((nid, 0), cur);
+            }
+            TerrainNode::Edge { threshold, width, mode, feather } => {
+                let src = get_in(0, &cache).unwrap_or_else(|| vec![0.0; total]);
+                let w_px = (*width).round().clamp(1.0, 12.0) as isize;
+                let w2 = w_px * w_px;
+                let f = (*feather).max(0.01);
+                let mut out = vec![0.0f32; total];
+                for y in 0..n {
+                    for x in 0..n {
+                        let c = if src[y * n + x] >= *threshold { 1.0f32 } else { 0.0f32 };
+                        let (mut lo, mut hi) = (c, c);
+                        for dy in -w_px..=w_px {
+                            for dx in -w_px..=w_px {
+                                if dx * dx + dy * dy <= w2 {
+                                    let sx = (x as isize + dx).clamp(0, n as isize - 1) as usize;
+                                    let sy = (y as isize + dy).clamp(0, n as isize - 1) as usize;
+                                    let s = if src[sy * n + sx] >= *threshold { 1.0 } else { 0.0 };
+                                    lo = lo.min(s);
+                                    hi = hi.max(s);
+                                }
+                            }
+                        }
+                        let e = match mode {
+                            EdgeMode::Both => hi - lo,
+                            EdgeMode::Outer => (hi - c).max(0.0),
+                            EdgeMode::Inner => (c - lo).max(0.0),
+                        };
+                        out[y * n + x] = smoothstep(0.0, f, e).clamp(0.0, 1.0);
+                    }
+                }
+                cache.insert((nid, 0), out);
+            }
+            TerrainNode::TextureBase { slope_weight, curvature_weight, height_weight, contrast, .. } => {
+                let src = get_in(0, &cache).unwrap_or_else(|| vec![0.0; total]);
+                let sample = |ix: isize, iy: isize| -> f32 {
+                    src[iy.clamp(0, n as isize - 1) as usize * n + ix.clamp(0, n as isize - 1) as usize]
+                };
+                let wsum = (*slope_weight + *curvature_weight + *height_weight).max(1e-4);
+                let mut out = vec![0.0f32; total];
+                for y in 0..n {
+                    for x in 0..n {
+                        let h = src[y * n + x].clamp(0.0, 1.0);
+                        let dx = (sample(x as isize + 1, y as isize) - sample(x as isize - 1, y as isize)) * n as f32 * 0.5;
+                        let dy = (sample(x as isize, y as isize + 1) - sample(x as isize, y as isize - 1)) * n as f32 * 0.5;
+                        let slope_n = ((dx * dx + dy * dy).sqrt() / 2.2).clamp(0.0, 1.0);
+                        let avg = (sample(x as isize - 1, y as isize) + sample(x as isize + 1, y as isize)
+                                 + sample(x as isize, y as isize - 1) + sample(x as isize, y as isize + 1)) * 0.25;
+                        let curv_n = ((h - avg) * n as f32 * 0.14 + 0.5).clamp(0.0, 1.0);
+                        let v = ((h * *height_weight + slope_n * *slope_weight + curv_n * *curvature_weight) / wsum - 0.5) * *contrast + 0.5;
+                        out[y * n + x] = v.clamp(0.0, 1.0);
+                    }
+                }
+                cache.insert((nid, 0), out);
+            }
+            TerrainNode::Peaks { radius, prominence, sharpness, min_height, ridge_mix } => {
+                let src = get_in(0, &cache).unwrap_or_else(|| vec![0.0; total]);
+                let sample = |ix: isize, iy: isize| -> f32 {
+                    src[iy.clamp(0, n as isize - 1) as usize * n + ix.clamp(0, n as isize - 1) as usize]
+                };
+                let r1 = (*radius).round().clamp(1.0, 16.0) as isize;
+                let r2 = r1 * 2;
+                let mut out = vec![0.0f32; total];
+                for y in 0..n {
+                    for x in 0..n {
+                        let h0 = src[y * n + x];
+                        let (mut m1, mut m2) = (0.0f32, 0.0f32);
+                        for i in 0..8 {
+                            let ang = i as f32 * 0.78539816;
+                            let (ca, sa) = (ang.cos(), ang.sin());
+                            m1 += sample(x as isize + (ca * r1 as f32).round() as isize, y as isize + (sa * r1 as f32).round() as isize);
+                            m2 += sample(x as isize + (ca * r2 as f32).round() as isize, y as isize + (sa * r2 as f32).round() as isize);
+                        }
+                        let d1 = (h0 - m1 * 0.125).max(0.0) * n as f32 * 0.04 * *prominence;
+                        let d2 = (h0 - m2 * 0.125).max(0.0) * n as f32 * 0.025 * *prominence;
+                        let score = (d1.min(d2) * 1.4) * (1.0 - *ridge_mix) + ((d1 + d2) * 0.6) * *ridge_mix;
+                        let gate = smoothstep(*min_height - 0.06, *min_height + 0.08, h0);
+                        out[y * n + x] = (score.max(1e-5).powf((*sharpness).max(0.2)) * gate).clamp(0.0, 1.0);
+                    }
+                }
+                cache.insert((nid, 0), out);
             }
             TerrainNode::ModifierOp { modifier, mix } => {
                 let src = get_in(0, &cache).unwrap_or_else(|| vec![0.0; total]);

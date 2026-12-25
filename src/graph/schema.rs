@@ -1,9 +1,10 @@
 use crate::graph::node::{
-    BrushKind, BrushSymmetry, BuiltinStamp, ColorBlendMode, ColorStop, CombineMode, CurvatureMode,
-    DistanceMetric, ErosionPreset, FalloffShape, FlowRoutingMode, FractalMode, GeoPrimitiveKind,
-    GradientKind, MaskUtilityOp, NodeCategory, NoiseBasis, PoiBlendMode, ResampleFilter,
-    ScatterAlgorithm, SocketType, SplatPackMode, SplineCurveMode, SplineKind, StampBlendMode,
-    TerrainNode, VoronoiMode,
+    ApertureMode, BrushKind, BrushSymmetry, BuiltinStamp, ColorBlendMode, ColorStop, CombineMode,
+    CompareOp, CurvatureMode, DenoiseMode, DistanceMetric, EdgeMode, ErosionPreset, FalloffShape,
+    FlowRoutingMode, FractalMode, GeoPrimitiveKind, GradientKind, MaskUtilityOp, NodeCategory,
+    NoiseBasis, PoiBlendMode, ResampleFilter, SatMapPreset, ScatterAlgorithm, SeamlessMode,
+    ShaperMode, SlopeBlurMode, SocketType, SplatPackMode, SplineCurveMode, SplineKind,
+    StampBlendMode, TerrainNode, VoronoiMode,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -231,38 +232,93 @@ static GRADIENT_SCHEMA: &[ParamDescriptor] = &[
     b_param("invert", "Invert", "Flip gradient 1 - v"),
 ];
 
+const COMBINE_MODE_VARIANTS: &[&str] = &[
+    "Add",
+    "Subtract",
+    "Multiply",
+    "Divide",
+    "Average",
+    "Max",
+    "Min",
+    "SmoothMin",
+    "SmoothMax",
+    "Screen",
+    "Overlay",
+    "Difference",
+    "Blend",
+    "HeightBlend",
+    "Signed Add",
+    "Soft Light",
+    "Hard Light",
+    "Exclusion",
+    "Color Dodge",
+    "Color Burn",
+    "Linear Light",
+    "Pin Light",
+    "Hypotenuse",
+    "Power",
+];
+
+fn combine_mode_to_idx(mode: CombineMode) -> usize {
+    match mode {
+        CombineMode::Add => 0,
+        CombineMode::Subtract => 1,
+        CombineMode::Multiply => 2,
+        CombineMode::Divide => 3,
+        CombineMode::Average => 4,
+        CombineMode::Max => 5,
+        CombineMode::Min => 6,
+        CombineMode::SmoothMin => 7,
+        CombineMode::SmoothMax => 8,
+        CombineMode::Screen => 9,
+        CombineMode::Overlay => 10,
+        CombineMode::Difference => 11,
+        CombineMode::Blend => 12,
+        CombineMode::HeightBlend => 13,
+        CombineMode::SignedAdd => 14,
+        CombineMode::SoftLight => 15,
+        CombineMode::HardLight => 16,
+        CombineMode::Exclusion => 17,
+        CombineMode::Dodge => 18,
+        CombineMode::Burn => 19,
+        CombineMode::LinearLight => 20,
+        CombineMode::PinLight => 21,
+        CombineMode::Hypotenuse => 22,
+        CombineMode::Power => 23,
+    }
+}
+
+fn combine_mode_from_idx(idx: usize) -> CombineMode {
+    match idx {
+        1 => CombineMode::Subtract,
+        2 => CombineMode::Multiply,
+        3 => CombineMode::Divide,
+        4 => CombineMode::Average,
+        5 => CombineMode::Max,
+        6 => CombineMode::Min,
+        7 => CombineMode::SmoothMin,
+        8 => CombineMode::SmoothMax,
+        9 => CombineMode::Screen,
+        10 => CombineMode::Overlay,
+        11 => CombineMode::Difference,
+        12 => CombineMode::Blend,
+        13 => CombineMode::HeightBlend,
+        14 => CombineMode::SignedAdd,
+        15 => CombineMode::SoftLight,
+        16 => CombineMode::HardLight,
+        17 => CombineMode::Exclusion,
+        18 => CombineMode::Dodge,
+        19 => CombineMode::Burn,
+        20 => CombineMode::LinearLight,
+        21 => CombineMode::PinLight,
+        22 => CombineMode::Hypotenuse,
+        23 => CombineMode::Power,
+        _ => CombineMode::Add,
+    }
+}
+
 static COMBINE_SCHEMA: &[ParamDescriptor] = &[
-    e_param(
-        "mode",
-        "Mode",
-        "Heightfield combine operation",
-        &[
-            "Add",
-            "Subtract",
-            "Multiply",
-            "Divide",
-            "Average",
-            "Max",
-            "Min",
-            "SmoothMin",
-            "SmoothMax",
-            "Screen",
-            "Overlay",
-            "Difference",
-            "Blend",
-            "HeightBlend",
-            "Signed Add",
-            "Soft Light",
-            "Hard Light",
-            "Exclusion",
-            "Color Dodge",
-            "Color Burn",
-            "Linear Light",
-            "Pin Light",
-            "Hypotenuse",
-            "Power",
-        ],
-    ),
+    e_param("mode", "Mode", "Heightfield combine operation", COMBINE_MODE_VARIANTS),
     f_range("ratio", "Ratio", "Blend weight for input B", 0.0, 1.0, 0.01, ""),
     f_range(
         "smoothness",
@@ -273,6 +329,295 @@ static COMBINE_SCHEMA: &[ParamDescriptor] = &[
         0.01,
         "",
     ),
+];
+
+// --- Gaea 2 expansion schemas ---
+static CONSTANT_SCHEMA: &[ParamDescriptor] = &[
+    f_range("value", "Value", "Uniform scalar height or mask value", 0.0, 1.5, 0.005, ""),
+];
+
+static CRATER_FIELD_SCHEMA: &[ParamDescriptor] = &[
+    i_range("count", "Count", "Number of scattered craters", 1, 64, ""),
+    f_range("min_radius", "Min Radius", "Smallest crater radius", 0.01, 0.25, 0.002, ""),
+    f_range("max_radius", "Max Radius", "Largest crater radius", 0.03, 0.45, 0.005, ""),
+    f_range("depth", "Depth", "Crater bowl excavation depth", 0.0, 0.6, 0.005, ""),
+    f_range("rim_height", "Rim Height", "Raised ejecta rim height", 0.0, 0.45, 0.005, ""),
+    f_range("age_soften", "Age Soften", "Weathering softening of older rims", 0.0, 1.0, 0.01, ""),
+    seed_param(),
+];
+
+static OUTCROPS_SCHEMA: &[ParamDescriptor] = &[
+    f_range("scale", "Scale", "Rock slab spatial frequency", 2.0, 36.0, 0.25, ""),
+    f_range("strength", "Strength", "Outcrop extrusion amplitude", 0.0, 0.45, 0.005, ""),
+    f_range("min_slope_deg", "Min Slope", "Minimum slope angle for exposed outcrops", 0.0, 75.0, 0.5, "deg"),
+    f_range("sharpness", "Sharpness", "Angular edge crispness of rock slabs", 0.1, 1.5, 0.02, ""),
+    i_range("octaves", "Octaves", "Detail octaves inside outcrops", 1, 6, ""),
+    f_range("strata_bias", "Strata Bias", "Horizontal shelf modulation on slabs", 0.0, 1.0, 0.01, ""),
+    seed_param(),
+];
+
+static STONES_SCHEMA: &[ParamDescriptor] = &[
+    f_range("scale", "Scale", "Boulder/cobble cell frequency", 4.0, 64.0, 0.5, ""),
+    f_range("density", "Density", "Fraction of cells containing stones", 0.05, 1.0, 0.01, ""),
+    f_range("height", "Height", "Stone height relative to terrain", 0.0, 0.25, 0.002, ""),
+    f_range("min_slope_deg", "Min Slope", "Minimum slope angle for stone placement", 0.0, 70.0, 0.5, "deg"),
+    f_range("max_slope_deg", "Max Slope", "Maximum slope angle for stone placement", 5.0, 85.0, 0.5, "deg"),
+    f_range("angularity", "Angularity", "Faceted rock edge sharpness", 0.0, 1.0, 0.01, ""),
+    f_range("embed", "Embed", "How deeply stones settle into the surface", 0.0, 1.0, 0.01, ""),
+    seed_param(),
+];
+
+static FRACTAL_TERRACES_SCHEMA: &[ParamDescriptor] = &[
+    i_range("steps", "Steps", "Number of organic terrace ledges", 2, 48, ""),
+    f_range("strength", "Strength", "Terrace blend intensity", 0.0, 1.0, 0.01, ""),
+    f_range("sharpness", "Sharpness", "Steepness of terrace risers", 0.0, 1.0, 0.01, ""),
+    f_range("warp_strength", "Warp", "Fractal distortion of elevation contours", 0.0, 0.6, 0.005, ""),
+    f_range("warp_scale", "Warp Scale", "Spatial frequency of contour distortion", 0.5, 16.0, 0.1, ""),
+    f_range("jitter", "Step Jitter", "Uneven bed height variation", 0.0, 1.0, 0.01, ""),
+    seed_param(),
+];
+
+static SANDSTONE_SCHEMA: &[ParamDescriptor] = &[
+    i_range("layers", "Layers", "Number of sandstone strata bands", 4, 64, ""),
+    f_range("strength", "Strength", "Overall strata carving intensity", 0.0, 1.0, 0.01, ""),
+    f_range("fluting", "Fluting", "Vertical wind/water groove intensity", 0.0, 1.0, 0.01, ""),
+    f_range("weathering", "Weathering", "Breakup and undercut erosion softness", 0.0, 1.0, 0.01, ""),
+    f_range("tilt_deg", "Tilt", "Sedimentary bed dip angle", -45.0, 45.0, 0.5, "deg"),
+    seed_param(),
+];
+
+static SHEAR_SCHEMA: &[ParamDescriptor] = &[
+    f_range("angle_deg", "Angle", "Tectonic shear compass direction", 0.0, 360.0, 1.0, "deg"),
+    f_range("strength", "Strength", "Maximum horizontal displacement", -0.35, 0.35, 0.005, ""),
+    f_range("height_power", "Height Power", "Elevation response exponent", 0.25, 4.0, 0.02, ""),
+    f_range("curve", "Curve", "Lateral meander along shear direction", 0.0, 1.0, 0.01, ""),
+    seed_param(),
+];
+
+static SWIRL_SCHEMA: &[ParamDescriptor] = &[
+    v2_param("center", "Center", "Normalized vortex center UV", 0.01, ""),
+    f_range("radius", "Radius", "Vortex influence radius", 0.05, 1.0, 0.01, ""),
+    f_range("angle_deg", "Twist Angle", "Peak swirl rotation angle", -360.0, 360.0, 1.0, "deg"),
+    f_range("falloff", "Falloff", "Radial swirl falloff exponent", 0.4, 4.0, 0.05, ""),
+    i_range("multi_vortex", "Vortices", "Number of deterministic swirl centers", 1, 6, ""),
+    seed_param(),
+];
+
+static SLOPE_WARP_SCHEMA: &[ParamDescriptor] = &[
+    f_range("strength", "Strength", "Slope displacement distance", 0.0, 0.25, 0.002, ""),
+    f_range("slope_power", "Slope Power", "Non-linear slope sensitivity", 0.3, 3.0, 0.02, ""),
+    f_range("smooth_radius", "Grad Radius", "Gradient sampling step in texels", 1.0, 6.0, 0.25, "px"),
+    b_param("uphill", "Uphill", "Displace uphill instead of downhill"),
+];
+
+static SLOPE_BLUR_SCHEMA: &[ParamDescriptor] = &[
+    e_param("mode", "Mode", "Directional blur sampling mode", &["Downhill", "Uphill", "Both"]),
+    i_range("samples", "Samples", "Taps along local slope vector", 2, 16, ""),
+    f_range("radius", "Radius", "Maximum walk distance in texels", 1.0, 24.0, 0.25, "px"),
+    f_range("strength", "Strength", "Blend intensity", 0.0, 1.0, 0.01, ""),
+    f_range("slope_scale", "Slope Scale", "Sensitivity to slope steepness", 0.2, 4.0, 0.05, ""),
+];
+
+static APERTURE_SCHEMA: &[ParamDescriptor] = &[
+    e_param("mode", "Mode", "Morphological operator", &["Open", "Close", "Expand", "Shrink"]),
+    i_range("radius", "Radius", "Disk kernel radius in texels", 1, 6, "px"),
+    f_range("strength", "Strength", "Blend intensity", 0.0, 1.0, 0.01, ""),
+    i_range("iterations", "Iterations", "Repeated morphological passes", 1, 6, "iters"),
+];
+
+static DENOISE_SCHEMA: &[ParamDescriptor] = &[
+    e_param("mode", "Mode", "Edge-preserving cleanup method", &["Bilateral", "Median", "Heal"]),
+    i_range("radius", "Radius", "Filter kernel radius in texels", 1, 4, "px"),
+    f_range("edge_preserve", "Edge Preserve", "Height difference threshold preserving cliffs", 0.005, 0.35, 0.005, ""),
+    f_range("strength", "Strength", "Blend intensity", 0.0, 1.0, 0.01, ""),
+    i_range("iterations", "Iterations", "Repeated cleanup passes", 1, 6, "iters"),
+];
+
+static SEAMLESS_SCHEMA: &[ParamDescriptor] = &[
+    e_param("mode", "Mode", "Tile blending strategy", &["MirrorBlend", "OffsetCrossfade", "EdgeMargin"]),
+    f_range("margin", "Margin", "Border seam blend width", 0.04, 0.48, 0.01, ""),
+    f_range("noise_breakup", "Breakup", "Organic noise distortion along seams", 0.0, 1.0, 0.01, ""),
+    seed_param(),
+];
+
+static SHAPER_SCHEMA: &[ParamDescriptor] = &[
+    e_param("mode", "Mode", "Mountain profile transformation", &["ConcavePeaks", "ConvexDomes", "ThermalProfile", "PlateauLift", "SCurve"]),
+    f_range("strength", "Strength", "Blend intensity", 0.0, 1.0, 0.01, ""),
+    f_range("exponent", "Exponent", "Profile curvature exponent", 0.4, 4.0, 0.02, ""),
+    f_range("midpoint", "Midpoint", "Pivot elevation for S-curve / plateau", 0.05, 0.95, 0.01, ""),
+];
+
+static MULTI_COMBINE_SCHEMA: &[ParamDescriptor] = &[
+    e_param("mode", "Mode", "Shared blend mode applied across all connected inputs", COMBINE_MODE_VARIANTS),
+    f_range("ratio", "Ratio", "Blend ratio for each combined input", 0.0, 1.0, 0.01, ""),
+    f_range("smoothness", "Smooth / Sharp", "SmoothMin/Max radius or HeightBlend sharpness", 0.01, 1.0, 0.01, ""),
+    b_param("equal_weight", "Equal Weight", "Normalize weights equally across all connected inputs for Average/Blend"),
+];
+
+static LAYERS_SCHEMA: &[ParamDescriptor] = &[
+    e_param("mode1", "Layer 1 Mode", "Blend mode for Layer 1", COMBINE_MODE_VARIANTS),
+    f_range("opacity1", "Layer 1 Opacity", "Opacity/ratio for Layer 1", 0.0, 1.0, 0.01, ""),
+    e_param("mode2", "Layer 2 Mode", "Blend mode for Layer 2", COMBINE_MODE_VARIANTS),
+    f_range("opacity2", "Layer 2 Opacity", "Opacity/ratio for Layer 2", 0.0, 1.0, 0.01, ""),
+    e_param("mode3", "Layer 3 Mode", "Blend mode for Layer 3", COMBINE_MODE_VARIANTS),
+    f_range("opacity3", "Layer 3 Opacity", "Opacity/ratio for Layer 3", 0.0, 1.0, 0.01, ""),
+    f_range("smoothness", "Smooth / Sharp", "Shared SmoothMin/Max & HeightBlend sharpness", 0.01, 1.0, 0.01, ""),
+];
+
+static COMPARE_SCHEMA: &[ParamDescriptor] = &[
+    e_param("op", "Operation", "Pixel-wise comparison mode", &["DiffAbs", "DiffSigned", "GreaterThan", "LessThan", "Equal", "Min", "Max", "Ratio"]),
+    f_range("tolerance", "Tolerance", "Band tolerance for Equal comparison", 0.001, 0.5, 0.002, ""),
+    f_range("gain", "Gain", "Output contrast multiplier", 0.1, 20.0, 0.1, ""),
+];
+
+static CRUMBLE_SCHEMA: &[ParamDescriptor] = &[
+    i_range("iterations", "Iterations", "Cliff crumbling relaxation passes", 1, 64, "iters"),
+    f_range("threshold_deg", "Threshold", "Slope angle where crumbling begins", 10.0, 65.0, 0.5, "deg"),
+    f_range("strength", "Strength", "Material slump transfer fraction", 0.05, 1.0, 0.01, ""),
+    f_range("roughness", "Roughness", "Fracture breakup noise along crumbling edges", 0.0, 1.0, 0.01, ""),
+    f_range("talus_spread", "Talus Spread", "Debris spreading multiplier", 0.0, 1.0, 0.01, ""),
+    seed_param(),
+];
+
+static ALLUVIUM_SCHEMA: &[ParamDescriptor] = &[
+    i_range("iterations", "Iterations", "Alluvial infill passes", 1, 64, "iters"),
+    f_range("strength", "Strength", "Infill intensity", 0.05, 1.0, 0.01, ""),
+    f_range("min_slope_deg", "Max Slope", "Upper slope cutoff for sediment pooling", 4.0, 50.0, 0.5, "deg"),
+    f_range("smoothing", "Smoothing", "Valley floor smoothing factor", 0.0, 1.0, 0.01, ""),
+    f_range("leveling", "Leveling", "Flatness bias for filled basins", 0.0, 1.0, 0.01, ""),
+];
+
+static ANASTOMOSIS_SCHEMA: &[ParamDescriptor] = &[
+    i_range("channels", "Channels", "Number of braided river strands", 2, 10, ""),
+    f_range("braid_freq", "Braid Freq", "Braiding meander frequency", 1.0, 14.0, 0.1, ""),
+    f_range("depth", "Depth", "Channel carving depth", 0.0, 0.35, 0.005, ""),
+    f_range("width", "Width", "Half-width of braided strands", 0.005, 0.10, 0.001, ""),
+    f_range("angle_deg", "Angle", "Dominant river flow azimuth", 0.0, 360.0, 1.0, "deg"),
+    f_range("spread", "Spread", "Lateral corridor width of braid belt", 0.05, 0.75, 0.01, ""),
+    seed_param(),
+];
+
+static DUSTING_SCHEMA: &[ParamDescriptor] = &[
+    f_range("wind_angle", "Wind Angle", "Prevailing wind direction azimuth", 0.0, 360.0, 1.0, "deg"),
+    f_range("amount", "Amount", "Dust/sand/snow coating thickness", 0.0, 0.30, 0.005, ""),
+    f_range("max_slope_deg", "Max Slope", "Maximum slope holding dust", 10.0, 80.0, 0.5, "deg"),
+    f_range("crevice_bias", "Crevice Bias", "Accumulation boost in sheltered hollows", 0.0, 1.0, 0.01, ""),
+    f_range("smoothing", "Smoothing", "Feathering softness of deposit edges", 0.0, 1.0, 0.01, ""),
+];
+
+static TEXTURE_BASE_SCHEMA: &[ParamDescriptor] = &[
+    f_range("slope_weight", "Slope Weight", "Contribution of local slope", 0.0, 1.0, 0.01, ""),
+    f_range("curvature_weight", "Curvature Weight", "Contribution of ridge/cavity curvature", 0.0, 1.0, 0.01, ""),
+    f_range("height_weight", "Height Weight", "Contribution of raw elevation", 0.0, 1.0, 0.01, ""),
+    f_range("detail_scale", "Detail Scale", "Organic micro-detail frequency", 2.0, 48.0, 0.5, ""),
+    f_range("detail_strength", "Detail Strength", "Micro-detail breakup amplitude", 0.0, 1.0, 0.01, ""),
+    f_range("contrast", "Contrast", "Output tonal contrast", 0.25, 3.0, 0.02, ""),
+    seed_param(),
+];
+
+static FLOW_MAP_SCHEMA: &[ParamDescriptor] = &[
+    i_range("iterations", "Iterations", "MFD-8 flow routing accumulation steps", 4, 128, "iters"),
+    f_range("rain", "Rain", "Uniform runoff injected per pixel", 0.001, 0.10, 0.001, ""),
+    f_range("decay", "Decay", "Downhill flow retention factor", 0.5, 0.999, 0.002, ""),
+    f_range("contrast", "Contrast", "Tonemap gain for drainage channels", 0.2, 8.0, 0.05, ""),
+    f_range("min_slope", "Min Slope", "Minimum slope for outflow routing", 0.0, 0.05, 0.0005, ""),
+];
+
+static SUNLIGHT_SCHEMA: &[ParamDescriptor] = &[
+    f_range("azimuth_deg", "Azimuth", "Sun compass direction", 0.0, 360.0, 1.0, "deg"),
+    f_range("elevation_deg", "Elevation", "Sun altitude angle above horizon", 2.0, 88.0, 0.5, "deg"),
+    f_range("height_scale", "Height Scale", "Vertical exaggeration for shading & shadows", 0.1, 3.0, 0.02, ""),
+    f_range("softness", "Shadow Softness", "Penumbra feathering width", 0.01, 0.40, 0.005, ""),
+    i_range("shadow_steps", "Shadow Steps", "Horizon raymarch sample count", 8, 48, ""),
+    f_range("ambient", "Ambient", "Minimum shadow ambient floor", 0.0, 0.75, 0.01, ""),
+];
+
+static PEAKS_SCHEMA: &[ParamDescriptor] = &[
+    f_range("radius", "Radius", "Prominence neighborhood radius in texels", 1.0, 16.0, 0.25, "px"),
+    f_range("prominence", "Prominence", "Height-above-surroundings gain", 0.2, 8.0, 0.05, ""),
+    f_range("sharpness", "Sharpness", "Mask falloff contrast", 0.3, 4.0, 0.02, ""),
+    f_range("min_height", "Min Height", "Minimum elevation cutoff", 0.0, 0.95, 0.01, ""),
+    f_range("ridge_mix", "Ridge Mix", "Blend between isolated peaks and ridge lines", 0.0, 1.0, 0.01, ""),
+];
+
+static EDGE_SCHEMA: &[ParamDescriptor] = &[
+    f_range("threshold", "Threshold", "Binary threshold on input mask", 0.01, 0.99, 0.01, ""),
+    f_range("width", "Width", "Band width in texels", 1.0, 12.0, 0.25, "px"),
+    e_param("mode", "Mode", "Edge placement relative to mask boundary", &["Both", "Outer", "Inner"]),
+    f_range("feather", "Feather", "Soft transition width", 0.0, 1.0, 0.01, ""),
+];
+
+static SAT_MAP_SCHEMA: &[ParamDescriptor] = &[
+    e_param(
+        "preset",
+        "Preset",
+        "Curated real-world satellite color gradient",
+        &[
+            "Alpine",
+            "Desert",
+            "Canyon",
+            "Arctic",
+            "Volcanic",
+            "Tundra",
+            "Coastal",
+            "Badlands",
+            "Rainforest",
+            "Steppe",
+            "Glacial",
+            "Mars",
+        ],
+    ),
+    f_range("range_min", "Range Min", "Input scalar mapped to start of gradient", 0.0, 0.95, 0.01, ""),
+    f_range("range_max", "Range Max", "Input scalar mapped to end of gradient", 0.05, 1.0, 0.01, ""),
+    f_range("bias", "Bias", "Midtone lookup shift", 0.05, 0.95, 0.01, ""),
+    f_range("jitter", "Organic Jitter", "Noise perturbation to break elevation banding", 0.0, 0.4, 0.005, ""),
+    b_param("reverse", "Reverse", "Invert palette direction"),
+    seed_param(),
+];
+
+static HSL_SCHEMA: &[ParamDescriptor] = &[
+    f_range("hue_deg", "Hue Shift", "Color wheel hue rotation", -180.0, 180.0, 1.0, "deg"),
+    f_range("saturation", "Saturation", "Chroma multiplier", 0.0, 2.5, 0.01, ""),
+    f_range("lightness", "Lightness", "Brightness offset", -0.75, 0.75, 0.01, ""),
+    f_range("contrast", "Contrast", "Tonal contrast multiplier", 0.2, 3.0, 0.01, ""),
+    f_range("gamma", "Gamma", "Midtone gamma exponent", 0.25, 3.0, 0.01, ""),
+    ParamDescriptor {
+        key: "tint",
+        label: "Tint Color",
+        tooltip: "Optional color tint multiplied/mixed onto output",
+        kind: ParamKind::ColorRgb,
+    },
+    f_range("tint_strength", "Tint Strength", "Mix amount of tint color", 0.0, 1.0, 0.01, ""),
+];
+
+static RGB_SPLIT_SCHEMA: &[ParamDescriptor] = &[
+    b_param("normalize", "Normalize", "Stretch each extracted channel contrast"),
+];
+
+static WEATHERING_SCHEMA: &[ParamDescriptor] = &[
+    f_range("grime_strength", "Grime", "Crevice and cavity darkening strength", 0.0, 1.0, 0.01, ""),
+    f_range("moss_strength", "Moss", "Flat-slope moss tint intensity", 0.0, 1.0, 0.01, ""),
+    f_range("dust_strength", "Dust", "Exposed ridge dust coating intensity", 0.0, 1.0, 0.01, ""),
+    f_range("streak_strength", "Flow Streaks", "Downhill mineral streak staining", 0.0, 1.0, 0.01, ""),
+    f_range("slope_max_deg", "Moss Max Slope", "Upper slope cutoff for moss growth", 5.0, 75.0, 0.5, "deg"),
+    ParamDescriptor {
+        key: "grime_color",
+        label: "Grime Color",
+        tooltip: "Color applied inside crevices and cavities",
+        kind: ParamKind::ColorRgb,
+    },
+    ParamDescriptor {
+        key: "moss_color",
+        label: "Moss Color",
+        tooltip: "Color applied on gentle mossy slopes",
+        kind: ParamKind::ColorRgb,
+    },
+    ParamDescriptor {
+        key: "dust_color",
+        label: "Dust Color",
+        tooltip: "Color applied on exposed upper faces",
+        kind: ParamKind::ColorRgb,
+    },
 ];
 
 static MULTI_SWITCH_SCHEMA: &[ParamDescriptor] = &[
@@ -367,6 +712,7 @@ static TRANSFORM_SCHEMA: &[ParamDescriptor] = &[
     f_range("rotation_deg", "Rotation", "Counter-clockwise rotation", -180.0, 180.0, 1.0, "deg"),
     v2_param("offset", "Offset", "Pan offset in normalized domain", 0.01, ""),
     b_param("tile_mode", "Tile Mode", "Wrap UV coordinates periodically"),
+    b_param("clamp_edges", "Clamp Edges", "Extend border pixels outward instead of zeroing outside bounds"),
     b_param("flip_x", "Flip X", "Mirror horizontally"),
     b_param("flip_y", "Flip Y", "Mirror vertically"),
     v2_param("crop_min", "Crop Min", "Minimum normalized crop UV", 0.01, ""),
@@ -938,6 +1284,36 @@ impl TerrainNodeMeta for TerrainNode {
             Self::Snowfield { .. } => SNOWFIELD_SCHEMA,
             Self::Glacier { .. } => GLACIER_SCHEMA,
             Self::DebrisScatter { .. } => DEBRIS_SCATTER_SCHEMA,
+            Self::Constant { .. } => CONSTANT_SCHEMA,
+            Self::CraterField { .. } => CRATER_FIELD_SCHEMA,
+            Self::Outcrops { .. } => OUTCROPS_SCHEMA,
+            Self::Stones { .. } => STONES_SCHEMA,
+            Self::FractalTerraces { .. } => FRACTAL_TERRACES_SCHEMA,
+            Self::Sandstone { .. } => SANDSTONE_SCHEMA,
+            Self::Shear { .. } => SHEAR_SCHEMA,
+            Self::Swirl { .. } => SWIRL_SCHEMA,
+            Self::SlopeWarp { .. } => SLOPE_WARP_SCHEMA,
+            Self::SlopeBlur { .. } => SLOPE_BLUR_SCHEMA,
+            Self::Aperture { .. } => APERTURE_SCHEMA,
+            Self::Denoise { .. } => DENOISE_SCHEMA,
+            Self::Seamless { .. } => SEAMLESS_SCHEMA,
+            Self::Shaper { .. } => SHAPER_SCHEMA,
+            Self::Layers { .. } => LAYERS_SCHEMA,
+            Self::MultiCombine { .. } => MULTI_COMBINE_SCHEMA,
+            Self::Compare { .. } => COMPARE_SCHEMA,
+            Self::Crumble { .. } => CRUMBLE_SCHEMA,
+            Self::Alluvium { .. } => ALLUVIUM_SCHEMA,
+            Self::Anastomosis { .. } => ANASTOMOSIS_SCHEMA,
+            Self::Dusting { .. } => DUSTING_SCHEMA,
+            Self::TextureBase { .. } => TEXTURE_BASE_SCHEMA,
+            Self::FlowMap { .. } => FLOW_MAP_SCHEMA,
+            Self::Sunlight { .. } => SUNLIGHT_SCHEMA,
+            Self::Peaks { .. } => PEAKS_SCHEMA,
+            Self::Edge { .. } => EDGE_SCHEMA,
+            Self::SatMap { .. } => SAT_MAP_SCHEMA,
+            Self::HSL { .. } => HSL_SCHEMA,
+            Self::RGBSplit { .. } => RGB_SPLIT_SCHEMA,
+            Self::Weathering { .. } => WEATHERING_SCHEMA,
         }
     }
 
@@ -1038,32 +1414,7 @@ impl TerrainNodeMeta for TerrainNode {
             (Self::Gradient { falloff, .. }, "falloff") => Some(V::Float(*falloff)),
             (Self::Gradient { invert, .. }, "invert") => Some(V::Bool(*invert)),
 
-            (Self::Combine { mode, .. }, "mode") => Some(V::EnumIdx(match mode {
-                CombineMode::Add => 0,
-                CombineMode::Subtract => 1,
-                CombineMode::Multiply => 2,
-                CombineMode::Divide => 3,
-                CombineMode::Average => 4,
-                CombineMode::Max => 5,
-                CombineMode::Min => 6,
-                CombineMode::SmoothMin => 7,
-                CombineMode::SmoothMax => 8,
-                CombineMode::Screen => 9,
-                CombineMode::Overlay => 10,
-                CombineMode::Difference => 11,
-                CombineMode::Blend => 12,
-                CombineMode::HeightBlend => 13,
-                CombineMode::SignedAdd => 14,
-                CombineMode::SoftLight => 15,
-                CombineMode::HardLight => 16,
-                CombineMode::Exclusion => 17,
-                CombineMode::Dodge => 18,
-                CombineMode::Burn => 19,
-                CombineMode::LinearLight => 20,
-                CombineMode::PinLight => 21,
-                CombineMode::Hypotenuse => 22,
-                CombineMode::Power => 23,
-            })),
+            (Self::Combine { mode, .. }, "mode") => Some(V::EnumIdx(combine_mode_to_idx(*mode))),
             (Self::Combine { ratio, .. }, "ratio") => Some(V::Float(*ratio)),
             (Self::Combine { smoothness, .. }, "smoothness") => Some(V::Float(*smoothness)),
 
@@ -1143,6 +1494,7 @@ impl TerrainNodeMeta for TerrainNode {
             (Self::Transform { rotation_deg, .. }, "rotation_deg") => Some(V::Float(*rotation_deg)),
             (Self::Transform { offset, .. }, "offset") => Some(V::Vec2(*offset)),
             (Self::Transform { tile_mode, .. }, "tile_mode") => Some(V::Bool(*tile_mode)),
+            (Self::Transform { clamp_edges, .. }, "clamp_edges") => Some(V::Bool(*clamp_edges)),
             (Self::Transform { flip_x, .. }, "flip_x") => Some(V::Bool(*flip_x)),
             (Self::Transform { flip_y, .. }, "flip_y") => Some(V::Bool(*flip_y)),
             (Self::Transform { crop_min, .. }, "crop_min") => Some(V::Vec2(*crop_min)),
@@ -1623,6 +1975,235 @@ impl TerrainNodeMeta for TerrainNode {
             (Self::BiomeComposer { snowline, .. }, "snowline") => Some(V::Float(*snowline)),
             (Self::BiomeComposer { coast_level, .. }, "coast_level") => Some(V::Float(*coast_level)),
 
+            // Gaea 2 expansion get_param
+            (Self::Constant { value }, "value") => Some(V::Float(*value)),
+
+            (Self::CraterField { count, .. }, "count") => Some(V::Int(*count as i64)),
+            (Self::CraterField { min_radius, .. }, "min_radius") => Some(V::Float(*min_radius)),
+            (Self::CraterField { max_radius, .. }, "max_radius") => Some(V::Float(*max_radius)),
+            (Self::CraterField { depth, .. }, "depth") => Some(V::Float(*depth)),
+            (Self::CraterField { rim_height, .. }, "rim_height") => Some(V::Float(*rim_height)),
+            (Self::CraterField { age_soften, .. }, "age_soften") => Some(V::Float(*age_soften)),
+            (Self::CraterField { seed, .. }, "seed") => Some(V::Seed(*seed)),
+
+            (Self::Outcrops { scale, .. }, "scale") => Some(V::Float(*scale)),
+            (Self::Outcrops { strength, .. }, "strength") => Some(V::Float(*strength)),
+            (Self::Outcrops { min_slope_deg, .. }, "min_slope_deg") => Some(V::Float(*min_slope_deg)),
+            (Self::Outcrops { sharpness, .. }, "sharpness") => Some(V::Float(*sharpness)),
+            (Self::Outcrops { octaves, .. }, "octaves") => Some(V::Int(*octaves as i64)),
+            (Self::Outcrops { strata_bias, .. }, "strata_bias") => Some(V::Float(*strata_bias)),
+            (Self::Outcrops { seed, .. }, "seed") => Some(V::Seed(*seed)),
+
+            (Self::Stones { scale, .. }, "scale") => Some(V::Float(*scale)),
+            (Self::Stones { density, .. }, "density") => Some(V::Float(*density)),
+            (Self::Stones { height, .. }, "height") => Some(V::Float(*height)),
+            (Self::Stones { min_slope_deg, .. }, "min_slope_deg") => Some(V::Float(*min_slope_deg)),
+            (Self::Stones { max_slope_deg, .. }, "max_slope_deg") => Some(V::Float(*max_slope_deg)),
+            (Self::Stones { angularity, .. }, "angularity") => Some(V::Float(*angularity)),
+            (Self::Stones { embed, .. }, "embed") => Some(V::Float(*embed)),
+            (Self::Stones { seed, .. }, "seed") => Some(V::Seed(*seed)),
+
+            (Self::FractalTerraces { steps, .. }, "steps") => Some(V::Int(*steps as i64)),
+            (Self::FractalTerraces { strength, .. }, "strength") => Some(V::Float(*strength)),
+            (Self::FractalTerraces { sharpness, .. }, "sharpness") => Some(V::Float(*sharpness)),
+            (Self::FractalTerraces { warp_strength, .. }, "warp_strength") => Some(V::Float(*warp_strength)),
+            (Self::FractalTerraces { warp_scale, .. }, "warp_scale") => Some(V::Float(*warp_scale)),
+            (Self::FractalTerraces { jitter, .. }, "jitter") => Some(V::Float(*jitter)),
+            (Self::FractalTerraces { seed, .. }, "seed") => Some(V::Seed(*seed)),
+
+            (Self::Sandstone { layers, .. }, "layers") => Some(V::Int(*layers as i64)),
+            (Self::Sandstone { strength, .. }, "strength") => Some(V::Float(*strength)),
+            (Self::Sandstone { fluting, .. }, "fluting") => Some(V::Float(*fluting)),
+            (Self::Sandstone { weathering, .. }, "weathering") => Some(V::Float(*weathering)),
+            (Self::Sandstone { tilt_deg, .. }, "tilt_deg") => Some(V::Float(*tilt_deg)),
+            (Self::Sandstone { seed, .. }, "seed") => Some(V::Seed(*seed)),
+
+            (Self::Shear { angle_deg, .. }, "angle_deg") => Some(V::Float(*angle_deg)),
+            (Self::Shear { strength, .. }, "strength") => Some(V::Float(*strength)),
+            (Self::Shear { height_power, .. }, "height_power") => Some(V::Float(*height_power)),
+            (Self::Shear { curve, .. }, "curve") => Some(V::Float(*curve)),
+            (Self::Shear { seed, .. }, "seed") => Some(V::Seed(*seed)),
+
+            (Self::Swirl { center, .. }, "center") => Some(V::Vec2(*center)),
+            (Self::Swirl { radius, .. }, "radius") => Some(V::Float(*radius)),
+            (Self::Swirl { angle_deg, .. }, "angle_deg") => Some(V::Float(*angle_deg)),
+            (Self::Swirl { falloff, .. }, "falloff") => Some(V::Float(*falloff)),
+            (Self::Swirl { multi_vortex, .. }, "multi_vortex") => Some(V::Int(*multi_vortex as i64)),
+            (Self::Swirl { seed, .. }, "seed") => Some(V::Seed(*seed)),
+
+            (Self::SlopeWarp { strength, .. }, "strength") => Some(V::Float(*strength)),
+            (Self::SlopeWarp { slope_power, .. }, "slope_power") => Some(V::Float(*slope_power)),
+            (Self::SlopeWarp { smooth_radius, .. }, "smooth_radius") => Some(V::Float(*smooth_radius)),
+            (Self::SlopeWarp { uphill, .. }, "uphill") => Some(V::Bool(*uphill)),
+
+            (Self::SlopeBlur { mode, .. }, "mode") => Some(V::EnumIdx(match mode {
+                SlopeBlurMode::Downhill => 0,
+                SlopeBlurMode::Uphill => 1,
+                SlopeBlurMode::Both => 2,
+            })),
+            (Self::SlopeBlur { samples, .. }, "samples") => Some(V::Int(*samples as i64)),
+            (Self::SlopeBlur { radius, .. }, "radius") => Some(V::Float(*radius)),
+            (Self::SlopeBlur { strength, .. }, "strength") => Some(V::Float(*strength)),
+            (Self::SlopeBlur { slope_scale, .. }, "slope_scale") => Some(V::Float(*slope_scale)),
+
+            (Self::Aperture { mode, .. }, "mode") => Some(V::EnumIdx(match mode {
+                ApertureMode::Open => 0,
+                ApertureMode::Close => 1,
+                ApertureMode::Expand => 2,
+                ApertureMode::Shrink => 3,
+            })),
+            (Self::Aperture { radius, .. }, "radius") => Some(V::Int(*radius as i64)),
+            (Self::Aperture { strength, .. }, "strength") => Some(V::Float(*strength)),
+            (Self::Aperture { iterations, .. }, "iterations") => Some(V::Int(*iterations as i64)),
+
+            (Self::Denoise { mode, .. }, "mode") => Some(V::EnumIdx(match mode {
+                DenoiseMode::Bilateral => 0,
+                DenoiseMode::Median => 1,
+                DenoiseMode::Heal => 2,
+            })),
+            (Self::Denoise { radius, .. }, "radius") => Some(V::Int(*radius as i64)),
+            (Self::Denoise { edge_preserve, .. }, "edge_preserve") => Some(V::Float(*edge_preserve)),
+            (Self::Denoise { strength, .. }, "strength") => Some(V::Float(*strength)),
+            (Self::Denoise { iterations, .. }, "iterations") => Some(V::Int(*iterations as i64)),
+
+            (Self::Seamless { mode, .. }, "mode") => Some(V::EnumIdx(match mode {
+                SeamlessMode::MirrorBlend => 0,
+                SeamlessMode::OffsetCrossfade => 1,
+                SeamlessMode::EdgeMargin => 2,
+            })),
+            (Self::Seamless { margin, .. }, "margin") => Some(V::Float(*margin)),
+            (Self::Seamless { noise_breakup, .. }, "noise_breakup") => Some(V::Float(*noise_breakup)),
+            (Self::Seamless { seed, .. }, "seed") => Some(V::Seed(*seed)),
+
+            (Self::Shaper { mode, .. }, "mode") => Some(V::EnumIdx(match mode {
+                ShaperMode::ConcavePeaks => 0,
+                ShaperMode::ConvexDomes => 1,
+                ShaperMode::ThermalProfile => 2,
+                ShaperMode::PlateauLift => 3,
+                ShaperMode::SCurve => 4,
+            })),
+            (Self::Shaper { strength, .. }, "strength") => Some(V::Float(*strength)),
+            (Self::Shaper { exponent, .. }, "exponent") => Some(V::Float(*exponent)),
+            (Self::Shaper { midpoint, .. }, "midpoint") => Some(V::Float(*midpoint)),
+
+            (Self::Layers { mode1, .. }, "mode1") => Some(V::EnumIdx(combine_mode_to_idx(*mode1))),
+            (Self::Layers { opacity1, .. }, "opacity1") => Some(V::Float(*opacity1)),
+            (Self::Layers { mode2, .. }, "mode2") => Some(V::EnumIdx(combine_mode_to_idx(*mode2))),
+            (Self::Layers { opacity2, .. }, "opacity2") => Some(V::Float(*opacity2)),
+            (Self::Layers { mode3, .. }, "mode3") => Some(V::EnumIdx(combine_mode_to_idx(*mode3))),
+            (Self::Layers { opacity3, .. }, "opacity3") => Some(V::Float(*opacity3)),
+            (Self::Layers { smoothness, .. }, "smoothness") => Some(V::Float(*smoothness)),
+
+            (Self::MultiCombine { mode, .. }, "mode") => Some(V::EnumIdx(combine_mode_to_idx(*mode))),
+            (Self::MultiCombine { ratio, .. }, "ratio") => Some(V::Float(*ratio)),
+            (Self::MultiCombine { smoothness, .. }, "smoothness") => Some(V::Float(*smoothness)),
+            (Self::MultiCombine { equal_weight, .. }, "equal_weight") => Some(V::Bool(*equal_weight)),
+
+            (Self::Compare { op, .. }, "op") => Some(V::EnumIdx(match op {
+                CompareOp::DiffAbs => 0,
+                CompareOp::DiffSigned => 1,
+                CompareOp::GreaterThan => 2,
+                CompareOp::LessThan => 3,
+                CompareOp::Equal => 4,
+                CompareOp::Min => 5,
+                CompareOp::Max => 6,
+                CompareOp::Ratio => 7,
+            })),
+            (Self::Compare { tolerance, .. }, "tolerance") => Some(V::Float(*tolerance)),
+            (Self::Compare { gain, .. }, "gain") => Some(V::Float(*gain)),
+
+            (Self::Crumble { iterations, .. }, "iterations") => Some(V::Int(*iterations as i64)),
+            (Self::Crumble { threshold_deg, .. }, "threshold_deg") => Some(V::Float(*threshold_deg)),
+            (Self::Crumble { strength, .. }, "strength") => Some(V::Float(*strength)),
+            (Self::Crumble { roughness, .. }, "roughness") => Some(V::Float(*roughness)),
+            (Self::Crumble { talus_spread, .. }, "talus_spread") => Some(V::Float(*talus_spread)),
+            (Self::Crumble { seed, .. }, "seed") => Some(V::Seed(*seed)),
+
+            (Self::Alluvium { iterations, .. }, "iterations") => Some(V::Int(*iterations as i64)),
+            (Self::Alluvium { strength, .. }, "strength") => Some(V::Float(*strength)),
+            (Self::Alluvium { min_slope_deg, .. }, "min_slope_deg") => Some(V::Float(*min_slope_deg)),
+            (Self::Alluvium { smoothing, .. }, "smoothing") => Some(V::Float(*smoothing)),
+            (Self::Alluvium { leveling, .. }, "leveling") => Some(V::Float(*leveling)),
+
+            (Self::Anastomosis { channels, .. }, "channels") => Some(V::Int(*channels as i64)),
+            (Self::Anastomosis { braid_freq, .. }, "braid_freq") => Some(V::Float(*braid_freq)),
+            (Self::Anastomosis { depth, .. }, "depth") => Some(V::Float(*depth)),
+            (Self::Anastomosis { width, .. }, "width") => Some(V::Float(*width)),
+            (Self::Anastomosis { angle_deg, .. }, "angle_deg") => Some(V::Float(*angle_deg)),
+            (Self::Anastomosis { spread, .. }, "spread") => Some(V::Float(*spread)),
+            (Self::Anastomosis { seed, .. }, "seed") => Some(V::Seed(*seed)),
+
+            (Self::Dusting { wind_angle, .. }, "wind_angle") => Some(V::Float(*wind_angle)),
+            (Self::Dusting { amount, .. }, "amount") => Some(V::Float(*amount)),
+            (Self::Dusting { max_slope_deg, .. }, "max_slope_deg") => Some(V::Float(*max_slope_deg)),
+            (Self::Dusting { crevice_bias, .. }, "crevice_bias") => Some(V::Float(*crevice_bias)),
+            (Self::Dusting { smoothing, .. }, "smoothing") => Some(V::Float(*smoothing)),
+
+            (Self::TextureBase { slope_weight, .. }, "slope_weight") => Some(V::Float(*slope_weight)),
+            (Self::TextureBase { curvature_weight, .. }, "curvature_weight") => Some(V::Float(*curvature_weight)),
+            (Self::TextureBase { height_weight, .. }, "height_weight") => Some(V::Float(*height_weight)),
+            (Self::TextureBase { detail_scale, .. }, "detail_scale") => Some(V::Float(*detail_scale)),
+            (Self::TextureBase { detail_strength, .. }, "detail_strength") => Some(V::Float(*detail_strength)),
+            (Self::TextureBase { contrast, .. }, "contrast") => Some(V::Float(*contrast)),
+            (Self::TextureBase { seed, .. }, "seed") => Some(V::Seed(*seed)),
+
+            (Self::FlowMap { iterations, .. }, "iterations") => Some(V::Int(*iterations as i64)),
+            (Self::FlowMap { rain, .. }, "rain") => Some(V::Float(*rain)),
+            (Self::FlowMap { decay, .. }, "decay") => Some(V::Float(*decay)),
+            (Self::FlowMap { contrast, .. }, "contrast") => Some(V::Float(*contrast)),
+            (Self::FlowMap { min_slope, .. }, "min_slope") => Some(V::Float(*min_slope)),
+
+            (Self::Sunlight { azimuth_deg, .. }, "azimuth_deg") => Some(V::Float(*azimuth_deg)),
+            (Self::Sunlight { elevation_deg, .. }, "elevation_deg") => Some(V::Float(*elevation_deg)),
+            (Self::Sunlight { height_scale, .. }, "height_scale") => Some(V::Float(*height_scale)),
+            (Self::Sunlight { softness, .. }, "softness") => Some(V::Float(*softness)),
+            (Self::Sunlight { shadow_steps, .. }, "shadow_steps") => Some(V::Int(*shadow_steps as i64)),
+            (Self::Sunlight { ambient, .. }, "ambient") => Some(V::Float(*ambient)),
+
+            (Self::Peaks { radius, .. }, "radius") => Some(V::Float(*radius)),
+            (Self::Peaks { prominence, .. }, "prominence") => Some(V::Float(*prominence)),
+            (Self::Peaks { sharpness, .. }, "sharpness") => Some(V::Float(*sharpness)),
+            (Self::Peaks { min_height, .. }, "min_height") => Some(V::Float(*min_height)),
+            (Self::Peaks { ridge_mix, .. }, "ridge_mix") => Some(V::Float(*ridge_mix)),
+
+            (Self::Edge { threshold, .. }, "threshold") => Some(V::Float(*threshold)),
+            (Self::Edge { width, .. }, "width") => Some(V::Float(*width)),
+            (Self::Edge { mode, .. }, "mode") => Some(V::EnumIdx(match mode {
+                EdgeMode::Both => 0,
+                EdgeMode::Outer => 1,
+                EdgeMode::Inner => 2,
+            })),
+            (Self::Edge { feather, .. }, "feather") => Some(V::Float(*feather)),
+
+            (Self::SatMap { preset, .. }, "preset") => Some(V::EnumIdx(
+                SatMapPreset::ALL.iter().position(|p| p == preset).unwrap_or(0),
+            )),
+            (Self::SatMap { range_min, .. }, "range_min") => Some(V::Float(*range_min)),
+            (Self::SatMap { range_max, .. }, "range_max") => Some(V::Float(*range_max)),
+            (Self::SatMap { bias, .. }, "bias") => Some(V::Float(*bias)),
+            (Self::SatMap { jitter, .. }, "jitter") => Some(V::Float(*jitter)),
+            (Self::SatMap { reverse, .. }, "reverse") => Some(V::Bool(*reverse)),
+            (Self::SatMap { seed, .. }, "seed") => Some(V::Seed(*seed)),
+
+            (Self::HSL { hue_deg, .. }, "hue_deg") => Some(V::Float(*hue_deg)),
+            (Self::HSL { saturation, .. }, "saturation") => Some(V::Float(*saturation)),
+            (Self::HSL { lightness, .. }, "lightness") => Some(V::Float(*lightness)),
+            (Self::HSL { contrast, .. }, "contrast") => Some(V::Float(*contrast)),
+            (Self::HSL { gamma, .. }, "gamma") => Some(V::Float(*gamma)),
+            (Self::HSL { tint, .. }, "tint") => Some(V::ColorRgb(*tint)),
+            (Self::HSL { tint_strength, .. }, "tint_strength") => Some(V::Float(*tint_strength)),
+
+            (Self::RGBSplit { normalize }, "normalize") => Some(V::Bool(*normalize)),
+
+            (Self::Weathering { grime_strength, .. }, "grime_strength") => Some(V::Float(*grime_strength)),
+            (Self::Weathering { moss_strength, .. }, "moss_strength") => Some(V::Float(*moss_strength)),
+            (Self::Weathering { dust_strength, .. }, "dust_strength") => Some(V::Float(*dust_strength)),
+            (Self::Weathering { streak_strength, .. }, "streak_strength") => Some(V::Float(*streak_strength)),
+            (Self::Weathering { slope_max_deg, .. }, "slope_max_deg") => Some(V::Float(*slope_max_deg)),
+            (Self::Weathering { grime_color, .. }, "grime_color") => Some(V::ColorRgb(*grime_color)),
+            (Self::Weathering { moss_color, .. }, "moss_color") => Some(V::ColorRgb(*moss_color)),
+            (Self::Weathering { dust_color, .. }, "dust_color") => Some(V::ColorRgb(*dust_color)),
+
             _ => None,
         }
     }
@@ -1735,32 +2316,7 @@ impl TerrainNodeMeta for TerrainNode {
             (Self::Gradient { invert, .. }, "invert", V::Bool(v)) => *invert = v,
 
             (Self::Combine { mode, .. }, "mode", V::EnumIdx(idx)) => {
-                *mode = match idx {
-                    1 => CombineMode::Subtract,
-                    2 => CombineMode::Multiply,
-                    3 => CombineMode::Divide,
-                    4 => CombineMode::Average,
-                    5 => CombineMode::Max,
-                    6 => CombineMode::Min,
-                    7 => CombineMode::SmoothMin,
-                    8 => CombineMode::SmoothMax,
-                    9 => CombineMode::Screen,
-                    10 => CombineMode::Overlay,
-                    11 => CombineMode::Difference,
-                    12 => CombineMode::Blend,
-                    13 => CombineMode::HeightBlend,
-                    14 => CombineMode::SignedAdd,
-                    15 => CombineMode::SoftLight,
-                    16 => CombineMode::HardLight,
-                    17 => CombineMode::Exclusion,
-                    18 => CombineMode::Dodge,
-                    19 => CombineMode::Burn,
-                    20 => CombineMode::LinearLight,
-                    21 => CombineMode::PinLight,
-                    22 => CombineMode::Hypotenuse,
-                    23 => CombineMode::Power,
-                    _ => CombineMode::Add,
-                };
+                *mode = combine_mode_from_idx(idx);
             }
             (Self::Combine { ratio, .. }, "ratio", V::Float(v)) => *ratio = v,
             (Self::Combine { smoothness, .. }, "smoothness", V::Float(v)) => *smoothness = v,
@@ -1849,6 +2405,7 @@ impl TerrainNodeMeta for TerrainNode {
             }
             (Self::Transform { offset, .. }, "offset", V::Vec2(v)) => *offset = v,
             (Self::Transform { tile_mode, .. }, "tile_mode", V::Bool(v)) => *tile_mode = v,
+            (Self::Transform { clamp_edges, .. }, "clamp_edges", V::Bool(v)) => *clamp_edges = v,
             (Self::Transform { flip_x, .. }, "flip_x", V::Bool(v)) => *flip_x = v,
             (Self::Transform { flip_y, .. }, "flip_y", V::Bool(v)) => *flip_y = v,
             (Self::Transform { crop_min, .. }, "crop_min", V::Vec2(v)) => *crop_min = v,
@@ -2472,6 +3029,249 @@ impl TerrainNodeMeta for TerrainNode {
             (Self::BiomeComposer { coast_level, .. }, "coast_level", V::Float(v)) => {
                 *coast_level = v
             }
+
+            // Gaea 2 expansion set_param
+            (Self::Constant { value }, "value", V::Float(v)) => *value = v,
+
+            (Self::CraterField { count, .. }, "count", V::Int(v)) => *count = v.clamp(1, 64) as u32,
+            (Self::CraterField { min_radius, .. }, "min_radius", V::Float(v)) => *min_radius = v,
+            (Self::CraterField { max_radius, .. }, "max_radius", V::Float(v)) => *max_radius = v,
+            (Self::CraterField { depth, .. }, "depth", V::Float(v)) => *depth = v,
+            (Self::CraterField { rim_height, .. }, "rim_height", V::Float(v)) => *rim_height = v,
+            (Self::CraterField { age_soften, .. }, "age_soften", V::Float(v)) => *age_soften = v,
+            (Self::CraterField { seed, .. }, "seed", V::Seed(v)) => *seed = v,
+
+            (Self::Outcrops { scale, .. }, "scale", V::Float(v)) => *scale = v,
+            (Self::Outcrops { strength, .. }, "strength", V::Float(v)) => *strength = v,
+            (Self::Outcrops { min_slope_deg, .. }, "min_slope_deg", V::Float(v)) => *min_slope_deg = v,
+            (Self::Outcrops { sharpness, .. }, "sharpness", V::Float(v)) => *sharpness = v,
+            (Self::Outcrops { octaves, .. }, "octaves", V::Int(v)) => *octaves = v.clamp(1, 6) as u32,
+            (Self::Outcrops { strata_bias, .. }, "strata_bias", V::Float(v)) => *strata_bias = v,
+            (Self::Outcrops { seed, .. }, "seed", V::Seed(v)) => *seed = v,
+
+            (Self::Stones { scale, .. }, "scale", V::Float(v)) => *scale = v,
+            (Self::Stones { density, .. }, "density", V::Float(v)) => *density = v,
+            (Self::Stones { height, .. }, "height", V::Float(v)) => *height = v,
+            (Self::Stones { min_slope_deg, .. }, "min_slope_deg", V::Float(v)) => *min_slope_deg = v,
+            (Self::Stones { max_slope_deg, .. }, "max_slope_deg", V::Float(v)) => *max_slope_deg = v,
+            (Self::Stones { angularity, .. }, "angularity", V::Float(v)) => *angularity = v,
+            (Self::Stones { embed, .. }, "embed", V::Float(v)) => *embed = v,
+            (Self::Stones { seed, .. }, "seed", V::Seed(v)) => *seed = v,
+
+            (Self::FractalTerraces { steps, .. }, "steps", V::Int(v)) => *steps = v.clamp(2, 48) as u32,
+            (Self::FractalTerraces { strength, .. }, "strength", V::Float(v)) => *strength = v,
+            (Self::FractalTerraces { sharpness, .. }, "sharpness", V::Float(v)) => *sharpness = v,
+            (Self::FractalTerraces { warp_strength, .. }, "warp_strength", V::Float(v)) => *warp_strength = v,
+            (Self::FractalTerraces { warp_scale, .. }, "warp_scale", V::Float(v)) => *warp_scale = v,
+            (Self::FractalTerraces { jitter, .. }, "jitter", V::Float(v)) => *jitter = v,
+            (Self::FractalTerraces { seed, .. }, "seed", V::Seed(v)) => *seed = v,
+
+            (Self::Sandstone { layers, .. }, "layers", V::Int(v)) => *layers = v.clamp(4, 64) as u32,
+            (Self::Sandstone { strength, .. }, "strength", V::Float(v)) => *strength = v,
+            (Self::Sandstone { fluting, .. }, "fluting", V::Float(v)) => *fluting = v,
+            (Self::Sandstone { weathering, .. }, "weathering", V::Float(v)) => *weathering = v,
+            (Self::Sandstone { tilt_deg, .. }, "tilt_deg", V::Float(v)) => *tilt_deg = v,
+            (Self::Sandstone { seed, .. }, "seed", V::Seed(v)) => *seed = v,
+
+            (Self::Shear { angle_deg, .. }, "angle_deg", V::Float(v)) => *angle_deg = v,
+            (Self::Shear { strength, .. }, "strength", V::Float(v)) => *strength = v,
+            (Self::Shear { height_power, .. }, "height_power", V::Float(v)) => *height_power = v,
+            (Self::Shear { curve, .. }, "curve", V::Float(v)) => *curve = v,
+            (Self::Shear { seed, .. }, "seed", V::Seed(v)) => *seed = v,
+
+            (Self::Swirl { center, .. }, "center", V::Vec2(v)) => *center = v,
+            (Self::Swirl { radius, .. }, "radius", V::Float(v)) => *radius = v,
+            (Self::Swirl { angle_deg, .. }, "angle_deg", V::Float(v)) => *angle_deg = v,
+            (Self::Swirl { falloff, .. }, "falloff", V::Float(v)) => *falloff = v,
+            (Self::Swirl { multi_vortex, .. }, "multi_vortex", V::Int(v)) => *multi_vortex = v.clamp(1, 6) as u32,
+            (Self::Swirl { seed, .. }, "seed", V::Seed(v)) => *seed = v,
+
+            (Self::SlopeWarp { strength, .. }, "strength", V::Float(v)) => *strength = v,
+            (Self::SlopeWarp { slope_power, .. }, "slope_power", V::Float(v)) => *slope_power = v,
+            (Self::SlopeWarp { smooth_radius, .. }, "smooth_radius", V::Float(v)) => *smooth_radius = v,
+            (Self::SlopeWarp { uphill, .. }, "uphill", V::Bool(v)) => *uphill = v,
+
+            (Self::SlopeBlur { mode, .. }, "mode", V::EnumIdx(idx)) => {
+                *mode = match idx {
+                    1 => SlopeBlurMode::Uphill,
+                    2 => SlopeBlurMode::Both,
+                    _ => SlopeBlurMode::Downhill,
+                };
+            }
+            (Self::SlopeBlur { samples, .. }, "samples", V::Int(v)) => *samples = v.clamp(2, 16) as u32,
+            (Self::SlopeBlur { radius, .. }, "radius", V::Float(v)) => *radius = v,
+            (Self::SlopeBlur { strength, .. }, "strength", V::Float(v)) => *strength = v,
+            (Self::SlopeBlur { slope_scale, .. }, "slope_scale", V::Float(v)) => *slope_scale = v,
+
+            (Self::Aperture { mode, .. }, "mode", V::EnumIdx(idx)) => {
+                *mode = match idx {
+                    1 => ApertureMode::Close,
+                    2 => ApertureMode::Expand,
+                    3 => ApertureMode::Shrink,
+                    _ => ApertureMode::Open,
+                };
+            }
+            (Self::Aperture { radius, .. }, "radius", V::Int(v)) => *radius = v.clamp(1, 6) as u32,
+            (Self::Aperture { strength, .. }, "strength", V::Float(v)) => *strength = v,
+            (Self::Aperture { iterations, .. }, "iterations", V::Int(v)) => *iterations = v.clamp(1, 6) as u32,
+
+            (Self::Denoise { mode, .. }, "mode", V::EnumIdx(idx)) => {
+                *mode = match idx {
+                    1 => DenoiseMode::Median,
+                    2 => DenoiseMode::Heal,
+                    _ => DenoiseMode::Bilateral,
+                };
+            }
+            (Self::Denoise { radius, .. }, "radius", V::Int(v)) => *radius = v.clamp(1, 4) as u32,
+            (Self::Denoise { edge_preserve, .. }, "edge_preserve", V::Float(v)) => *edge_preserve = v,
+            (Self::Denoise { strength, .. }, "strength", V::Float(v)) => *strength = v,
+            (Self::Denoise { iterations, .. }, "iterations", V::Int(v)) => *iterations = v.clamp(1, 6) as u32,
+
+            (Self::Seamless { mode, .. }, "mode", V::EnumIdx(idx)) => {
+                *mode = match idx {
+                    1 => SeamlessMode::OffsetCrossfade,
+                    2 => SeamlessMode::EdgeMargin,
+                    _ => SeamlessMode::MirrorBlend,
+                };
+            }
+            (Self::Seamless { margin, .. }, "margin", V::Float(v)) => *margin = v,
+            (Self::Seamless { noise_breakup, .. }, "noise_breakup", V::Float(v)) => *noise_breakup = v,
+            (Self::Seamless { seed, .. }, "seed", V::Seed(v)) => *seed = v,
+
+            (Self::Shaper { mode, .. }, "mode", V::EnumIdx(idx)) => {
+                *mode = match idx {
+                    1 => ShaperMode::ConvexDomes,
+                    2 => ShaperMode::ThermalProfile,
+                    3 => ShaperMode::PlateauLift,
+                    4 => ShaperMode::SCurve,
+                    _ => ShaperMode::ConcavePeaks,
+                };
+            }
+            (Self::Shaper { strength, .. }, "strength", V::Float(v)) => *strength = v,
+            (Self::Shaper { exponent, .. }, "exponent", V::Float(v)) => *exponent = v,
+            (Self::Shaper { midpoint, .. }, "midpoint", V::Float(v)) => *midpoint = v,
+
+            (Self::Layers { mode1, .. }, "mode1", V::EnumIdx(idx)) => *mode1 = combine_mode_from_idx(idx),
+            (Self::Layers { opacity1, .. }, "opacity1", V::Float(v)) => *opacity1 = v,
+            (Self::Layers { mode2, .. }, "mode2", V::EnumIdx(idx)) => *mode2 = combine_mode_from_idx(idx),
+            (Self::Layers { opacity2, .. }, "opacity2", V::Float(v)) => *opacity2 = v,
+            (Self::Layers { mode3, .. }, "mode3", V::EnumIdx(idx)) => *mode3 = combine_mode_from_idx(idx),
+            (Self::Layers { opacity3, .. }, "opacity3", V::Float(v)) => *opacity3 = v,
+            (Self::Layers { smoothness, .. }, "smoothness", V::Float(v)) => *smoothness = v,
+
+            (Self::MultiCombine { mode, .. }, "mode", V::EnumIdx(idx)) => *mode = combine_mode_from_idx(idx),
+            (Self::MultiCombine { ratio, .. }, "ratio", V::Float(v)) => *ratio = v,
+            (Self::MultiCombine { smoothness, .. }, "smoothness", V::Float(v)) => *smoothness = v,
+            (Self::MultiCombine { equal_weight, .. }, "equal_weight", V::Bool(v)) => *equal_weight = v,
+
+            (Self::Compare { op, .. }, "op", V::EnumIdx(idx)) => {
+                *op = match idx {
+                    1 => CompareOp::DiffSigned,
+                    2 => CompareOp::GreaterThan,
+                    3 => CompareOp::LessThan,
+                    4 => CompareOp::Equal,
+                    5 => CompareOp::Min,
+                    6 => CompareOp::Max,
+                    7 => CompareOp::Ratio,
+                    _ => CompareOp::DiffAbs,
+                };
+            }
+            (Self::Compare { tolerance, .. }, "tolerance", V::Float(v)) => *tolerance = v,
+            (Self::Compare { gain, .. }, "gain", V::Float(v)) => *gain = v,
+
+            (Self::Crumble { iterations, .. }, "iterations", V::Int(v)) => *iterations = v.clamp(1, 64) as u32,
+            (Self::Crumble { threshold_deg, .. }, "threshold_deg", V::Float(v)) => *threshold_deg = v,
+            (Self::Crumble { strength, .. }, "strength", V::Float(v)) => *strength = v,
+            (Self::Crumble { roughness, .. }, "roughness", V::Float(v)) => *roughness = v,
+            (Self::Crumble { talus_spread, .. }, "talus_spread", V::Float(v)) => *talus_spread = v,
+            (Self::Crumble { seed, .. }, "seed", V::Seed(v)) => *seed = v,
+
+            (Self::Alluvium { iterations, .. }, "iterations", V::Int(v)) => *iterations = v.clamp(1, 64) as u32,
+            (Self::Alluvium { strength, .. }, "strength", V::Float(v)) => *strength = v,
+            (Self::Alluvium { min_slope_deg, .. }, "min_slope_deg", V::Float(v)) => *min_slope_deg = v,
+            (Self::Alluvium { smoothing, .. }, "smoothing", V::Float(v)) => *smoothing = v,
+            (Self::Alluvium { leveling, .. }, "leveling", V::Float(v)) => *leveling = v,
+
+            (Self::Anastomosis { channels, .. }, "channels", V::Int(v)) => *channels = v.clamp(2, 10) as u32,
+            (Self::Anastomosis { braid_freq, .. }, "braid_freq", V::Float(v)) => *braid_freq = v,
+            (Self::Anastomosis { depth, .. }, "depth", V::Float(v)) => *depth = v,
+            (Self::Anastomosis { width, .. }, "width", V::Float(v)) => *width = v,
+            (Self::Anastomosis { angle_deg, .. }, "angle_deg", V::Float(v)) => *angle_deg = v,
+            (Self::Anastomosis { spread, .. }, "spread", V::Float(v)) => *spread = v,
+            (Self::Anastomosis { seed, .. }, "seed", V::Seed(v)) => *seed = v,
+
+            (Self::Dusting { wind_angle, .. }, "wind_angle", V::Float(v)) => *wind_angle = v,
+            (Self::Dusting { amount, .. }, "amount", V::Float(v)) => *amount = v,
+            (Self::Dusting { max_slope_deg, .. }, "max_slope_deg", V::Float(v)) => *max_slope_deg = v,
+            (Self::Dusting { crevice_bias, .. }, "crevice_bias", V::Float(v)) => *crevice_bias = v,
+            (Self::Dusting { smoothing, .. }, "smoothing", V::Float(v)) => *smoothing = v,
+
+            (Self::TextureBase { slope_weight, .. }, "slope_weight", V::Float(v)) => *slope_weight = v,
+            (Self::TextureBase { curvature_weight, .. }, "curvature_weight", V::Float(v)) => *curvature_weight = v,
+            (Self::TextureBase { height_weight, .. }, "height_weight", V::Float(v)) => *height_weight = v,
+            (Self::TextureBase { detail_scale, .. }, "detail_scale", V::Float(v)) => *detail_scale = v,
+            (Self::TextureBase { detail_strength, .. }, "detail_strength", V::Float(v)) => *detail_strength = v,
+            (Self::TextureBase { contrast, .. }, "contrast", V::Float(v)) => *contrast = v,
+            (Self::TextureBase { seed, .. }, "seed", V::Seed(v)) => *seed = v,
+
+            (Self::FlowMap { iterations, .. }, "iterations", V::Int(v)) => *iterations = v.clamp(4, 128) as u32,
+            (Self::FlowMap { rain, .. }, "rain", V::Float(v)) => *rain = v,
+            (Self::FlowMap { decay, .. }, "decay", V::Float(v)) => *decay = v,
+            (Self::FlowMap { contrast, .. }, "contrast", V::Float(v)) => *contrast = v,
+            (Self::FlowMap { min_slope, .. }, "min_slope", V::Float(v)) => *min_slope = v,
+
+            (Self::Sunlight { azimuth_deg, .. }, "azimuth_deg", V::Float(v)) => *azimuth_deg = v,
+            (Self::Sunlight { elevation_deg, .. }, "elevation_deg", V::Float(v)) => *elevation_deg = v,
+            (Self::Sunlight { height_scale, .. }, "height_scale", V::Float(v)) => *height_scale = v,
+            (Self::Sunlight { softness, .. }, "softness", V::Float(v)) => *softness = v,
+            (Self::Sunlight { shadow_steps, .. }, "shadow_steps", V::Int(v)) => *shadow_steps = v.clamp(8, 48) as u32,
+            (Self::Sunlight { ambient, .. }, "ambient", V::Float(v)) => *ambient = v,
+
+            (Self::Peaks { radius, .. }, "radius", V::Float(v)) => *radius = v,
+            (Self::Peaks { prominence, .. }, "prominence", V::Float(v)) => *prominence = v,
+            (Self::Peaks { sharpness, .. }, "sharpness", V::Float(v)) => *sharpness = v,
+            (Self::Peaks { min_height, .. }, "min_height", V::Float(v)) => *min_height = v,
+            (Self::Peaks { ridge_mix, .. }, "ridge_mix", V::Float(v)) => *ridge_mix = v,
+
+            (Self::Edge { threshold, .. }, "threshold", V::Float(v)) => *threshold = v,
+            (Self::Edge { width, .. }, "width", V::Float(v)) => *width = v,
+            (Self::Edge { mode, .. }, "mode", V::EnumIdx(idx)) => {
+                *mode = match idx {
+                    1 => EdgeMode::Outer,
+                    2 => EdgeMode::Inner,
+                    _ => EdgeMode::Both,
+                };
+            }
+            (Self::Edge { feather, .. }, "feather", V::Float(v)) => *feather = v,
+
+            (Self::SatMap { preset, .. }, "preset", V::EnumIdx(idx)) => {
+                *preset = SatMapPreset::ALL.get(idx).copied().unwrap_or(SatMapPreset::Alpine);
+            }
+            (Self::SatMap { range_min, .. }, "range_min", V::Float(v)) => *range_min = v,
+            (Self::SatMap { range_max, .. }, "range_max", V::Float(v)) => *range_max = v,
+            (Self::SatMap { bias, .. }, "bias", V::Float(v)) => *bias = v,
+            (Self::SatMap { jitter, .. }, "jitter", V::Float(v)) => *jitter = v,
+            (Self::SatMap { reverse, .. }, "reverse", V::Bool(v)) => *reverse = v,
+            (Self::SatMap { seed, .. }, "seed", V::Seed(v)) => *seed = v,
+
+            (Self::HSL { hue_deg, .. }, "hue_deg", V::Float(v)) => *hue_deg = v,
+            (Self::HSL { saturation, .. }, "saturation", V::Float(v)) => *saturation = v,
+            (Self::HSL { lightness, .. }, "lightness", V::Float(v)) => *lightness = v,
+            (Self::HSL { contrast, .. }, "contrast", V::Float(v)) => *contrast = v,
+            (Self::HSL { gamma, .. }, "gamma", V::Float(v)) => *gamma = v,
+            (Self::HSL { tint, .. }, "tint", V::ColorRgb(v)) => *tint = v,
+            (Self::HSL { tint_strength, .. }, "tint_strength", V::Float(v)) => *tint_strength = v,
+
+            (Self::RGBSplit { normalize }, "normalize", V::Bool(v)) => *normalize = v,
+
+            (Self::Weathering { grime_strength, .. }, "grime_strength", V::Float(v)) => *grime_strength = v,
+            (Self::Weathering { moss_strength, .. }, "moss_strength", V::Float(v)) => *moss_strength = v,
+            (Self::Weathering { dust_strength, .. }, "dust_strength", V::Float(v)) => *dust_strength = v,
+            (Self::Weathering { streak_strength, .. }, "streak_strength", V::Float(v)) => *streak_strength = v,
+            (Self::Weathering { slope_max_deg, .. }, "slope_max_deg", V::Float(v)) => *slope_max_deg = v,
+            (Self::Weathering { grime_color, .. }, "grime_color", V::ColorRgb(v)) => *grime_color = v,
+            (Self::Weathering { moss_color, .. }, "moss_color", V::ColorRgb(v)) => *moss_color = v,
+            (Self::Weathering { dust_color, .. }, "dust_color", V::ColorRgb(v)) => *dust_color = v,
 
             _ => return false,
         }
