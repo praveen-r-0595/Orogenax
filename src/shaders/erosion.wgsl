@@ -101,6 +101,55 @@ fn bilerp_pyr_c(src_res: u32, uv: vec2<f32>) -> f32 {
     return mix(mix(a, b, f.x), mix(d, e, f.x), f.y);
 }
 
+fn pyr_bspline_weights(t: f32) -> vec4<f32> {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return vec4<f32>(
+        (1.0 - 3.0 * t + 3.0 * t2 - t3) / 6.0,
+        (4.0 - 6.0 * t2 + 3.0 * t3) / 6.0,
+        (1.0 + 3.0 * t + 3.0 * t2 - 3.0 * t3) / 6.0,
+        t3 / 6.0,
+    );
+}
+
+fn bspline_pyr_b(src_res: u32, uv: vec2<f32>) -> f32 {
+    let max_i = i32(src_res) - 1;
+    let p = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * f32(max_i);
+    let i0 = vec2<i32>(floor(p));
+    let f = fract(p);
+    let wx = pyr_bspline_weights(f.x);
+    let wy = pyr_bspline_weights(f.y);
+    var sum = 0.0;
+    for (var dy = -1; dy <= 2; dy = dy + 1) {
+        let sy = u32(clamp(i0.y + dy, 0, max_i));
+        let wy_k = wy[u32(dy + 1)];
+        for (var dx = -1; dx <= 2; dx = dx + 1) {
+            let sx = u32(clamp(i0.x + dx, 0, max_i));
+            sum = sum + pyr_src_b[sy * src_res + sx] * (wx[u32(dx + 1)] * wy_k);
+        }
+    }
+    return sum;
+}
+
+fn bspline_pyr_c(src_res: u32, uv: vec2<f32>) -> f32 {
+    let max_i = i32(src_res) - 1;
+    let p = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * f32(max_i);
+    let i0 = vec2<i32>(floor(p));
+    let f = fract(p);
+    let wx = pyr_bspline_weights(f.x);
+    let wy = pyr_bspline_weights(f.y);
+    var sum = 0.0;
+    for (var dy = -1; dy <= 2; dy = dy + 1) {
+        let sy = u32(clamp(i0.y + dy, 0, max_i));
+        let wy_k = wy[u32(dy + 1)];
+        for (var dx = -1; dx <= 2; dx = dx + 1) {
+            let sx = u32(clamp(i0.x + dx, 0, max_i));
+            sum = sum + pyr_src_c[sy * src_res + sx] * (wx[u32(dx + 1)] * wy_k);
+        }
+    }
+    return sum;
+}
+
 // dst = fine_base + (upsample(coarse_new) - upsample(coarse_orig)) * p0.x
 // uniforms.u = (dst_res, coarse_res, _, _), uniforms.p0.x = delta_weight
 @compute @workgroup_size(16, 16, 1)
@@ -111,8 +160,8 @@ fn cs_field_upsample_delta(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.y * dst_res + gid.x;
     let uv = vec2<f32>(f32(gid.x), f32(gid.y)) / max(f32(dst_res - 1u), 1.0);
     let base_fine = pyr_src_a[idx];
-    let c_new = bilerp_pyr_b(coarse_res, uv);
-    let c_orig = bilerp_pyr_c(coarse_res, uv);
+    let c_new = bspline_pyr_b(coarse_res, uv);
+    let c_orig = bspline_pyr_c(coarse_res, uv);
     let w = select(1.0, uniforms.p0.x, uniforms.p0.x > 0.0);
     pyr_dst[idx] = clamp(base_fine + (c_new - c_orig) * w, -2.0, 4.0);
 }
@@ -209,10 +258,10 @@ fn cs_hydraulic_flux(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let dt = 0.08;
     let pipe_accel = 9.81;
-    let damp = 0.80;
+    let damp = 0.72;
     let inv_sqrt2 = 0.70710678;
     // Gentle resolution scaling so pipe velocity remains CFL-stable across pyramid levels.
-    let res_scale = clamp(f32(res) / 256.0, 0.4, 2.5);
+    let res_scale = clamp(f32(res) / 256.0, 0.4, 1.4);
     let rain_dt = get_rain(idx) * dt;
     let w_here = flux_w[idx] + rain_dt;
     let h_total = flux_h[idx] + w_here;
@@ -404,8 +453,8 @@ fn cs_hydraulic_erode(@builtin(global_invocation_id) gid: vec3<u32>) {
     var ds_b = 0.0;
 
     // Anti-spike budget: a cell cannot dig below its lowest neighbor or pile above its highest neighbor.
-    let max_erode = 0.30 * max(h - h_min, 0.0);
-    let max_dep = 0.30 * max(h_max - h, 0.0) + 0.0025 * (1.0 - sin_alpha);
+    let max_erode = 0.22 * max(h - h_min, 0.0);
+    let max_dep = 0.22 * max(h_max - h, 0.0) + 0.002 * (1.0 - sin_alpha);
     var rem_erode = max_erode;
     var rem_dep = max_dep;
 

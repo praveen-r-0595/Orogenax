@@ -27,12 +27,9 @@ fn hash2_f32(ix: i32, iy: i32, seed: u32) -> f32 {
 }
 
 fn grad2(ix: i32, iy: i32, fx: f32, fy: f32, seed: u32) -> f32 {
-    let h = hash2_u32(ix, iy, seed) & 7u;
-    let u = select(fy, fx, h < 4u);
-    let v = select(fx, fy, h < 4u);
-    let s1 = select(u, -u, (h & 1u) != 0u);
-    let s2 = select(v, -v, (h & 2u) != 0u);
-    return s1 + s2;
+    let h = hash2_u32(ix, iy, seed) & 15u;
+    let ang = f32(h) * 0.3926990817; // 2*PI / 16
+    return cos(ang) * fx + sin(ang) * fy;
 }
 
 fn fade(t: f32) -> f32 {
@@ -52,20 +49,20 @@ fn perlin2d(p: vec2<f32>, seed: u32) -> f32 {
 
     let nx0 = mix(n00, n10, u);
     let nx1 = mix(n01, n11, u);
-    return clamp(mix(nx0, nx1, v) * 0.5 + 0.5, 0.0, 1.0);
+    return clamp(mix(nx0, nx1, v) * 0.70710678 + 0.5, 0.0, 1.0);
 }
 
 fn fbm2d(p: vec2<f32>, octaves: u32, persistence: f32, lacunarity: f32, seed: u32) -> f32 {
     var sum = 0.0;
     var amp = 0.5;
-    var freq = 1.0;
+    var q = p;
     var norm = 0.0;
     let oct = min(octaves, 12u);
     for (var i = 0u; i < oct; i = i + 1u) {
-        sum = sum + perlin2d(p * freq, seed + i * 37u) * amp;
+        sum = sum + perlin2d(q, seed + i * 37u) * amp;
         norm = norm + amp;
         amp = amp * persistence;
-        freq = freq * lacunarity;
+        q = vec2<f32>(q.x * 0.8 - q.y * 0.6, q.x * 0.6 + q.y * 0.8) * lacunarity;
     }
     return sum / max(norm, 1e-5);
 }
@@ -73,20 +70,20 @@ fn fbm2d(p: vec2<f32>, octaves: u32, persistence: f32, lacunarity: f32, seed: u3
 fn ridged2d(p: vec2<f32>, octaves: u32, lacunarity: f32, gain: f32, sharpness: f32, seed: u32) -> f32 {
     var sum = 0.0;
     var amp = 0.5;
-    var freq = 1.0;
+    var q = p;
     var weight = 1.0;
     var norm = 0.0;
     let oct = min(octaves, 12u);
     for (var i = 0u; i < oct; i = i + 1u) {
-        var n = perlin2d(p * freq, seed + i * 53u);
-        var signal = 1.0 - abs(n * 2.0 - 1.0);
-        signal = pow(clamp(signal, 0.0, 1.0), max(sharpness, 0.1));
-        signal = signal * weight;
-        weight = clamp(signal * 1.8, 0.0, 1.0);
+        let n = perlin2d(q, seed + i * 53u);
+        let d = n * 2.0 - 1.0;
+        var signal = max(1.0 - sqrt(d * d + 0.008), 0.0);
+        signal = pow(clamp(signal, 0.0, 1.0), max(sharpness, 0.1)) * weight;
+        weight = 1.0 - exp(-signal * 2.4);
         sum = sum + signal * amp;
         norm = norm + amp;
         amp = amp * gain;
-        freq = freq * lacunarity;
+        q = vec2<f32>(q.x * 0.8 - q.y * 0.6, q.x * 0.6 + q.y * 0.8) * lacunarity;
     }
     return clamp(sum / max(norm, 1e-5), 0.0, 1.0);
 }

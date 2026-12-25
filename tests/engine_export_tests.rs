@@ -3585,20 +3585,22 @@ fn test_exp02_adaptive_mesh_lods_skirts_and_collision() {
     };
 
     let mesh = build_adaptive_terrain_mesh(&heights, 128, 128, &opts, 2048.0, 400.0);
+    let mut no_skirt_opts = opts.clone();
+    no_skirt_opts.skirt_depth_m = 0.0;
+    let mesh_no_skirt = build_adaptive_terrain_mesh(&heights, 128, 128, &no_skirt_opts, 2048.0, 400.0);
     assert!(mesh.positions.len() > 25);
+    assert!(mesh.positions.len() > mesh_no_skirt.positions.len());
     assert_eq!(mesh.indices.len() % 3, 0);
     assert!(mesh.colors.as_ref().is_some_and(|c| c.len() == mesh.positions.len()));
-    let mut min_boundary_y = f32::INFINITY;
-    for y in 0..128usize {
-        for x in 0..128usize {
-            if x == 0 || x == 127 || y == 0 || y == 127 {
-                min_boundary_y = min_boundary_y.min(heights[y * 128 + x] * 400.0);
-            }
-        }
-    }
+    let min_mesh_boundary_y = mesh_no_skirt
+        .positions
+        .iter()
+        .filter(|p| p[0].abs() >= 1023.5 || p[2].abs() >= 1023.5)
+        .map(|p| p[1])
+        .fold(f32::INFINITY, f32::min);
     assert!(
-        mesh.pos_min[1] <= min_boundary_y - 10.5,
-        "Expected watertight skirt extending 12m below min_boundary_y={min_boundary_y}, got pos_min[1]={}",
+        mesh.pos_min[1] <= (min_mesh_boundary_y - 12.0) + 1e-3,
+        "Expected watertight skirt extending 12m below min_mesh_boundary_y={min_mesh_boundary_y}, got pos_min[1]={}",
         mesh.pos_min[1]
     );
 

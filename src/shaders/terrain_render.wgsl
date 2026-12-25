@@ -234,7 +234,7 @@ fn interleaved_gradient_noise(pixel: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
 }
 
-fn eval_sky(dir_in: vec3<f32>, sun: vec3<f32>, env_id: u32, light_mode: f32) -> vec3<f32> {
+fn eval_sky_ex(dir_in: vec3<f32>, sun: vec3<f32>, env_id: u32, light_mode: f32, include_sharp: bool) -> vec3<f32> {
     let dir = normalize(dir_in);
     let y = clamp(dir.y, -1.0, 1.0);
     let up_t = pow(clamp(y, 0.0, 1.0), 0.52);
@@ -307,7 +307,7 @@ fn eval_sky(dir_in: vec3<f32>, sun: vec3<f32>, env_id: u32, light_mode: f32) -> 
     }
 
     // Subtle procedural cirrus streaks on atmospheric sky domes
-    if ((env_id == 0u || env_id == 1u || env_id == 5u) && dir.y > 0.05) {
+    if (include_sharp && (env_id == 0u || env_id == 1u || env_id == 5u) && dir.y > 0.05) {
         let cloud_uv = dir.xz / (dir.y + 0.18) * 1.4 + vec2<f32>(u.extra.x * 0.004, 0.0);
         let c = smoothstep(0.54, 0.88, fbm2(cloud_uv));
         let cloud_col = mix(horizon * 1.25, sun_glow_col * 1.1, pow(sun_dot, 2.0) * 0.5);
@@ -315,7 +315,7 @@ fn eval_sky(dir_in: vec3<f32>, sun: vec3<f32>, env_id: u32, light_mode: f32) -> 
     }
 
     // Faint starfield for Moonlight
-    if (env_id == 4u && dir.y > 0.08) {
+    if (include_sharp && env_id == 4u && dir.y > 0.08) {
         let star_cell = floor(dir.xz / max(dir.y, 0.12) * 110.0);
         let s = hash2_pbr(vec2<i32>(star_cell));
         if (s > 0.9965) {
@@ -324,13 +324,22 @@ fn eval_sky(dir_in: vec3<f32>, sun: vec3<f32>, env_id: u32, light_mode: f32) -> 
         }
     }
 
-    // Horizon warm scatter & Mie sun/moon halo
+    // Horizon warm scatter & Mie sun/moon halo (exclude pinpoint solar disc for rough IBL)
     col = col + horizon * horizon_t * 0.14;
-    let mie = pow(sun_dot, 6.0) * mie_strength + pow(sun_dot, 48.0) * mie_strength * 1.1;
-    let disc = smoothstep(0.9991, 0.99975, sun_dot) * disc_strength;
-    col = col + sun_glow_col * (mie + disc) * smoothstep(-0.08, 0.12, dir.y);
+    if (include_sharp) {
+        let mie = pow(sun_dot, 6.0) * mie_strength + pow(sun_dot, 48.0) * mie_strength * 1.1;
+        let disc = smoothstep(0.9991, 0.99975, sun_dot) * disc_strength;
+        col = col + sun_glow_col * (mie + disc) * smoothstep(-0.08, 0.12, dir.y);
+    } else {
+        let soft_mie = pow(sun_dot, 6.0) * mie_strength * 0.5;
+        col = col + sun_glow_col * soft_mie * smoothstep(-0.08, 0.12, dir.y);
+    }
 
     return max(col, vec3<f32>(0.0));
+}
+
+fn eval_sky(dir_in: vec3<f32>, sun: vec3<f32>, env_id: u32, light_mode: f32) -> vec3<f32> {
+    return eval_sky_ex(dir_in, sun, env_id, light_mode, true);
 }
 
 fn env_sun_color(env_id: u32, sun_y: f32) -> vec3<f32> {
@@ -556,14 +565,14 @@ fn triplanar_rock_and_detail(world_pos: vec3<f32>, n: vec3<f32>, tile: f32) -> v
     let fine_z = vnoise2(wp.xy * 42.0);
     let fine = fine_x * w.x + fine_y * w.y + fine_z * w.z;
 
-    let strata = sin(wp.y * 38.0 + grain * 4.2) * 0.5 + 0.5;
+    let strata = fbm2(vec2<f32>(wp.x + wp.z, wp.y * 6.0) * 5.5 + vec2<f32>(grain * 2.2, fine * 1.4));
     let rock_dark = vec3<f32>(0.055, 0.052, 0.050);
     let rock_mid = vec3<f32>(0.165, 0.155, 0.145);
     let rock_warm = vec3<f32>(0.24, 0.20, 0.17);
     var rock = mix(rock_dark, rock_mid, clamp(grain * 0.75 + strata * 0.35, 0.0, 1.0));
     rock = mix(rock, rock_warm, fine * 0.28);
 
-    let bump = (fine - 0.5) * 0.6 + (strata - 0.5) * 0.4;
+    let bump = (fine - 0.5) * 0.55 + (strata - 0.5) * 0.25;
     return vec4<f32>(rock, bump);
 }
 
@@ -819,7 +828,7 @@ fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
         // Sculptural Clay (3-point lighting + strong cavity AO + soft shadows)
         let clay = vec3<f32>(0.52, 0.495, 0.465);
         let rim = pow(1.0 - max(dot(n_detail, view_dir), 0.0), 3.0) * 0.22;
-        let sky_fill = eval_sky(n_detail, sun, env_id, u.params1.w) * 0.72;
+        let sky_fill = eval_sky_ex(n_detail, sun, env_id, u.params1.w, false) * 0.72;
         let direct = brdf_ggx(n_detail, view_dir, sun, clay, 0.72) * sun_col * sun_shadow * 1.15;
         let ambient = clay * (sky_fill + vec3<f32>(0.08, 0.08, 0.085)) * ao;
         let lit = direct + ambient + vec3<f32>(rim * ao * 0.38);
@@ -842,7 +851,7 @@ fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
             let col_broken = clamp(mapped_lin * breakup, vec3<f32>(0.0), vec3<f32>(1.0));
             surf_albedo = mix(col_broken, rock_col, rock_mix * 0.28);
             let luma = dot(surf_albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
-            rough = clamp(mix(0.92, 0.62, smoothstep(0.68, 0.96, luma)) + rock_mix * 0.06, 0.58, 0.96);
+            rough = clamp(mix(0.95, 0.78, smoothstep(0.68, 0.96, luma)) + rock_mix * 0.04, 0.76, 0.97);
         } else {
             // Rich default multi-zone alpine surface when no Color node is connected
             let meadow = srgb_to_linear(vec3<f32>(0.24, 0.34, 0.18));
@@ -859,22 +868,23 @@ fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
                 * smoothstep(0.58, 0.84, n.y);
             surf_albedo = mix(ground_col, rock_col, rock_mix * 0.92);
             surf_albedo = mix(surf_albedo, snow, snow_line);
-            rough = mix(0.88, 0.78, rock_mix);
-            rough = mix(rough, 0.38, snow_line);
+            rough = mix(0.90, 0.84, rock_mix);
+            rough = mix(rough, 0.74, snow_line);
         }
 
         // Ambient Occlusion micro-crevice darkening (subtle tint in deep valleys)
         let ao_tint = mix(vec3<f32>(0.32, 0.36, 0.44), vec3<f32>(1.0), ao);
         let direct = brdf_ggx(n_detail, view_dir, sun, surf_albedo, rough) * sun_col * sun_shadow;
 
-        let sky_irr = eval_sky(n_detail, sun, env_id, u.params1.w);
+        let sky_irr = eval_sky_ex(n_detail, sun, env_id, u.params1.w, false);
         let refl_dir = reflect(-view_dir, n_detail);
-        let sky_spec = eval_sky(refl_dir, sun, env_id, u.params1.w);
+        let ibl_dir = normalize(mix(refl_dir, n_detail, rough * rough));
+        let sky_spec = eval_sky_ex(ibl_dir, sun, env_id, u.params1.w, false);
         let fresnel_ibl = 0.04 + 0.96 * pow(1.0 - max(dot(n_detail, view_dir), 0.0), 5.0);
         let ground_bounce = sun_col * 0.075 * max(-n_detail.y * 0.5 + 0.5, 0.0);
 
         let ibl_diff = surf_albedo * (sky_irr * 0.68 + ground_bounce) * ao_tint;
-        let ibl_spec = sky_spec * fresnel_ibl * pow(1.0 - rough, 2.0) * 0.24 * ao;
+        let ibl_spec = sky_spec * fresnel_ibl * pow(1.0 - rough, 2.0) * 0.12 * ao;
         var lit = direct + ibl_diff + ibl_spec;
 
         // Aerial perspective atmospheric fog (disabled when fog_density == 0)

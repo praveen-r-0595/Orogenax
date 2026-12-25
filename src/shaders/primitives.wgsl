@@ -207,30 +207,31 @@ fn cs_noise(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var sum = 0.0;
     var amp = 0.5;
-    var freq = 1.0;
+    var q = p_base;
     var norm = 0.0;
     var weight = 1.0;
     var deriv_acc = 0.0;
 
     for (var i = 0u; i < octaves; i = i + 1u) {
         let s_i = seed + i * 43u;
-        let q = p_base * freq;
         let raw = sample_basis2d(q, basis, angle_rad, s_i);
         var term = raw;
 
         if (fractal == 2u) {
             // Ridged
-            let r = 1.0 - abs(raw * 2.0 - 1.0);
+            let d = raw * 2.0 - 1.0;
+            let r = max(1.0 - sqrt(d * d + 0.008), 0.0);
             let sq = r * r * weight;
-            weight = clamp(sq * 1.8, 0.0, 1.0);
+            weight = 1.0 - exp(-sq * 2.4);
             term = sq;
         } else if (fractal == 3u) {
             // Billow
-            term = abs(raw * 2.0 - 1.0);
+            let d = raw * 2.0 - 1.0;
+            term = sqrt(d * d + 0.008);
         } else if (fractal == 4u) {
             // Hybrid multifractal
             let h = raw * weight;
-            weight = clamp(h * 1.5, 0.0, 1.0);
+            weight = 1.0 - exp(-h * 2.0);
             term = h;
         } else if (fractal == 5u) {
             // Swiss turbulence (finite-diff slope damping)
@@ -239,10 +240,11 @@ fn cs_noise(@builtin(global_invocation_id) gid: vec3<u32>) {
             let gy = sample_basis2d(q + vec2<f32>(0.0, eps), basis, angle_rad, s_i) - raw;
             deriv_acc = deriv_acc + length(vec2<f32>(gx, gy)) / eps * amp;
             let damped = amp / (1.0 + 0.15 * deriv_acc);
-            sum = sum + (1.0 - abs(raw * 2.0 - 1.0)) * damped;
+            let d = raw * 2.0 - 1.0;
+            sum = sum + max(1.0 - sqrt(d * d + 0.008), 0.0) * damped;
             norm = norm + amp;
             amp = amp * persistence;
-            freq = freq * lacunarity;
+            q = vec2<f32>(q.x * 0.8 - q.y * 0.6, q.x * 0.6 + q.y * 0.8) * lacunarity;
             continue;
         } else if (fractal == 6u) {
             // Jordan turbulence
@@ -254,14 +256,14 @@ fn cs_noise(@builtin(global_invocation_id) gid: vec3<u32>) {
             sum = sum + (n_sq / (1.0 + 0.12 * deriv_acc)) * amp;
             norm = norm + amp;
             amp = amp * persistence;
-            freq = freq * lacunarity;
+            q = vec2<f32>(q.x * 0.8 - q.y * 0.6, q.x * 0.6 + q.y * 0.8) * lacunarity;
             continue;
         }
 
         sum = sum + term * amp;
         norm = norm + amp;
         amp = amp * persistence;
-        freq = freq * lacunarity;
+        q = vec2<f32>(q.x * 0.8 - q.y * 0.6, q.x * 0.6 + q.y * 0.8) * lacunarity;
     }
 
     out_field[gid.y * res + gid.x] = clamp(sum / max(norm, 1e-5), 0.0, 1.0);

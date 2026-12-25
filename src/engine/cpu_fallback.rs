@@ -26,12 +26,9 @@ fn hash2_u32(ix: i32, iy: i32, seed: u32) -> u32 {
 
 #[inline]
 fn grad2(ix: i32, iy: i32, fx: f32, fy: f32, seed: u32) -> f32 {
-    let h = hash2_u32(ix, iy, seed) & 7u32;
-    let u = if h < 4 { fx } else { fy };
-    let v = if h < 4 { fy } else { fx };
-    let s1 = if (h & 1) != 0 { -u } else { u };
-    let s2 = if (h & 2) != 0 { -v } else { v };
-    s1 + s2
+    let h = hash2_u32(ix, iy, seed) & 15u32;
+    let ang = h as f32 * 0.3926990817_f32; // 2*PI / 16
+    ang.cos() * fx + ang.sin() * fy
 }
 
 #[inline]
@@ -55,7 +52,7 @@ pub fn cpu_perlin2d(px: f32, py: f32, seed: u32) -> f32 {
 
     let nx0 = n00 + (n10 - n00) * u;
     let nx1 = n01 + (n11 - n01) * u;
-    (nx0 + (nx1 - nx0) * v).mul_add(0.5, 0.5).clamp(0.0, 1.0)
+    (nx0 + (nx1 - nx0) * v).mul_add(0.70710678, 0.5).clamp(0.0, 1.0)
 }
 
 /// CPU `rayon` parity implementation matching WGSL `cs_perlin` + `fbm2d`.
@@ -84,13 +81,17 @@ pub fn cpu_perlin_fbm(
                 let px0 = (u + offset[0]) * scale;
                 let mut sum = 0.0f32;
                 let mut amp = 0.5f32;
-                let mut freq = 1.0f32;
+                let mut qx = px0;
+                let mut qy = py0;
                 let mut norm = 0.0f32;
                 for i in 0..oct {
-                    sum += cpu_perlin2d(px0 * freq, py0 * freq, seed.wrapping_add(i * 37)) * amp;
+                    sum += cpu_perlin2d(qx, qy, seed.wrapping_add(i * 37)) * amp;
                     norm += amp;
                     amp *= persistence;
-                    freq *= lacunarity;
+                    let nx = (qx * 0.8 - qy * 0.6) * lacunarity;
+                    let ny = (qx * 0.6 + qy * 0.8) * lacunarity;
+                    qx = nx;
+                    qy = ny;
                 }
                 row.push(sum / norm.max(1e-5));
             }
@@ -489,16 +490,24 @@ fn cpu_eval_snarl(
                         let v = world[1] + ((i / n) as f32 / denom) * world[3];
                         let mut sum = 0.0f32;
                         let mut amp = 0.5f32;
-                        let mut freq = 1.0f32;
+                        let mut qx = u * *scale;
+                        let mut qy = v * *scale;
                         let mut weight = 1.0f32;
                         let mut norm = 0.0f32;
                         for o in 0..oct {
-                            let nval = cpu_perlin2d(u * *scale * freq, v * *scale * freq, sd.wrapping_add(o * 41)) * 2.0 - 1.0;
-                            let r = (1.0 - nval.abs()).max(0.0).powf(sharpness.max(0.25)) * weight;
-                            weight = (r * 1.6).clamp(0.0, 1.0);
+                            let nval = cpu_perlin2d(qx, qy, sd.wrapping_add(o * 53)) * 2.0 - 1.0;
+                            let r = (1.0 - (nval * nval + 0.008).sqrt())
+                                .max(0.0)
+                                .clamp(0.0, 1.0)
+                                .powf(sharpness.max(0.1))
+                                * weight;
+                            weight = 1.0 - (-r * 2.4).exp();
                             sum += r * amp;
                             norm += amp;
-                            freq *= *lacunarity;
+                            let nx = (qx * 0.8 - qy * 0.6) * *lacunarity;
+                            let ny = (qx * 0.6 + qy * 0.8) * *lacunarity;
+                            qx = nx;
+                            qy = ny;
                             amp *= *gain;
                         }
                         (sum / norm.max(1e-5)).clamp(0.0, 1.0)
