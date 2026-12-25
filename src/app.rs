@@ -24,7 +24,7 @@ use crate::graph::ops::{
     distribute_nodes, nudge_nodes, optimize_and_arrange_snarl, paste_nodes_with_flags,
     snap_nodes_to_grid, AlignAxis, DistributeAxis, GraphClipboard,
 };
-use crate::graph::presets::{build_preset, PresetKind};
+use crate::graph::presets::{build_preset, PresetCategory, PresetKind};
 use crate::graph::viewer::{show_snarl_with_marquee, GraphOverlayData, SnarlCanvasState};
 use crate::graph::{
     collapse_to_group, expand_group, instantiate_macro, GraphBackdrop, GraphBookmark, GraphDoc,
@@ -437,6 +437,7 @@ pub struct MatGenApp {
     show_recovery_prompt: bool,
     seed_explorer: SeedExplorerState,
     templates_open: bool,
+    templates_category: Option<PresetCategory>,
     new_var_name: String,
     control: Option<ControlBridge>,
 }
@@ -549,6 +550,7 @@ impl MatGenApp {
             show_recovery_prompt,
             seed_explorer: SeedExplorerState::default(),
             templates_open: false,
+            templates_category: None,
             new_var_name: "var_scale".to_string(),
             control,
         };
@@ -4695,21 +4697,137 @@ impl eframe::App for MatGenApp {
         if self.templates_open {
             let mut open = self.templates_open;
             let mut picked = None;
-            egui::Window::new("Starter Graph Templates")
+            let pal = theme::palette(self.theme_mode);
+            egui::Window::new(format!("Starter Graph Templates ({})", PresetKind::all().len()))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
+                .fixed_size([740.0, 540.0])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(&ctx, |ui| {
-                    ui.set_min_width(420.0);
-                    for preset in PresetKind::all() {
-                        ui.horizontal(|ui| {
-                            if ui.button(preset.label()).clicked() {
-                                picked = Some(*preset);
+                    ui.horizontal_wrapped(|ui| {
+                        let all_active = self.templates_category.is_none();
+                        if ui
+                            .selectable_label(all_active, format!("All ({})", PresetKind::all().len()))
+                            .clicked()
+                        {
+                            self.templates_category = None;
+                        }
+                        for &cat in PresetCategory::ALL {
+                            let count = PresetKind::all()
+                                .iter()
+                                .filter(|p| p.category() == cat)
+                                .count();
+                            let active = self.templates_category == Some(cat);
+                            if ui
+                                .selectable_label(active, format!("{} ({count})", cat.label()))
+                                .clicked()
+                            {
+                                self.templates_category = Some(cat);
                             }
-                            ui.weak(preset.description());
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    let filtered: Vec<PresetKind> = PresetKind::all()
+                        .iter()
+                        .copied()
+                        .filter(|p| {
+                            self.templates_category
+                                .map(|c| p.category() == c)
+                                .unwrap_or(true)
+                        })
+                        .collect();
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("template-gallery-scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let card_inner_w = 322.0_f32;
+                            for pair in filtered.chunks(2) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    for &preset in pair {
+                                        let is_active = self.active_preset == Some(preset);
+                                        let stroke_col = if is_active {
+                                            pal.accent_fill
+                                        } else {
+                                            pal.border_subtle
+                                        };
+                                        let resp = egui::Frame::NONE
+                                            .fill(if is_active {
+                                                pal.bg_elevated
+                                            } else {
+                                                pal.bg_surface
+                                            })
+                                            .stroke(egui::Stroke::new(
+                                                if is_active { 1.4 } else { 1.0 },
+                                                stroke_col,
+                                            ))
+                                            .corner_radius(egui::CornerRadius::same(6))
+                                            .inner_margin(egui::Margin::same(10))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(card_inner_w);
+                                                ui.set_max_width(card_inner_w);
+                                                ui.set_min_height(72.0);
+                                                ui.vertical(|ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(preset.label())
+                                                                .strong()
+                                                                .color(pal.text_primary),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    egui::RichText::new(
+                                                                        preset.category().label(),
+                                                                    )
+                                                                    .size(9.5)
+                                                                    .color(pal.text_muted),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                    ui.add_space(3.0);
+                                                    ui.label(
+                                                        egui::RichText::new(preset.description())
+                                                            .size(11.0)
+                                                            .color(pal.text_muted),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    ui.label(
+                                                        egui::RichText::new(preset.highlights())
+                                                            .monospace()
+                                                            .size(9.5)
+                                                            .color(pal.text_muted.gamma_multiply(0.85)),
+                                                    );
+                                                });
+                                            })
+                                            .response
+                                            .interact(egui::Sense::click());
+                                        if resp.hovered() {
+                                            ui.painter().rect_stroke(
+                                                resp.rect,
+                                                egui::CornerRadius::same(6),
+                                                egui::Stroke::new(1.2, pal.accent_fill),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if resp.clicked() {
+                                            picked = Some(preset);
+                                        }
+                                    }
+                                });
+                                ui.add_space(8.0);
+                            }
                         });
-                    }
                 });
             if let Some(p) = picked {
                 self.load_preset(p, &ctx);

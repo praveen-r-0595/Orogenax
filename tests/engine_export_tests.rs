@@ -2250,7 +2250,11 @@ fn test_graph10_11_seed_explorer_and_all_7_presets_gpu() {
     use orogenax::ui::seed_explorer::generate_seed_mutations;
     use std::collections::HashSet;
 
-    assert_eq!(PresetKind::all().len(), 7);
+    assert!(
+        PresetKind::all().len() >= 24,
+        "Expected at least 24 showcase presets, got {}",
+        PresetKind::all().len()
+    );
     let mut engine = GpuEngine::new_headless().expect("Headless wgpu adapter required");
     for preset in PresetKind::all() {
         let doc = build_preset(*preset);
@@ -2263,9 +2267,20 @@ fn test_graph10_11_seed_explorer_and_all_7_presets_gpu() {
 
         engine.clear_cache();
         engine.evaluate(&doc, 64);
-        let (h_opt, _, _) = engine.get_output_node_fields(&doc);
+        let (h_opt, col_opt, _) = engine.get_output_node_fields(&doc);
         let vals = read_scalar_field(&engine.device, &engine.queue, &h_opt.unwrap());
-        assert_finite_and_bounded(&vals, -1.0, 2.5).unwrap();
+        assert_finite_and_bounded(&vals, -1.0, 2.5)
+            .unwrap_or_else(|e| panic!("Preset {preset:?} height bounds failed: {e}"));
+        let mn = vals.iter().copied().fold(f32::INFINITY, f32::min);
+        let mx = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            mx - mn > 1e-3,
+            "Preset {preset:?} heightfield is flat (min={mn}, max={mx})"
+        );
+        let col = col_opt.unwrap_or_else(|| panic!("Preset {preset:?} missing Color output"));
+        let rgba = read_color_field(&engine.device, &engine.queue, &col);
+        let sum_rgb: u64 = rgba.chunks_exact(4).map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64).sum();
+        assert!(sum_rgb > 10_000, "Preset {preset:?} color output unexpectedly dark: {sum_rgb}");
     }
 
     // Seed Explorer generates 9 distinct variations on AlpinePeaks node

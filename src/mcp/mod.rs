@@ -335,13 +335,21 @@ pub fn execute_tool(ctx: &mut ToolContext<'_>, tool: &str, args: &Value) -> Resu
                 .get("preset")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "Missing string field 'preset'".to_string())?;
-            let preset = match name.trim().to_lowercase().as_str() {
-                "alpine" | "alpine_peaks" | "alpine peaks" => PresetKind::AlpinePeaks,
-                "canyon" | "eroded_canyon" | "eroded canyon" => PresetKind::ErodedCanyon,
-                "volcano" | "volcanic" | "volcanic_crater" | "volcanic crater" => {
-                    PresetKind::VolcanicCrater
-                }
-                other => return Err(format!("Unknown preset '{other}'")),
+            let q = name.trim().to_lowercase().replace(['_', '-'], " ");
+            let preset = match q.as_str() {
+                "alpine" => PresetKind::AlpinePeaks,
+                "canyon" => PresetKind::ErodedCanyon,
+                "volcano" | "volcanic" => PresetKind::VolcanicCrater,
+                "fjord" | "glacier" => PresetKind::GlacialFjord,
+                "mars" => PresetKind::MartianCraterHighlands,
+                "dunes" | "desert" | "sahara" => PresetKind::SaharaDuneSea,
+                "mesa" | "mesas" => PresetKind::RedRockMesas,
+                "badlands" => PresetKind::PaintedBadlands,
+                _ => PresetKind::all()
+                    .iter()
+                    .copied()
+                    .find(|p| p.label().to_lowercase().replace('&', "and") == q || p.label().to_lowercase() == q)
+                    .ok_or_else(|| format!("Unknown preset '{name}'"))?,
             };
 
             ctx.history.push_discrete(ctx.doc.clone());

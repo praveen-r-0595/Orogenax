@@ -4,7 +4,7 @@ use eframe::egui::{
 };
 
 use crate::app::{LayoutPreset, StudioTab};
-use crate::graph::presets::PresetKind;
+use crate::graph::presets::{PresetCategory, PresetKind};
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ThemeMode};
 
@@ -447,17 +447,29 @@ pub fn show_menu_bar(
                 });
 
                 ui.menu_button("Presets", |ui| {
-                    if ui.button("Template Gallery...").clicked() {
+                    if ui.button(format!("Template Gallery...  ({})", PresetKind::all().len())).clicked() {
                         actions.push(ChromeAction::OpenTemplates);
                         ui.close();
                     }
                     ui.separator();
-                    for preset in PresetKind::all() {
-                        let active = state.active_preset == Some(*preset);
-                        if ui.selectable_label(active, preset.label()).clicked() {
-                            actions.push(ChromeAction::LoadPreset(*preset));
-                            ui.close();
-                        }
+                    for &cat in PresetCategory::ALL {
+                        let items: Vec<&PresetKind> = PresetKind::all()
+                            .iter()
+                            .filter(|p| p.category() == cat)
+                            .collect();
+                        ui.menu_button(format!("{}  ({})", cat.label(), items.len()), |ui| {
+                            for preset in items {
+                                let active = state.active_preset == Some(*preset);
+                                if ui
+                                    .selectable_label(active, preset.label())
+                                    .on_hover_text(preset.description())
+                                    .clicked()
+                                {
+                                    actions.push(ChromeAction::LoadPreset(*preset));
+                                    ui.close();
+                                }
+                            }
+                        });
                     }
                 });
 
