@@ -264,3 +264,60 @@ impl AutosaveManager {
         &self.autosave_path
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppPreferences {
+    pub window_maximized: bool,
+    pub window_fullscreen: bool,
+    pub window_size: [f32; 2],
+    pub theme_mode: ThemeMode,
+    pub ui_scale_pct: u16,
+}
+
+impl Default for AppPreferences {
+    fn default() -> Self {
+        Self {
+            window_maximized: true,
+            window_fullscreen: false,
+            window_size: [1320.0, 760.0],
+            theme_mode: ThemeMode::Dark,
+            ui_scale_pct: 100,
+        }
+    }
+}
+
+impl AppPreferences {
+    pub fn default_path() -> PathBuf {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Orogenax")
+            .join("preferences.json")
+    }
+
+    pub fn load_from_path(path: &Path) -> Self {
+        let Ok(data) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut prefs: Self = serde_json::from_str(&data).unwrap_or_default();
+        prefs.window_size[0] = prefs.window_size[0].clamp(960.0, 3840.0);
+        prefs.window_size[1] = prefs.window_size[1].clamp(640.0, 2160.0);
+        prefs.ui_scale_pct = prefs.ui_scale_pct.clamp(75, 200);
+        prefs
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize preferences: {e}"))?;
+        atomic_write_string(path, &json)
+    }
+
+    pub fn load_default() -> Self {
+        Self::load_from_path(&Self::default_path())
+    }
+
+    pub fn save_default(&self) -> Result<(), String> {
+        self.save_to_path(&Self::default_path())
+    }
+}

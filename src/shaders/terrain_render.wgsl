@@ -17,6 +17,8 @@ struct RenderUniforms {
     atmo: vec4<f32>,
     // [elapsed_sec, ground_grid_on, diorama_base_on, viewport_h]
     extra: vec4<f32>,
+    // [has_river_water, has_river_flow, river_res, reserved]
+    water_info: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: RenderUniforms;
@@ -24,6 +26,8 @@ struct RenderUniforms {
 @group(0) @binding(2) var<storage, read> color_buf: array<u32>;
 @group(0) @binding(3) var<storage, read> mask_buf: array<f32>;
 @group(0) @binding(4) var<storage, read> compare_height_buf: array<f32>;
+@group(0) @binding(5) var<storage, read> river_water_buf: array<f32>;
+@group(0) @binding(6) var<storage, read> river_flow_buf: array<u32>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -282,6 +286,14 @@ fn eval_sky(dir_in: vec3<f32>, sun: vec3<f32>, env_id: u32, light_mode: f32) -> 
         sun_glow_col = vec3<f32>(0.45, 0.68, 1.0);
         mie_strength = 0.28;
         disc_strength = 1.6;
+    } else if (env_id == 5u) {
+        // Desert Sun
+        zenith = vec3<f32>(0.10, 0.26, 0.56);
+        horizon = vec3<f32>(0.90, 0.72, 0.48);
+        ground = vec3<f32>(0.24, 0.18, 0.12);
+        sun_glow_col = vec3<f32>(1.0, 0.80, 0.48);
+        mie_strength = 0.62;
+        disc_strength = 2.8;
     } else if (light_mode > 0.5) {
         zenith = vec3<f32>(0.16, 0.36, 0.70);
         horizon = vec3<f32>(0.62, 0.76, 0.90);
@@ -295,7 +307,7 @@ fn eval_sky(dir_in: vec3<f32>, sun: vec3<f32>, env_id: u32, light_mode: f32) -> 
     }
 
     // Subtle procedural cirrus streaks on atmospheric sky domes
-    if ((env_id == 0u || env_id == 1u) && dir.y > 0.05) {
+    if ((env_id == 0u || env_id == 1u || env_id == 5u) && dir.y > 0.05) {
         let cloud_uv = dir.xz / (dir.y + 0.18) * 1.4 + vec2<f32>(u.extra.x * 0.004, 0.0);
         let c = smoothstep(0.54, 0.88, fbm2(cloud_uv));
         let cloud_col = mix(horizon * 1.25, sun_glow_col * 1.1, pow(sun_dot, 2.0) * 0.5);
@@ -331,6 +343,8 @@ fn env_sun_color(env_id: u32, sun_y: f32) -> vec3<f32> {
         return vec3<f32>(3.15, 3.08, 2.98);
     } else if (env_id == 4u) {
         return vec3<f32>(1.18, 1.42, 1.95);
+    } else if (env_id == 5u) {
+        return vec3<f32>(4.25, 3.55, 2.55);
     }
     return mix(vec3<f32>(3.65, 3.45, 3.12), vec3<f32>(3.90, 2.35, 1.35), low_sun * 0.65);
 }
@@ -351,6 +365,63 @@ fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
     return out;
 }
 
+fn eval_backdrop(dir_in: vec3<f32>, env_id: u32, light_mode: f32) -> vec3<f32> {
+    let dir = normalize(dir_in);
+    let y = clamp(dir.y, -1.0, 1.0);
+
+    var zenith = vec3<f32>(0.032, 0.044, 0.068);
+    var mid = vec3<f32>(0.055, 0.068, 0.090);
+    var ground = vec3<f32>(0.022, 0.026, 0.034);
+
+    if (env_id == 1u) {
+        // Golden Hour
+        zenith = vec3<f32>(0.038, 0.032, 0.056);
+        mid = vec3<f32>(0.115, 0.068, 0.048);
+        ground = vec3<f32>(0.024, 0.019, 0.021);
+    } else if (env_id == 2u) {
+        // Overcast
+        zenith = vec3<f32>(0.052, 0.056, 0.064);
+        mid = vec3<f32>(0.078, 0.082, 0.090);
+        ground = vec3<f32>(0.032, 0.034, 0.038);
+    } else if (env_id == 3u) {
+        // Studio LookDev
+        zenith = vec3<f32>(0.015, 0.016, 0.019);
+        mid = vec3<f32>(0.028, 0.030, 0.034);
+        ground = vec3<f32>(0.012, 0.013, 0.015);
+    } else if (env_id == 4u) {
+        // Moonlight
+        zenith = vec3<f32>(0.008, 0.012, 0.028);
+        mid = vec3<f32>(0.018, 0.028, 0.052);
+        ground = vec3<f32>(0.006, 0.008, 0.014);
+    } else if (env_id == 5u) {
+        // Desert Sun
+        zenith = vec3<f32>(0.042, 0.056, 0.082);
+        mid = vec3<f32>(0.095, 0.078, 0.058);
+        ground = vec3<f32>(0.028, 0.024, 0.020);
+    }
+
+    if (light_mode > 0.5 && (env_id == 0u || env_id == 2u || env_id == 3u)) {
+        zenith = vec3<f32>(0.36, 0.38, 0.41);
+        mid = vec3<f32>(0.48, 0.50, 0.53);
+        ground = vec3<f32>(0.30, 0.31, 0.34);
+    }
+
+    var col = mix(mid, zenith, smoothstep(0.0, 0.72, y));
+    col = mix(col, ground, smoothstep(0.0, -0.58, y));
+
+    // Faint starfield for Moonlight
+    if (env_id == 4u && dir.y > 0.08) {
+        let star_cell = floor(dir.xz / max(dir.y, 0.12) * 110.0);
+        let s = hash2_pbr(vec2<i32>(star_cell));
+        if (s > 0.9965) {
+            let tw = (s - 0.9965) / 0.0035;
+            col = col + vec3<f32>(0.55, 0.72, 1.0) * tw * smoothstep(0.08, 0.3, dir.y) * 0.65;
+        }
+    }
+
+    return max(col, vec3<f32>(0.0));
+}
+
 @fragment
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let mode = u32(u.params0.w);
@@ -365,10 +436,10 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let ray = normalize(far_w - near_w);
 
     let env_id = u32(u.atmo.x + 0.5);
-    let sun = normalize(u.sun_dir.xyz);
-    let sky = eval_sky(ray, sun, env_id, u.params1.w);
+    let backdrop = eval_backdrop(ray, env_id, u.params1.w);
+    let vig = 1.0 - smoothstep(0.55, 1.55, length(in.ndc)) * 0.22;
     let exposure = max(u.atmo.y, 0.25);
-    let mapped = aces_film(sky * exposure);
+    let mapped = aces_film(backdrop * vig * exposure);
     return vec4<f32>(mapped, 1.0);
 }
 
@@ -496,9 +567,38 @@ fn triplanar_rock_and_detail(world_pos: vec3<f32>, n: vec3<f32>, tile: f32) -> v
     return vec4<f32>(rock, bump);
 }
 
+fn triplanar_micro_normal(world_pos: vec3<f32>, n: vec3<f32>, tile: f32, dist: f32) -> vec3<f32> {
+    let atten = smoothstep(6.0, 0.7, dist);
+    if (atten <= 0.005) {
+        return n;
+    }
+    let wp = world_pos * tile;
+    let bw = pow(abs(n), vec3<f32>(4.0));
+    let w = bw / max(bw.x + bw.y + bw.z, 1e-4);
+    let e = 0.015;
+    let f0 = fbm2(wp.yz * 19.0) * w.x + fbm2(wp.xz * 19.0) * w.y + fbm2(wp.xy * 19.0) * w.z;
+    let fx = fbm2((wp + vec3<f32>(e, 0.0, 0.0)).yz * 19.0) * w.x
+           + fbm2((wp + vec3<f32>(e, 0.0, 0.0)).xz * 19.0) * w.y
+           + fbm2((wp + vec3<f32>(e, 0.0, 0.0)).xy * 19.0) * w.z;
+    let fy = fbm2((wp + vec3<f32>(0.0, e, 0.0)).yz * 19.0) * w.x
+           + fbm2((wp + vec3<f32>(0.0, e, 0.0)).xz * 19.0) * w.y
+           + fbm2((wp + vec3<f32>(0.0, e, 0.0)).xy * 19.0) * w.z;
+    let fz = fbm2((wp + vec3<f32>(0.0, 0.0, e)).yz * 19.0) * w.x
+           + fbm2((wp + vec3<f32>(0.0, 0.0, e)).xz * 19.0) * w.y
+           + fbm2((wp + vec3<f32>(0.0, 0.0, e)).xy * 19.0) * w.z;
+    let g = vec3<f32>(fx - f0, fy - f0, fz - f0) / e;
+    var g_proj = g - n * dot(g, n);
+    let gl = length(g_proj);
+    if (gl > 2.0) {
+        g_proj = g_proj * (2.0 / gl);
+    }
+    let steep = clamp((0.92 - n.y) * 2.2 + 0.28, 0.25, 1.0);
+    return normalize(n - g_proj * (0.018 * steep * atten));
+}
+
 fn compute_terrain_ao(
     uv: vec2<f32>,
-    raw_h: f32,
+    _raw_h: f32,
     h_scale: f32,
     res: u32,
     use_compare: bool,
@@ -507,6 +607,7 @@ fn compute_terrain_ao(
     if (ao_strength <= 0.01) {
         return 1.0;
     }
+    let center_h = sample_field_or_compare(uv, res, use_compare);
     let eps = 1.0 / f32(res);
     var dirs = array<vec2<f32>, 8>(
         vec2<f32>( 1.0,  0.0),
@@ -525,12 +626,31 @@ fn compute_terrain_ao(
         let s2 = sample_field_or_compare(uv + d * (eps * 5.5), res, use_compare);
         let s3 = sample_field_or_compare(uv + d * (eps * 15.0), res, use_compare);
 
-        let a1 = clamp((s1 - raw_h) * h_scale * 26.0, 0.0, 1.0) * 0.42;
-        let a2 = clamp((s2 - raw_h) * h_scale * 13.0, 0.0, 1.0) * 0.36;
-        let a3 = clamp((s3 - raw_h) * h_scale * 5.5, 0.0, 1.0) * 0.28;
+        let a1 = clamp((s1 - center_h) * h_scale * 26.0, 0.0, 1.0) * 0.42;
+        let a2 = clamp((s2 - center_h) * h_scale * 13.0, 0.0, 1.0) * 0.36;
+        let a3 = clamp((s3 - center_h) * h_scale * 5.5, 0.0, 1.0) * 0.28;
         occ = occ + max(max(a1, a2), a3);
     }
-    let raw_ao = clamp(1.0 - (occ / 8.0) * 1.15 * ao_strength, 0.32, 1.0);
+
+    // Two-scale high-frequency Laplacian concavity (same bilinear basis to avoid curvature hairlines)
+    let e1 = eps * 1.3;
+    let avg_fine = 0.25 * (
+        sample_field_or_compare(uv + vec2<f32>(e1, 0.0), res, use_compare) +
+        sample_field_or_compare(uv - vec2<f32>(e1, 0.0), res, use_compare) +
+        sample_field_or_compare(uv + vec2<f32>(0.0, e1), res, use_compare) +
+        sample_field_or_compare(uv - vec2<f32>(0.0, e1), res, use_compare)
+    );
+    let e2 = eps * 3.8;
+    let avg_mid = 0.25 * (
+        sample_field_or_compare(uv + vec2<f32>(e2, 0.0), res, use_compare) +
+        sample_field_or_compare(uv - vec2<f32>(e2, 0.0), res, use_compare) +
+        sample_field_or_compare(uv + vec2<f32>(0.0, e2), res, use_compare) +
+        sample_field_or_compare(uv - vec2<f32>(0.0, e2), res, use_compare)
+    );
+    let crevice = clamp((avg_fine - center_h) * h_scale * 16.0, 0.0, 0.28) * 0.45
+                + clamp((avg_mid - center_h) * h_scale * 9.0, 0.0, 0.28) * 0.35;
+
+    let raw_ao = clamp(1.0 - ((occ / 8.0) * 1.15 + crevice) * ao_strength, 0.34, 1.0);
     return raw_ao;
 }
 
@@ -658,9 +778,9 @@ fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
     let rock_col = rock_data.rgb;
     let rock_bump = rock_data.a;
 
-    // Perturb normal subtly along horizontal strata / micro grain for crisp sunlit relief
-    let detail_strength = mix(0.05, 0.16, clamp((cliff_cos - n.y) * 3.0 + 0.25, 0.0, 1.0));
-    let n_detail = normalize(n + vec3<f32>(rock_bump * detail_strength, 0.0, -rock_bump * detail_strength * 0.8));
+    // Distance-attenuated triplanar micro-normal for crisp close-up relief without double-perturbation
+    let cam_dist = length(u.cam_pos.xyz - in.world_pos);
+    let n_detail = triplanar_micro_normal(in.world_pos, n, tile, cam_dist);
 
     var color = vec3<f32>(0.0);
     if (mode == 3u) {
@@ -722,7 +842,7 @@ fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
             let col_broken = clamp(mapped_lin * breakup, vec3<f32>(0.0), vec3<f32>(1.0));
             surf_albedo = mix(col_broken, rock_col, rock_mix * 0.28);
             let luma = dot(surf_albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
-            rough = clamp(mix(0.86, 0.46, smoothstep(0.45, 0.90, luma)) + rock_mix * 0.12, 0.32, 0.95);
+            rough = clamp(mix(0.92, 0.62, smoothstep(0.68, 0.96, luma)) + rock_mix * 0.06, 0.58, 0.96);
         } else {
             // Rich default multi-zone alpine surface when no Color node is connected
             let meadow = srgb_to_linear(vec3<f32>(0.24, 0.34, 0.18));
@@ -754,17 +874,19 @@ fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
         let ground_bounce = sun_col * 0.075 * max(-n_detail.y * 0.5 + 0.5, 0.0);
 
         let ibl_diff = surf_albedo * (sky_irr * 0.68 + ground_bounce) * ao_tint;
-        let ibl_spec = sky_spec * fresnel_ibl * pow(1.0 - rough, 2.0) * 0.55 * ao;
+        let ibl_spec = sky_spec * fresnel_ibl * pow(1.0 - rough, 2.0) * 0.24 * ao;
         var lit = direct + ibl_diff + ibl_spec;
 
-        // Aerial perspective atmospheric fog
-        let cam_to_p = in.world_pos - u.cam_pos.xyz;
-        let dist = length(cam_to_p);
-        let ray_dir = cam_to_p / max(dist, 1e-4);
-        let elev_atten = clamp(1.0 - smooth_h * 0.65, 0.20, 1.0);
-        let fog_f = clamp(1.0 - exp(-max(dist - 2.65, 0.0) * 0.095 * fog_density * elev_atten), 0.0, 0.36);
-        let fog_col = eval_sky(ray_dir, sun, env_id, u.params1.w);
-        lit = mix(lit, fog_col, fog_f);
+        // Aerial perspective atmospheric fog (disabled when fog_density == 0)
+        if (fog_density > 0.001) {
+            let cam_to_p = in.world_pos - u.cam_pos.xyz;
+            let dist = length(cam_to_p);
+            let ray_dir = cam_to_p / max(dist, 1e-4);
+            let elev_atten = clamp(1.0 - smooth_h * 0.65, 0.20, 1.0);
+            let fog_f = clamp(1.0 - exp(-max(dist - 2.65, 0.0) * 0.095 * fog_density * elev_atten), 0.0, 0.36);
+            let fog_col = eval_sky(ray_dir, sun, env_id, u.params1.w);
+            lit = mix(lit, fog_col, fog_f);
+        }
 
         color = aces_film(lit * exposure);
     }
@@ -795,13 +917,21 @@ fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
         color = mix(color, vec3<f32>(0.01, 0.015, 0.02), line_alpha * 0.62);
     }
 
-    // 3D Brush ring cursor
+    // 3D Brush ring cursor (outer radius + subtle inner falloff ring)
     if (u.brush.w > 0.5) {
+        let r_signed = u.brush.z;
+        let r = abs(r_signed);
         let d = length(in.uv - u.brush.xy);
-        let ring_w = max(u.brush.z * 0.06, 0.0025);
-        let ring = 1.0 - smoothstep(0.0, ring_w, abs(d - u.brush.z));
-        let fill = select(0.0, 0.12, d < u.brush.z);
-        color = mix(color, srgb_to_linear(vec3<f32>(0.15, 0.88, 0.98)), clamp(ring * 0.92 + fill, 0.0, 1.0));
+        let ring_w = max(r * 0.06, 0.0025);
+        let outer = 1.0 - smoothstep(0.0, ring_w, abs(d - r));
+        let inner = (1.0 - smoothstep(0.0, ring_w * 0.75, abs(d - r * 0.55))) * 0.42;
+        let fill = select(0.0, 0.10, d < r);
+        let tint = select(
+            vec3<f32>(0.15, 0.88, 0.98),
+            vec3<f32>(0.98, 0.48, 0.26),
+            r_signed < 0.0,
+        );
+        color = mix(color, srgb_to_linear(tint), clamp(outer * 0.94 + inner + fill, 0.0, 1.0));
     }
 
     // Compare A/B split-screen divider line
@@ -859,18 +989,21 @@ fn fs_skirt(in: SkirtOut) -> @location(0) vec4<f32> {
 
     let n = normalize(vec3<f32>(in.normal_xz.x, 0.0, in.normal_xz.y));
     let ndotl = max(dot(n, sun), 0.0);
-    let wrap = max(dot(n, sun) * 0.5 + 0.5, 0.0) * 0.28;
+    let wrap = max(dot(n, sun) * 0.5 + 0.5, 0.0) * 0.25;
 
     let strata_n = fbm2(vec2<f32>(in.uv.x + in.uv.y, in.world_pos.y) * 24.0);
-    let bands = sin(in.world_pos.y * 65.0 + strata_n * 3.5) * 0.5 + 0.5;
-    let base_slate = mix(vec3<f32>(0.055, 0.060, 0.070), vec3<f32>(0.115, 0.108, 0.102), bands * 0.68);
+    let bands = sin(in.world_pos.y * 160.0 + strata_n * 2.0) * 0.5 + 0.5;
+    let base_slate = mix(vec3<f32>(0.014, 0.015, 0.018), vec3<f32>(0.024, 0.025, 0.028), bands * 0.35);
 
-    // Subtle rim darkening at the bottom contact edge
-    let base_ao = smoothstep(-0.075, 0.08, in.world_pos.y) * 0.40 + 0.60;
-    let sky_fill = eval_sky(n, sun, env_id, u.params1.w) * 0.58;
+    // Subtle darkening at both the bottom base edge and right beneath the terrain lip
+    let res = max(u32(u.params0.z), 2u);
+    let top_y = sample_bspline_height(in.uv, res, false) * u.params0.x;
+    let lip_ao = smoothstep(0.0, 0.032, top_y - in.world_pos.y) * 0.30 + 0.70;
+    let base_ao = smoothstep(-0.075, 0.06, in.world_pos.y) * 0.35 + 0.65;
+    let sky_fill = eval_sky(n, sun, env_id, u.params1.w) * 0.38;
     let sun_col = env_sun_color(env_id, sun.y);
 
-    let lit = base_slate * (sky_fill + sun_col * (ndotl * 0.72 + wrap)) * base_ao;
+    let lit = base_slate * (sky_fill + sun_col * (ndotl * 0.26 + wrap)) * base_ao * lip_ao;
     return vec4<f32>(aces_film(lit * exposure), 1.0);
 }
 
@@ -934,5 +1067,132 @@ fn fs_water(in: VsOut) -> @location(0) vec4<f32> {
     col = mix(col, srgb_to_linear(vec3<f32>(0.88, 0.94, 0.98)), clamp(foam * 0.78, 0.0, 1.0));
     let alpha = clamp(0.32 + (1.0 - absorb.r) * 0.58 + foam * 0.45, 0.32, 0.94);
 
+    return vec4<f32>(aces_film(col * exposure), alpha);
+}
+
+// ---------- Flow-Advected River & Lake Water Surface Pass ----------
+
+fn sample_river_water(uv: vec2<f32>, res: u32) -> f32 {
+    let max_i = f32(res - 1u);
+    let p = clamp(uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)) * max_i;
+    let i0 = vec2<u32>(floor(p));
+    let i1 = min(i0 + vec2<u32>(1u, 1u), vec2<u32>(res - 1u, res - 1u));
+    let f = fract(p);
+
+    let v00 = river_water_buf[i0.y * res + i0.x];
+    let v10 = river_water_buf[i0.y * res + i1.x];
+    let v01 = river_water_buf[i1.y * res + i0.x];
+    let v11 = river_water_buf[i1.y * res + i1.x];
+    return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+}
+
+fn sample_river_flow(uv: vec2<f32>, res: u32) -> vec3<f32> {
+    let max_i = f32(res - 1u);
+    let p = clamp(uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)) * max_i;
+    let i0 = vec2<u32>(floor(p));
+    let i1 = min(i0 + vec2<u32>(1u, 1u), vec2<u32>(res - 1u, res - 1u));
+    let f = fract(p);
+
+    let c00 = unpack4x8unorm(river_flow_buf[i0.y * res + i0.x]).rgb;
+    let c10 = unpack4x8unorm(river_flow_buf[i0.y * res + i1.x]).rgb;
+    let c01 = unpack4x8unorm(river_flow_buf[i1.y * res + i0.x]).rgb;
+    let c11 = unpack4x8unorm(river_flow_buf[i1.y * res + i1.x]).rgb;
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+@vertex
+fn vs_river_water(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>) -> VsOut {
+    let t_res = max(u32(u.params0.z), 2u);
+    let r_res = max(u32(u.water_info.z), 2u);
+    let t_h = sample_bspline_height(uv, t_res, false);
+    let w_h = sample_river_water(uv, r_res);
+    let wy = max(w_h, t_h - 0.002) * u.params0.x;
+    let world_pos = vec3<f32>(pos.x, wy, pos.y);
+    var out: VsOut;
+    out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.uv = uv;
+    out.raw_h = w_h;
+    return out;
+}
+
+@fragment
+fn fs_river_water(in: VsOut) -> @location(0) vec4<f32> {
+    let t_res = max(u32(u.params0.z), 2u);
+    let r_res = max(u32(u.water_info.z), 2u);
+    let t_h = sample_bspline_height(in.uv, t_res, false);
+    let w_h = sample_river_water(in.uv, r_res);
+    let depth = w_h - t_h;
+    if (depth <= 0.0006) {
+        discard;
+    }
+
+    // Flow direction (vx, vz) and normalized speed from FlowMap, or downhill terrain gradient fallback
+    var flow_dir = vec2<f32>(0.0, 1.0);
+    var speed = 0.25;
+    if (u.water_info.y > 0.5) {
+        let f_rgb = sample_river_flow(in.uv, r_res);
+        let raw_d = f_rgb.rg * 2.0 - vec2<f32>(1.0, 1.0);
+        let d_len = length(raw_d);
+        if (d_len > 0.05) {
+            flow_dir = raw_d / d_len;
+            speed = clamp(max(f_rgb.b, d_len * 0.85), 0.12, 1.0);
+        }
+    } else {
+        let eps = 1.0 / f32(t_res);
+        let gx = sample_buf(in.uv + vec2<f32>(eps, 0.0), t_res, false) - sample_buf(in.uv - vec2<f32>(eps, 0.0), t_res, false);
+        let gz = sample_buf(in.uv + vec2<f32>(0.0, eps), t_res, false) - sample_buf(in.uv - vec2<f32>(0.0, eps), t_res, false);
+        let g = vec2<f32>(-gx, -gz);
+        let gl = length(g);
+        if (gl > 1e-4) {
+            flow_dir = g / gl;
+            speed = clamp(gl * 18.0, 0.15, 1.0);
+        }
+    }
+
+    // Dual-phase flow-advected ripples (seamless looping downstream)
+    let t = u.extra.x * (0.35 + speed * 0.65);
+    let ph0 = fract(t * 0.55);
+    let ph1 = fract(t * 0.55 + 0.5);
+    let blend_w = abs(2.0 * ph0 - 1.0);
+    let base_uv = in.world_pos.xz * 20.0;
+    let adv0 = base_uv - flow_dir * (ph0 * 2.4);
+    let adv1 = base_uv - flow_dir * (ph1 * 2.4);
+
+    let r0 = vnoise2(adv0) * 0.65 + vnoise2(adv0 * 2.13) * 0.35;
+    let r1 = vnoise2(adv1) * 0.65 + vnoise2(adv1 * 2.13) * 0.35;
+    let rx0 = vnoise2(adv0 + vec2<f32>(0.09, 0.0)) * 0.65 + vnoise2((adv0 + vec2<f32>(0.09, 0.0)) * 2.13) * 0.35;
+    let rx1 = vnoise2(adv1 + vec2<f32>(0.09, 0.0)) * 0.65 + vnoise2((adv1 + vec2<f32>(0.09, 0.0)) * 2.13) * 0.35;
+    let rz0 = vnoise2(adv0 + vec2<f32>(0.0, 0.09)) * 0.65 + vnoise2((adv0 + vec2<f32>(0.0, 0.09)) * 2.13) * 0.35;
+    let rz1 = vnoise2(adv1 + vec2<f32>(0.0, 0.09)) * 0.65 + vnoise2((adv1 + vec2<f32>(0.0, 0.09)) * 2.13) * 0.35;
+    let h0 = mix(r0, r1, blend_w);
+    let hx = mix(rx0, rx1, blend_w);
+    let hz = mix(rz0, rz1, blend_w);
+    let n_water = normalize(vec3<f32>((h0 - hx) * (0.48 + speed * 0.45), 1.0, (h0 - hz) * (0.48 + speed * 0.45)));
+
+    let env_id = u32(u.atmo.x + 0.5);
+    let exposure = max(u.atmo.y, 0.25);
+    let sun = normalize(u.sun_dir.xyz);
+    let v_dir = normalize(u.cam_pos.xyz - in.world_pos);
+
+    let absorb = exp(-depth * vec3<f32>(8.0, 2.8, 1.7) * max(u.params0.x * 1.6, 0.5));
+    let shallow_col = srgb_to_linear(vec3<f32>(0.10, 0.54, 0.60));
+    let deep_col = srgb_to_linear(vec3<f32>(0.014, 0.085, 0.17));
+    let body_col = mix(deep_col, shallow_col, absorb.g);
+
+    let refl_dir = reflect(-v_dir, n_water);
+    let sky_refl = eval_sky(refl_dir, sun, env_id, u.params1.w);
+    let fresnel = 0.03 + 0.97 * pow(clamp(1.0 - max(dot(n_water, v_dir), 0.0), 0.0, 1.0), 5.0);
+    let half_v = normalize(sun + v_dir);
+    let spec = pow(max(dot(n_water, half_v), 0.0), 200.0) * 3.8 * env_sun_color(env_id, sun.y);
+
+    // Shoreline edge foam + rapids whitewater foam driven by flow speed
+    let shore_foam = (1.0 - smoothstep(0.0, 0.011 + h0 * 0.008, depth)) * (0.5 + 0.5 * h0);
+    let rapid_foam = smoothstep(0.45, 0.95, speed) * smoothstep(0.42, 0.85, h0) * 0.85;
+    let foam = clamp(max(shore_foam * 0.82, rapid_foam), 0.0, 1.0);
+
+    var col = mix(body_col, sky_refl, clamp(fresnel * 0.84, 0.10, 0.90)) + spec;
+    col = mix(col, srgb_to_linear(vec3<f32>(0.90, 0.95, 0.99)), foam * 0.78);
+    let alpha = clamp(0.36 + (1.0 - absorb.r) * 0.56 + foam * 0.42, 0.36, 0.95);
     return vec4<f32>(aces_film(col * exposure), alpha);
 }

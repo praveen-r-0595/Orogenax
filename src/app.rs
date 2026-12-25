@@ -7,7 +7,7 @@ use egui_flex::{item, Flex, FlexAlign};
 use egui_snarl::ui::SnarlStyle;
 use egui_snarl::NodeId;
 
-use crate::core::{AutosaveManager, CameraBookmark, CameraState, ProjectFile};
+use crate::core::{AppPreferences, AutosaveManager, CameraBookmark, CameraState, ProjectFile};
 use crate::engine::buffers::GpuField;
 use crate::engine::gameplay::{analyze_walkability, evaluate_sightline, subdivide_spline_curve};
 use crate::engine::scatter::ScatterInstance;
@@ -36,9 +36,11 @@ use crate::ui::chrome::{self, ChromeAction, ChromeState};
 use crate::ui::export_dialog::{show_export_dialog, ExportDialogState};
 use crate::ui::icons::{self, Icon};
 use crate::ui::inspector::{
-    show_inspector_pane_with_footer, show_preview_pane, InspectorAction, Preview2D,
+    show_inspector_pane_full, show_preview_pane, InspectorAction, Preview2D,
 };
-use crate::ui::library::{show_material_slots_browser, show_node_library, NodeLibraryState};
+use crate::ui::library::{
+    show_macros_browser, show_material_slots_browser, show_node_library, NodeLibraryState,
+};
 use crate::ui::modifiers_ui::show_modifiers_section;
 use crate::ui::seed_explorer::{
     generate_seed_mutations, populate_seed_explorer_textures, show_seed_explorer_window,
@@ -363,8 +365,17 @@ fn detached_window_default_size(tab: StudioTab) -> [f32; 2] {
     }
 }
 
+struct MacroEditFrame {
+    parent_sheet: usize,
+    group_id: NodeId,
+    name: String,
+    def: MacroDef,
+    prev_selected: Option<NodeId>,
+}
+
 pub struct MatGenApp {
     doc: GraphDoc,
+    macro_stack: Vec<MacroEditFrame>,
     history: HistoryStack,
     selected_set: HashSet<NodeId>,
     active_preset: Option<PresetKind>,
@@ -400,6 +411,8 @@ pub struct MatGenApp {
     inspected_fields: (Option<GpuField>, Option<GpuField>, Option<GpuField>),
     compare_height: Option<GpuField>,
     hole_mask: Option<GpuField>,
+    river_water_h: Option<GpuField>,
+    river_flow: Option<GpuField>,
     scatter_preview: Vec<ScatterInstance>,
     node_cook_ms: HashMap<(usize, NodeId), f32>,
     node_thumb_textures: HashMap<(usize, NodeId), egui::TextureHandle>,
@@ -417,6 +430,7 @@ pub struct MatGenApp {
     active_sightline_handle: Option<usize>,
     dragging_sun_gizmo: bool,
     theme_mode: ThemeMode,
+    prefs: AppPreferences,
     autosave: AutosaveManager,
     show_recovery_prompt: bool,
     seed_explorer: SeedExplorerState,
@@ -434,8 +448,11 @@ impl MatGenApp {
         cc: &eframe::CreationContext<'_>,
         control: Option<ControlBridge>,
     ) -> Self {
-        let initial_theme = ThemeMode::Dark;
+        let prefs = AppPreferences::load_default();
+        let initial_theme = prefs.theme_mode;
+        let initial_scale = prefs.ui_scale_pct.clamp(75, 200);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        cc.egui_ctx.set_zoom_factor(initial_scale as f32 / 100.0);
         theme::apply_theme(&cc.egui_ctx, initial_theme);
 
         if let Some(ref bridge) = control {
@@ -468,6 +485,7 @@ impl MatGenApp {
 
         let mut app = Self {
             doc,
+            macro_stack: Vec::new(),
             history: HistoryStack::default(),
             selected_set,
             active_preset: Some(PresetKind::AlpinePeaks),
@@ -484,7 +502,7 @@ impl MatGenApp {
             dock_state: default_dock_state(),
             detached_tabs: Vec::new(),
             active_layout: LayoutPreset::SplitGraph3D,
-            ui_scale_pct: 100,
+            ui_scale_pct: initial_scale,
             library_state: NodeLibraryState::default(),
             canvas: SnarlCanvasState::default(),
             drag_undo_doc: None,
@@ -503,6 +521,8 @@ impl MatGenApp {
             inspected_fields: (None, None, None),
             compare_height: None,
             hole_mask: None,
+            river_water_h: None,
+            river_flow: None,
             scatter_preview: Vec::new(),
             node_cook_ms: HashMap::new(),
             node_thumb_textures: HashMap::new(),
@@ -520,6 +540,7 @@ impl MatGenApp {
             active_sightline_handle: None,
             dragging_sun_gizmo: false,
             theme_mode: initial_theme,
+            prefs,
             autosave,
             show_recovery_prompt,
             seed_explorer: SeedExplorerState::default(),
@@ -543,6 +564,7 @@ impl MatGenApp {
 
     fn apply_project_file(&mut self, ctx: &egui::Context, proj: ProjectFile) {
         self.history.push_discrete(self.doc.clone());
+        self.macro_stack.clear();
         self.doc = proj.graph;
         proj.camera.apply_to_orbit(&mut self.camera);
         self.camera_bookmarks = proj.camera.bookmarks;
@@ -575,6 +597,49 @@ impl MatGenApp {
         ctx.set_zoom_factor(clamped as f32 / 100.0);
         self.status_msg = Some(format!("UI Scale: {clamped}%"));
         ctx.request_repaint();
+    }
+
+    fn sync_window_prefs(&mut self, ctx: &egui::Context, force_save: bool) {
+        let (fs, max, inner) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.fullscreen.unwrap_or(self.prefs.window_fullscreen),
+                vp.maximized.unwrap_or(self.prefs.window_maximized),
+                vp.inner_rect.map(|r| [r.width(), r.height()]),
+            )
+        });
+        let mut changed = false;
+        if self.prefs.window_fullscreen != fs {
+            self.prefs.window_fullscreen = fs;
+            changed = true;
+        }
+        if self.prefs.window_maximized != max {
+            self.prefs.window_maximized = max;
+            changed = true;
+        }
+        if !fs && !max {
+            if let Some([w, h]) = inner {
+                if w >= 960.0
+                    && h >= 640.0
+                    && ((self.prefs.window_size[0] - w).abs() >= 4.0
+                        || (self.prefs.window_size[1] - h).abs() >= 4.0)
+                {
+                    self.prefs.window_size = [w.clamp(960.0, 3840.0), h.clamp(640.0, 2160.0)];
+                    changed = true;
+                }
+            }
+        }
+        if self.prefs.theme_mode != self.theme_mode {
+            self.prefs.theme_mode = self.theme_mode;
+            changed = true;
+        }
+        if self.prefs.ui_scale_pct != self.ui_scale_pct {
+            self.prefs.ui_scale_pct = self.ui_scale_pct;
+            changed = true;
+        }
+        if changed || force_save {
+            let _ = self.prefs.save_default();
+        }
     }
 
     fn main_dock_tab_count(&self) -> usize {
@@ -818,6 +883,8 @@ impl MatGenApp {
         self.inspected_fields = (res.insp_h, res.insp_c, res.insp_m);
         self.compare_height = res.compare_h;
         self.hole_mask = res.hole_h;
+        self.river_water_h = res.river_water_h;
+        self.river_flow = res.river_flow;
         self.scatter_preview = res.scatter_preview;
         self.vp_settings.compare_active = self.compare_height.is_some();
         self.node_cook_ms = res.node_cook_ms;
@@ -900,8 +967,106 @@ impl MatGenApp {
         ctx.request_repaint();
     }
 
+    fn active_edit_snarl(&self) -> &egui_snarl::Snarl<TerrainNode> {
+        self.macro_stack
+            .last()
+            .map(|f| &f.def.snarl)
+            .unwrap_or_else(|| self.doc.active_snarl())
+    }
+
+    fn active_edit_snarl_mut(&mut self) -> &mut egui_snarl::Snarl<TerrainNode> {
+        if let Some(frame) = self.macro_stack.last_mut() {
+            &mut frame.def.snarl
+        } else {
+            self.doc.active_snarl_mut()
+        }
+    }
+
+    fn sync_macro_stack_to_parent(&mut self) {
+        for idx in (0..self.macro_stack.len()).rev() {
+            let (parent_sheet, group_id, name, def_json) = {
+                let f = &self.macro_stack[idx];
+                let Ok(json) = serde_json::to_string(&f.def) else {
+                    continue;
+                };
+                (f.parent_sheet, f.group_id, f.name.clone(), json)
+            };
+            if idx == 0 {
+                if let Some(TerrainNode::Group {
+                    name: g_name,
+                    def_json: g_json,
+                    ..
+                }) = self
+                    .doc
+                    .snarl_at_mut(parent_sheet)
+                    .and_then(|s| s.get_node_mut(group_id))
+                {
+                    *g_name = name;
+                    *g_json = def_json;
+                }
+            } else if let Some(TerrainNode::Group {
+                name: g_name,
+                def_json: g_json,
+                ..
+            }) = self.macro_stack[idx - 1].def.snarl.get_node_mut(group_id)
+            {
+                *g_name = name;
+                *g_json = def_json;
+            }
+        }
+    }
+
+    fn enter_macro(&mut self, group_id: NodeId) {
+        let extracted = self.active_edit_snarl().get_node(group_id).and_then(|n| {
+            if let TerrainNode::Group { name, def_json, .. } = n {
+                serde_json::from_str::<MacroDef>(def_json)
+                    .ok()
+                    .map(|def| (name.clone(), def))
+            } else {
+                None
+            }
+        });
+        let Some((name, def)) = extracted else {
+            self.status_msg = Some("Cannot open macro (invalid Group definition)".to_string());
+            return;
+        };
+        let prev_selected = self.doc.selected;
+        self.macro_stack.push(MacroEditFrame {
+            parent_sheet: self.doc.active_sheet,
+            group_id,
+            name: name.clone(),
+            def,
+            prev_selected,
+        });
+        self.selected_set.clear();
+        self.doc.selected = None;
+        self.canvas.pending_fit_all = true;
+        self.status_msg = Some(format!("Editing macro: {name}"));
+    }
+
+    fn exit_macro_to_depth(&mut self, target_depth: usize) {
+        if target_depth >= self.macro_stack.len() {
+            return;
+        }
+        self.sync_macro_stack_to_parent();
+        let mut restore_sel = None;
+        while self.macro_stack.len() > target_depth {
+            if let Some(frame) = self.macro_stack.pop() {
+                restore_sel = frame.prev_selected;
+            }
+        }
+        self.selected_set.clear();
+        if let Some(id) = restore_sel {
+            self.selected_set.insert(id);
+        }
+        self.doc.selected = restore_sel;
+        self.canvas.pending_fit_all = true;
+        self.dirty_eval = true;
+    }
+
     fn load_preset(&mut self, preset: PresetKind, ctx: &egui::Context) {
         self.history.push_discrete(self.doc.clone());
+        self.macro_stack.clear();
         self.doc = build_preset(preset);
         self.selected_set.clear();
         if let Some(s) = self.doc.selected {
@@ -919,6 +1084,7 @@ impl MatGenApp {
 
     fn perform_undo(&mut self) {
         if self.history.undo(&mut self.doc) {
+            self.macro_stack.clear();
             self.selected_set.clear();
             if let Some(s) = self.doc.selected {
                 self.selected_set.insert(s);
@@ -930,6 +1096,7 @@ impl MatGenApp {
 
     fn perform_redo(&mut self) {
         if self.history.redo(&mut self.doc) {
+            self.macro_stack.clear();
             self.selected_set.clear();
             if let Some(s) = self.doc.selected {
                 self.selected_set.insert(s);
@@ -970,10 +1137,14 @@ impl MatGenApp {
                 self.seed_explorer.batch_nonce = self.seed_explorer.batch_nonce.wrapping_add(1);
                 self.refresh_seed_explorer(ctx);
             }
+            InspectorAction::DiveGroup(gid) => {
+                self.enter_macro(gid);
+            }
             InspectorAction::ExpandGroup(gid) => {
                 let before = self.doc.clone();
-                match expand_group(self.doc.active_snarl_mut(), gid) {
+                match expand_group(self.active_edit_snarl_mut(), gid) {
                     Ok(new_ids) => {
+                        self.sync_macro_stack_to_parent();
                         self.history.push_discrete(before);
                         self.selected_set = new_ids.iter().copied().collect();
                         self.doc.selected = new_ids.first().copied();
@@ -985,10 +1156,13 @@ impl MatGenApp {
             }
             InspectorAction::SaveMacro(gid) => {
                 if let Some(TerrainNode::Group { name, def_json, .. }) =
-                    self.doc.active_snarl().get_node(gid)
+                    self.active_edit_snarl().get_node(gid)
                 {
                     if let Ok(def) = serde_json::from_str::<MacroDef>(def_json) {
+                        let macro_dir = crate::graph::macro_def::user_macros_dir();
+                        let _ = std::fs::create_dir_all(&macro_dir);
                         if let Some(path) = rfd::FileDialog::new()
+                            .set_directory(&macro_dir)
                             .add_filter("Orogenax Macro", &["tmacro.json", "json"])
                             .set_file_name(format!("{name}.tmacro.json"))
                             .save_file()
@@ -1285,6 +1459,23 @@ impl MatGenApp {
         }
     }
 
+    fn capture_viewport_png(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("PNG Image", &["png"])
+            .set_file_name("orogenax_render.png")
+            .save_file()
+        {
+            match self.viewport.save_png(&path) {
+                Ok([w, h]) => {
+                    self.status_msg = Some(format!("Saved viewport PNG {w}×{h} to {}", path.display()));
+                }
+                Err(e) => {
+                    self.status_msg = Some(format!("Capture failed: {e}"));
+                }
+            }
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() {
             return;
@@ -1309,6 +1500,12 @@ impl MatGenApp {
         let mut toggle_compare = false;
         let mut toggle_knife = false;
         let mut toggle_fullscreen = false;
+        let mut capture_png = false;
+        let mut brush_radius_delta = 0.0f32;
+        let mut brush_strength_delta = 0.0f32;
+
+        let suppress_enum_arrows =
+            crate::ui::inspector::is_enum_dropdown_hovered(ctx) || egui::Popup::is_any_open(ctx);
 
         ctx.input(|i| {
             if i.modifiers.ctrl && i.key_pressed(egui::Key::Z) {
@@ -1350,11 +1547,13 @@ impl MatGenApp {
             if i.key_pressed(egui::Key::ArrowRight) {
                 nudge_delta.x += step;
             }
-            if i.key_pressed(egui::Key::ArrowUp) {
-                nudge_delta.y -= step;
-            }
-            if i.key_pressed(egui::Key::ArrowDown) {
-                nudge_delta.y += step;
+            if !suppress_enum_arrows {
+                if i.key_pressed(egui::Key::ArrowUp) {
+                    nudge_delta.y -= step;
+                }
+                if i.key_pressed(egui::Key::ArrowDown) {
+                    nudge_delta.y += step;
+                }
             }
 
             let num_keys = [
@@ -1424,6 +1623,23 @@ impl MatGenApp {
                 }
                 if i.key_pressed(egui::Key::F11) {
                     toggle_fullscreen = true;
+                }
+                if i.key_pressed(egui::Key::F12) {
+                    capture_png = true;
+                }
+                if i.key_pressed(egui::Key::OpenBracket) {
+                    if i.modifiers.shift {
+                        brush_strength_delta -= 0.05;
+                    } else {
+                        brush_radius_delta -= 0.01;
+                    }
+                }
+                if i.key_pressed(egui::Key::CloseBracket) {
+                    if i.modifiers.shift {
+                        brush_strength_delta += 0.05;
+                    } else {
+                        brush_radius_delta += 0.01;
+                    }
                 }
             }
             if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
@@ -1526,13 +1742,47 @@ impl MatGenApp {
             self.status_msg = Some(format!("Selected {} node(s)", self.selected_set.len()));
         }
         if do_escape {
-            self.selected_set.clear();
-            self.doc.selected = None;
-            self.canvas.knife_mode = false;
+            if !self.macro_stack.is_empty() {
+                self.exit_macro_to_depth(self.macro_stack.len() - 1);
+            } else {
+                self.selected_set.clear();
+                self.doc.selected = None;
+                self.canvas.knife_mode = false;
+            }
+        }
+        if brush_radius_delta.abs() > 1e-6 || brush_strength_delta.abs() > 1e-6 {
+            if let Some(sid) = self.doc.selected {
+                let before = self.doc.clone();
+                let mut msg = None;
+                if let Some(node) = self.active_edit_snarl_mut().get_node_mut(sid) {
+                    match node {
+                        TerrainNode::Sculpt { radius, strength, .. }
+                        | TerrainNode::MaskPaint { radius, strength, .. } => {
+                            if brush_radius_delta.abs() > 1e-6 {
+                                *radius = (*radius + brush_radius_delta).clamp(0.01, 0.5);
+                                msg = Some(format!("Brush Radius: {:.3}", *radius));
+                            }
+                            if brush_strength_delta.abs() > 1e-6 {
+                                *strength = (*strength + brush_strength_delta).clamp(0.02, 1.0);
+                                msg = Some(format!("Brush Strength: {:.2}", *strength));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(m) = msg {
+                    self.history.record_continuous(&before);
+                    self.sync_macro_stack_to_parent();
+                    self.status_msg = Some(m);
+                }
+            }
         }
         if toggle_fullscreen {
             let is_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!is_fs));
+        }
+        if capture_png {
+            self.capture_viewport_png();
         }
         if nudge_delta.length_sq() > 1e-6 && !self.selected_set.is_empty() {
             let before = self.doc.clone();
@@ -1595,11 +1845,16 @@ impl MatGenApp {
         let p = theme::palette(self.theme_mode);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            for (is_mat, label, tip) in [
-                (false, "Catalog", "Browse Terrain Nodes"),
-                (true, "Materials", "LookDev PBR Material Slots"),
+            for (tab_idx, label, tip) in [
+                (0u8, "Catalog", "Browse Terrain Nodes"),
+                (1u8, "Materials", "LookDev PBR Material Slots"),
+                (2u8, "Macros", "Reusable Saved Macro Library"),
             ] {
-                let active = self.library_state.show_materials_tab == is_mat;
+                let active = match tab_idx {
+                    1 => self.library_state.show_materials_tab && !self.library_state.show_macros_tab,
+                    2 => self.library_state.show_macros_tab,
+                    _ => !self.library_state.show_materials_tab && !self.library_state.show_macros_tab,
+                };
                 let text = if active {
                     egui::RichText::new(label)
                         .font(icons::semibold_font_id(11.5))
@@ -1618,11 +1873,38 @@ impl MatGenApp {
                     )
                     .on_hover_text(tip);
                 if resp.clicked() {
-                    self.library_state.show_materials_tab = is_mat;
+                    self.library_state.show_materials_tab = tab_idx == 1;
+                    self.library_state.show_macros_tab = tab_idx == 2;
                 }
             }
         });
         ui.add_space(6.0);
+        if self.library_state.show_macros_tab {
+            if let Some(path) = show_macros_browser(ui) {
+                match MacroDef::load_from_file(&path) {
+                    Ok(def) => {
+                        let before = self.doc.clone();
+                        let pos = self
+                            .canvas
+                            .visible_center_graph_pos(self.active_edit_snarl().node_ids().count());
+                        match instantiate_macro(self.active_edit_snarl_mut(), &def, pos) {
+                            Ok(id) => {
+                                self.sync_macro_stack_to_parent();
+                                self.history.push_discrete(before);
+                                self.selected_set.clear();
+                                self.selected_set.insert(id);
+                                self.doc.selected = Some(id);
+                                self.dirty_eval = true;
+                                self.status_msg = Some(format!("Inserted macro {}", def.name));
+                            }
+                            Err(e) => self.status_msg = Some(e),
+                        }
+                    }
+                    Err(e) => self.status_msg = Some(e),
+                }
+            }
+            return;
+        }
         if self.library_state.show_materials_tab {
             show_material_slots_browser(ui, &mut self.vp_settings);
             return;
@@ -1631,8 +1913,9 @@ impl MatGenApp {
             let before = self.doc.clone();
             let pos = self
                 .canvas
-                .visible_center_graph_pos(self.doc.active_snarl().node_ids().count());
-            let id = self.doc.active_snarl_mut().insert_node(pos, (entry.make)());
+                .visible_center_graph_pos(self.active_edit_snarl().node_ids().count());
+            let id = self.active_edit_snarl_mut().insert_node(pos, (entry.make)());
+            self.sync_macro_stack_to_parent();
             self.history.push_discrete(before);
             self.selected_set.clear();
             self.selected_set.insert(id);
@@ -1696,8 +1979,12 @@ impl MatGenApp {
         let mut mod_changed = false;
         let mut expr_changed = false;
 
-        let node_mut = sel.and_then(|id| self.doc.active_snarl_mut().get_node_mut(id));
-        let insp_out = show_inspector_pane_with_footer(
+        let node_mut = if let Some(frame) = self.macro_stack.last_mut() {
+            sel.and_then(|id| frame.def.snarl.get_node_mut(id))
+        } else {
+            sel.and_then(|id| self.doc.active_snarl_mut().get_node_mut(id))
+        };
+        let insp_out = show_inspector_pane_full(
             ui,
             sel,
             node_mut,
@@ -1708,6 +1995,7 @@ impl MatGenApp {
             } else {
                 None
             },
+            Some(&self.preview_2d),
             Some(&self.preview_2d.elev_hist),
             |ui| {
                 if let Some(sel_id) = sel {
@@ -1764,6 +2052,7 @@ impl MatGenApp {
             },
         );
         if insp_out.params_changed {
+            self.sync_macro_stack_to_parent();
             self.history.record_continuous(&before_doc);
             self.dirty_eval = true;
         }
@@ -2046,18 +2335,55 @@ impl MatGenApp {
         frame: &mut eframe::Frame,
     ) {
         let sel_id = self.doc.selected;
-        let (has_brush_node, brush_radius) = sel_id
+        let (has_brush_node, brush_radius, brush_is_sub, tool_pill_text) = sel_id
             .and_then(|id| self.doc.active_snarl().get_node(id))
             .map(|n| match n {
-                TerrainNode::Sculpt { radius, .. } => (true, *radius),
-                TerrainNode::MaskPaint { radius, .. } => (true, *radius),
-                _ => (false, 0.08),
+                TerrainNode::Sculpt { brush, radius, strength, .. } => {
+                    let is_sub = matches!(brush, BrushKind::Lower | BrushKind::Erase);
+                    (
+                        true,
+                        *radius,
+                        is_sub,
+                        Some(format!(
+                            "Sculpt ({brush:?})  ·  R {radius:.2}  ·  S {strength:.2}  ·  [ / ] Size  ·  Alt+LMB Orbit"
+                        )),
+                    )
+                }
+                TerrainNode::MaskPaint { brush, radius, strength, .. } => {
+                    let is_sub = matches!(brush, BrushKind::Lower | BrushKind::Erase);
+                    (
+                        true,
+                        *radius,
+                        is_sub,
+                        Some(format!(
+                            "Mask Paint ({brush:?})  ·  R {radius:.2}  ·  S {strength:.2}  ·  [ / ] Size  ·  Alt+LMB Orbit"
+                        )),
+                    )
+                }
+                TerrainNode::Spline { kind, points, .. } => (
+                    false,
+                    0.08,
+                    false,
+                    Some(format!(
+                        "{kind:?} Spline  ·  {} pts  ·  Drag Point  ·  Shift+Click Add  ·  Alt+Click Remove",
+                        points.len()
+                    )),
+                ),
+                TerrainNode::Stamp { scale, rotation_deg, .. } => (
+                    false,
+                    0.08,
+                    false,
+                    Some(format!(
+                        "Stamp  ·  Scale {scale:.2}  ·  Rot {rotation_deg:.0}°  ·  Drag Move  ·  Shift+Drag Scale/Rot"
+                    )),
+                ),
+                _ => (false, 0.08, false, None),
             })
-            .unwrap_or((false, 0.08));
+            .unwrap_or((false, 0.08, false, None));
 
         let label = self.preview_2d.source_label.clone();
         let p_bar = theme::palette(self.theme_mode);
-        let bar_resp = egui::Frame::NONE
+        let bar_inner = egui::Frame::NONE
             .fill(p_bar.bg_base)
             .inner_margin(egui::Margin::symmetric(12, 5))
             .show(ui, |ui| {
@@ -2067,9 +2393,12 @@ impl MatGenApp {
                     &mut self.camera,
                     &label,
                     has_brush_node,
-                );
-            })
-            .response;
+                )
+            });
+        let bar_resp = bar_inner.response;
+        if bar_inner.inner.capture_png {
+            self.capture_viewport_png();
+        }
         ui.painter().hline(
             bar_resp.rect.x_range(),
             bar_resp.rect.bottom(),
@@ -2078,7 +2407,7 @@ impl MatGenApp {
 
         let (time_sec, stable_dt) = ui.input(|i| (i.time as f32, i.stable_dt));
         self.vp_settings.elapsed_sec = time_sec;
-        if self.vp_settings.water_enabled {
+        if self.vp_settings.water_enabled || self.river_water_h.is_some() {
             ui.ctx().request_repaint();
         }
         self.viewport.set_mesh_quality(self.vp_settings.mesh_quality);
@@ -2099,7 +2428,7 @@ impl MatGenApp {
             };
 
             let h_field = insp_h.as_ref().unwrap_or(&dummy_s);
-            self.viewport.render_with_compare_and_hole(
+            self.viewport.render_full(
                 &self.camera,
                 &self.vp_settings,
                 h_field,
@@ -2107,6 +2436,8 @@ impl MatGenApp {
                 insp_m.as_ref(),
                 self.compare_height.as_ref(),
                 self.hole_mask.as_ref(),
+                self.river_water_h.as_ref(),
+                self.river_flow.as_ref(),
                 &dummy_s,
                 &dummy_c,
             );
@@ -2138,12 +2469,40 @@ impl MatGenApp {
 
             if brush_active {
                 if let Some((uv, _)) = ray_hit {
-                    self.vp_settings.brush_cursor = [uv[0], uv[1], brush_radius, 1.0];
+                    let signed_r = if brush_is_sub {
+                        -brush_radius
+                    } else {
+                        brush_radius
+                    };
+                    self.vp_settings.brush_cursor = [uv[0], uv[1], signed_r, 1.0];
                 } else {
                     self.vp_settings.brush_cursor[3] = 0.0;
                 }
             } else {
                 self.vp_settings.brush_cursor[3] = 0.0;
+            }
+
+            if let Some(ref tool_txt) = tool_pill_text {
+                let tp = ui.painter_at(resp.rect);
+                let pw = (tool_txt.len() as f32 * 5.8 + 26.0).clamp(180.0, resp.rect.width() - 24.0);
+                let pr = egui::Rect::from_center_size(
+                    egui::pos2(resp.rect.center().x, resp.rect.top() + 24.0),
+                    egui::vec2(pw, 24.0),
+                );
+                tp.rect(
+                    pr,
+                    6.0,
+                    egui::Color32::from_rgba_unmultiplied(18, 18, 22, 212),
+                    egui::Stroke::new(0.8, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+                    egui::StrokeKind::Inside,
+                );
+                tp.text(
+                    pr.center(),
+                    egui::Align2::CENTER_CENTER,
+                    tool_txt,
+                    egui::FontId::proportional(10.5),
+                    egui::Color32::from_gray(232),
+                );
             }
 
             let mut spline_consumed_drag = false;
@@ -2227,7 +2586,26 @@ impl MatGenApp {
                         }
                     }
 
-                    if ui.input(|i| i.pointer.primary_pressed()) && !alt_down {
+                    if ui.input(|i| i.pointer.primary_pressed()) && alt_down && points.len() > 2 {
+                        if let Some(mpos) = pointer_pos {
+                            if let Some((rm_idx, _)) = screen_handles
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(idx, sp)| sp.map(|p| (idx, p.distance(mpos))))
+                                .filter(|(_, d)| *d < 14.0)
+                                .min_by(|a, b| a.1.total_cmp(&b.1))
+                            {
+                                let before = self.doc.clone();
+                                if let Some(TerrainNode::Spline { points, .. }) =
+                                    self.doc.active_snarl_mut().get_node_mut(sid)
+                                {
+                                    points.remove(rm_idx);
+                                    self.history.push_discrete(before);
+                                    self.dirty_eval = true;
+                                }
+                            }
+                        }
+                    } else if ui.input(|i| i.pointer.primary_pressed()) && !alt_down {
                         if let Some(mpos) = pointer_pos {
                             self.active_spline_handle = screen_handles
                                 .iter()
@@ -2293,9 +2671,9 @@ impl MatGenApp {
                             0.2
                         };
                         glam::Vec3::new(
-                            (uv[0] - 0.5) * 4.0,
+                            (uv[0] - 0.5) * 2.0,
                             h * self.vp_settings.height_scale + 0.02,
-                            (uv[1] - 0.5) * 4.0,
+                            (uv[1] - 0.5) * 2.0,
                         )
                     };
                     let mut ring_pts = Vec::with_capacity(25);
@@ -3560,10 +3938,66 @@ impl MatGenApp {
             egui::Stroke::new(1.0, p_bar.border_subtle),
         );
 
+        let mut exit_to_depth: Option<usize> = None;
+        if !self.macro_stack.is_empty() {
+            let bc_resp = egui::Frame::NONE
+                .fill(p_bar.bg_surface)
+                .inner_margin(egui::Margin::symmetric(12, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if icons::small_icon_button(ui, Icon::ChevronLeft, false, "Exit Macro (Esc)")
+                            .clicked()
+                        {
+                            exit_to_depth = Some(self.macro_stack.len().saturating_sub(1));
+                        }
+                        let root_name = self.doc.sheet_name(self.doc.active_sheet).to_string();
+                        if ui
+                            .button(egui::RichText::new(root_name).size(11.0).color(p_bar.text_muted))
+                            .clicked()
+                        {
+                            exit_to_depth = Some(0);
+                        }
+                        for (idx, frame) in self.macro_stack.iter().enumerate() {
+                            ui.label(
+                                egui::RichText::new("›")
+                                    .size(12.0)
+                                    .color(p_bar.text_muted),
+                            );
+                            let is_last = idx + 1 == self.macro_stack.len();
+                            let lbl = egui::RichText::new(&frame.name).size(11.0).color(if is_last {
+                                p_bar.text_primary
+                            } else {
+                                p_bar.text_muted
+                            });
+                            if is_last {
+                                ui.label(lbl.strong());
+                            } else if ui.button(lbl).clicked() {
+                                exit_to_depth = Some(idx + 1);
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new("Editing inside Macro · Esc to go up")
+                                    .size(10.5)
+                                    .color(p_bar.text_muted),
+                            );
+                        });
+                    });
+                })
+                .response;
+            ui.painter().hline(
+                bc_resp.rect.x_range(),
+                bc_resp.rect.bottom(),
+                egui::Stroke::new(1.0, p_bar.border_subtle),
+            );
+        }
+
         let before_graph = self.doc.clone();
         let was_dragging = self.canvas.is_dragging_nodes();
         let prev_inspected = (self.doc.inspected_sheet, self.doc.inspected);
         let active_sheet = self.doc.active_sheet;
+        let macro_depth = self.macro_stack.len();
         let mut graph_changed = false;
         let mut expand_req = None;
         let mut save_macro_req = None;
@@ -3576,12 +4010,15 @@ impl MatGenApp {
         let mut node_flags = std::mem::take(&mut self.doc.node_flags);
         let mut backdrops = std::mem::take(&mut self.doc.backdrops);
         let mut compare_node = self.doc.compare_node;
-        let snarl_ref = if active_sheet == 0 || active_sheet - 1 >= self.doc.extra_sheets.len() {
-            &mut self.doc.snarl
-        } else {
-            &mut self.doc.extra_sheets[active_sheet - 1].snarl
-        };
         {
+            let snarl_ref: &mut egui_snarl::Snarl<TerrainNode> =
+                if let Some(frame) = self.macro_stack.last_mut() {
+                    &mut frame.def.snarl
+                } else if active_sheet == 0 || active_sheet - 1 >= self.doc.extra_sheets.len() {
+                    &mut self.doc.snarl
+                } else {
+                    &mut self.doc.extra_sheets[active_sheet - 1].snarl
+                };
             let ov = GraphOverlayData {
                 node_flags: &mut node_flags,
                 compare_node: &mut compare_node,
@@ -3595,7 +4032,7 @@ impl MatGenApp {
                 ui,
                 snarl_ref,
                 &self.snarl_style,
-                ("matgen-snarl", active_sheet),
+                ("matgen-snarl", active_sheet, macro_depth),
                 &mut self.doc.selected,
                 &mut self.selected_set,
                 active_sheet,
@@ -3611,6 +4048,7 @@ impl MatGenApp {
         self.doc.node_flags = node_flags;
         self.doc.backdrops = backdrops;
         self.doc.compare_node = compare_node;
+        let dive_req = self.canvas.pending_dive_group.take();
 
         let is_dragging = self.canvas.is_dragging_nodes();
         if !was_dragging && is_dragging {
@@ -3625,15 +4063,22 @@ impl MatGenApp {
         }
 
         if graph_changed {
+            self.sync_macro_stack_to_parent();
             let snap = self.drag_undo_doc.take().unwrap_or(before_graph);
             self.history.push_discrete(snap);
             self.dirty_eval = true;
         } else if self.canvas.layout_changed {
+            self.sync_macro_stack_to_parent();
             let snap = self.drag_undo_doc.take().unwrap_or(before_graph);
             self.history.push_discrete(snap);
         }
         if !is_dragging {
             self.drag_undo_doc = None;
+        }
+        if let Some(depth) = exit_to_depth {
+            self.exit_macro_to_depth(depth);
+        } else if let Some(gid) = dive_req {
+            self.enter_macro(gid);
         }
         if let Some(gid) = expand_req {
             self.handle_group_action(InspectorAction::ExpandGroup(gid), ui.ctx());
@@ -3772,48 +4217,88 @@ impl eframe::App for MatGenApp {
         // Quick-Add Search Window
         if self.quick_add_open {
             let mut open = self.quick_add_open;
+            let mut pick_entry = None;
             egui::Window::new("Quick Add Node")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 60.0])
                 .show(&ctx, |ui| {
-                    ui.set_min_width(280.0);
-                    let resp = ui.text_edit_singleline(&mut self.quick_add_query);
+                    ui.set_min_width(320.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.quick_add_query)
+                            .hint_text("Search node, category, or shortcode..."),
+                    );
                     resp.request_focus();
+                    let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
 
                     let q = self.quick_add_query.trim().to_lowercase();
+                    let mut matches: Vec<_> = TerrainNode::catalog()
+                        .iter()
+                        .filter(|entry| {
+                            q.is_empty()
+                                || entry.name.to_lowercase().contains(&q)
+                                || entry.shortcode.eq_ignore_ascii_case(&q)
+                                || entry.category.label().to_lowercase().contains(&q)
+                        })
+                        .collect();
+                    if !q.is_empty() {
+                        matches.sort_by_key(|e| {
+                            if e.shortcode.eq_ignore_ascii_case(&q) {
+                                0u8
+                            } else if e.name.to_lowercase().starts_with(&q) {
+                                1u8
+                            } else {
+                                2u8
+                            }
+                        });
+                    }
+                    if enter_pressed {
+                        pick_entry = matches.first().copied().copied();
+                    }
+
                     ui.separator();
-                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                        for entry in TerrainNode::catalog() {
-                            if !q.is_empty()
-                                && !entry.name.to_lowercase().contains(&q)
-                                && entry.shortcode != q
-                                && !entry.category.label().to_lowercase().contains(&q)
-                            {
-                                continue;
-                            }
-                            let label = format!("{}  [{}]  —  {}", entry.name, entry.shortcode, entry.category.label());
-                            if ui.button(label).clicked() {
-                                let before = self.doc.clone();
-                                let pos = self.canvas.visible_center_graph_pos(
-                                    self.doc.active_snarl().node_ids().count(),
-                                );
-                                let id = self
-                                    .doc
-                                    .active_snarl_mut()
-                                    .insert_node(pos, (entry.make)());
-                                self.history.push_discrete(before);
-                                self.selected_set.clear();
-                                self.selected_set.insert(id);
-                                self.doc.selected = Some(id);
-                                self.dirty_eval = true;
-                                self.quick_add_open = false;
-                            }
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        for entry in matches {
+                            ui.horizontal(|ui| {
+                                let cat_col = entry.category.header_color();
+                                ui.label(icons::rich(
+                                    icons::category_icon(entry.category),
+                                    12.0,
+                                    cat_col,
+                                ));
+                                let label = format!("{}  [{}]", entry.name, entry.shortcode);
+                                if ui.button(label).on_hover_text(entry.description).clicked() {
+                                    pick_entry = Some(*entry);
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        egui::RichText::new(entry.category.label())
+                                            .size(10.0)
+                                            .color(cat_col.gamma_multiply(0.85)),
+                                    );
+                                });
+                            });
                         }
                     });
                 });
-            self.quick_add_open = open;
+            if let Some(entry) = pick_entry {
+                let before = self.doc.clone();
+                let pos = self
+                    .canvas
+                    .visible_center_graph_pos(self.active_edit_snarl().node_ids().count());
+                let id = self.active_edit_snarl_mut().insert_node(pos, (entry.make)());
+                self.sync_macro_stack_to_parent();
+                self.history.push_discrete(before);
+                self.selected_set.clear();
+                self.selected_set.insert(id);
+                self.doc.selected = Some(id);
+                self.dirty_eval = true;
+                self.quick_add_open = false;
+                self.status_msg = Some(format!("Added {}", entry.name));
+            } else {
+                self.quick_add_open = open;
+            }
         }
 
         // Global Command Palette (Ctrl+K)
@@ -3898,9 +4383,12 @@ impl eframe::App for MatGenApp {
                                 close_after = true;
                             }
                         }
-                        let builtins: [(&str, fn(&mut Self, &egui::Context)); 8] = [
+                        let builtins: [(&str, fn(&mut Self, &egui::Context)); 9] = [
                             ("Action: Export Game Pack...", |app, _| {
                                 app.export_dialog.open = true;
+                            }),
+                            ("Action: Capture Viewport PNG (F12)", |app, _| {
+                                app.capture_viewport_png();
                             }),
                             ("Action: Toggle Fullscreen (F11)", |_, ctx| {
                                 let is_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -4152,10 +4640,14 @@ impl eframe::App for MatGenApp {
             )
         });
 
+        self.sync_window_prefs(&ctx, false);
         chrome::handle_window_resize_and_border(&ctx, self.theme_mode);
     }
 
     fn on_exit(&mut self) {
+        self.prefs.theme_mode = self.theme_mode;
+        self.prefs.ui_scale_pct = self.ui_scale_pct;
+        let _ = self.prefs.save_default();
         self.scheduler.cancel_active();
         self.autosave.mark_clean_exit();
     }

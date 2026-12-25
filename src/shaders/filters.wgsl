@@ -151,7 +151,7 @@ fn cs_combine(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (mode == 12u) {
         // Difference
         res_val = mix(a, abs(a - b), ratio);
-    } else {
+    } else if (mode == 13u) {
         // HeightBlend
         let sharp = max(uniforms.p0.y, 0.02);
         let ma = a + (1.0 - ratio);
@@ -160,6 +160,60 @@ fn cs_combine(@builtin(global_invocation_id) gid: vec3<u32>) {
         let wa = exp((ma - mx) / sharp);
         let wb = exp((mb - mx) / sharp);
         res_val = (a * wa + b * wb) / max(wa + wb, 1e-5);
+    } else if (mode == 14u) {
+        // SignedAdd
+        res_val = a + (b - 0.5) * 2.0 * ratio;
+    } else if (mode == 15u) {
+        // SoftLight
+        let ac = clamp(a, 0.0, 1.0);
+        let bc = clamp(b, 0.0, 1.0);
+        let sl = (1.0 - 2.0 * bc) * ac * ac + 2.0 * bc * ac;
+        res_val = mix(a, sl, ratio);
+    } else if (mode == 16u) {
+        // HardLight
+        let ac = clamp(a, 0.0, 1.0);
+        let bc = clamp(b, 0.0, 1.0);
+        let hl = select(1.0 - 2.0 * (1.0 - ac) * (1.0 - bc), 2.0 * ac * bc, bc < 0.5);
+        res_val = mix(a, hl, ratio);
+    } else if (mode == 17u) {
+        // Exclusion
+        let ac = clamp(a, 0.0, 1.0);
+        let bc = clamp(b, 0.0, 1.0);
+        res_val = mix(a, ac + bc - 2.0 * ac * bc, ratio);
+    } else if (mode == 18u) {
+        // Dodge
+        let ac = clamp(a, 0.0, 1.0);
+        let bc = clamp(b, 0.0, 1.0);
+        let dg = select(1.5, clamp(ac / max(1.0 - bc, 1e-3), 0.0, 1.5), bc < 0.999);
+        res_val = mix(a, dg, ratio);
+    } else if (mode == 19u) {
+        // Burn
+        let ac = clamp(a, 0.0, 1.0);
+        let bc = clamp(b, 0.0, 1.0);
+        let bn = select(0.0, clamp(1.0 - (1.0 - ac) / max(bc, 1e-3), 0.0, 1.0), bc > 0.001);
+        res_val = mix(a, bn, ratio);
+    } else if (mode == 20u) {
+        // LinearLight
+        let ac = clamp(a, 0.0, 1.0);
+        let bc = clamp(b, 0.0, 1.0);
+        let ll = clamp(ac + 2.0 * bc - 1.0, 0.0, 1.5);
+        res_val = mix(a, ll, ratio);
+    } else if (mode == 21u) {
+        // PinLight
+        let ac = clamp(a, 0.0, 1.0);
+        let bc = clamp(b, 0.0, 1.0);
+        let pl = select(max(ac, 2.0 * (bc - 0.5)), min(ac, 2.0 * bc), bc < 0.5);
+        res_val = mix(a, pl, ratio);
+    } else if (mode == 22u) {
+        // Hypotenuse
+        let hyp = sqrt(max(a, 0.0) * max(a, 0.0) + max(b, 0.0) * max(b, 0.0));
+        res_val = mix(a, hyp, ratio);
+    } else if (mode == 23u) {
+        // Power
+        let exp_v = mix(1.0, 0.25 + clamp(b, 0.0, 1.0) * 2.5, ratio);
+        res_val = pow(clamp(a, 1e-4, 2.0), exp_v);
+    } else {
+        res_val = a;
     }
 
     out_field[idx] = clamp(res_val, -1.0, 2.0);
@@ -682,4 +736,195 @@ fn cs_stratify(@builtin(global_invocation_id) gid: vec3<u32>) {
     let slope_w = mix(1.0, smoothstep(0.06, 0.50, grad), slope_bias);
     let eff = clamp(strength * m * slope_w, 0.0, 1.0);
     out_field[idx] = clamp(h + ds * eff, -1.0, 2.0);
+}
+
+fn voronoi_edge_and_cell(p: vec2<f32>, seed: u32) -> vec2<f32> {
+    let ip = vec2<i32>(floor(p));
+    let fp = fract(p);
+    var d1 = 10.0;
+    var d2 = 10.0;
+    var best_cell = 0.0;
+
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let cell = ip + vec2<i32>(dx, dy);
+            let h1 = hash2_u32(cell.x, cell.y, seed);
+            let h2 = hash2_u32(cell.x, cell.y, seed ^ 0x9e3779b9u);
+            let jx = f32(h1 & 0xffffu) / 65535.0;
+            let jy = f32(h2 & 0xffffu) / 65535.0;
+            let pt = vec2<f32>(f32(dx), f32(dy)) + vec2<f32>(jx, jy) * 0.86 + vec2<f32>(0.07);
+            let d = length(pt - fp);
+            if (d < d1) {
+                d2 = d1;
+                d1 = d;
+                best_cell = f32((h1 >> 16u) & 0xffffu) / 65535.0;
+            } else if (d < d2) {
+                d2 = d;
+            }
+        }
+    }
+    return vec2<f32>(max(d2 - d1, 0.0), best_cell);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_fracture(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let res = uniforms.u.x;
+    if (gid.x >= res || gid.y >= res) { return; }
+    let idx = gid.y * res + gid.x;
+    let h = in_a[idx];
+    let seed = uniforms.u.z;
+    let has_mask = (uniforms.u.w & 1u) != 0u;
+    let output_mode = (uniforms.u.w >> 1u) & 1u;
+    let m = select(1.0, clamp(in_mask[idx], 0.0, 1.0), has_mask);
+
+    let scale = max(uniforms.p0.x, 1.0);
+    let depth = uniforms.p0.y;
+    let crack_w = max(uniforms.p0.z, 0.005);
+    let sharpness = clamp(uniforms.p0.w, 0.0, 1.0);
+    let warp_str = clamp(uniforms.p1.x, 0.0, 1.0);
+    let block_tilt = clamp(uniforms.p1.y, 0.0, 1.0);
+    let slope_bias = clamp(uniforms.p1.z, 0.0, 1.0);
+
+    let uv = world_uv(gid.xy, uniforms);
+    let wx = (fbm2d(uv * 3.5, 3u, 0.5, 2.0, seed ^ 0x517cc1b7u) - 0.5) * 0.22 * warp_str;
+    let wy = (fbm2d(uv * 3.5 + vec2<f32>(4.1, 2.7), 3u, 0.5, 2.0, seed ^ 0x2c1b3c6du) - 0.5) * 0.22 * warp_str;
+    let wp = (uv + vec2<f32>(wx, wy)) * scale;
+
+    let v1 = voronoi_edge_and_cell(wp, seed);
+    let v2 = voronoi_edge_and_cell(wp * 2.3 + vec2<f32>(7.3, 1.9), seed ^ 0x63d83595u);
+
+    let c1 = 1.0 - smoothstep(0.0, crack_w, v1.x);
+    let c2 = 1.0 - smoothstep(0.0, crack_w * 0.8, v2.x);
+    let c_raw = clamp(max(c1, c2 * 0.38), 0.0, 1.0);
+    let c_shaped = pow(c_raw, mix(0.75, 2.2, sharpness));
+
+    if (output_mode == 1u) {
+        out_field[idx] = clamp(c_shaped * m, 0.0, 1.0);
+        return;
+    }
+
+    let ix = i32(gid.x);
+    let iy = i32(gid.y);
+    let hx = 0.5 * (sample_texel(ix + 1, iy, res) - sample_texel(ix - 1, iy, res));
+    let hy = 0.5 * (sample_texel(ix, iy + 1, res) - sample_texel(ix, iy - 1, res));
+    let grad = length(vec2<f32>(hx, hy)) * 0.325 * f32(res - 1u);
+    let slope_w = mix(1.0, smoothstep(0.05, 0.55, grad), slope_bias);
+    let eff = m * slope_w;
+
+    let block_shift = (v1.y - 0.5) * depth * 0.72 * block_tilt;
+    let carved = -c_shaped * depth;
+    out_field[idx] = clamp(h + (carved + block_shift) * eff, -1.0, 2.0);
+}
+
+fn sample_in_a_bilinear(uv: vec2<f32>, res: u32) -> f32 {
+    let max_i = f32(res - 1u);
+    let p = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * max_i;
+    let i0 = vec2<u32>(floor(p));
+    let i1 = min(i0 + vec2<u32>(1u, 1u), vec2<u32>(res - 1u, res - 1u));
+    let f = fract(p);
+    let v00 = in_a[i0.y * res + i0.x];
+    let v10 = in_a[i0.y * res + i1.x];
+    let v01 = in_a[i1.y * res + i0.x];
+    let v11 = in_a[i1.y * res + i1.x];
+    return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_fault(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let res = uniforms.u.x;
+    if (gid.x >= res || gid.y >= res) { return; }
+    let idx = gid.y * res + gid.x;
+    let seed = uniforms.u.z;
+    let count = clamp(uniforms.u.y, 1u, 6u);
+    let has_mask = (uniforms.u.w & 1u) != 0u;
+    let output_mode = (uniforms.u.w >> 1u) & 1u;
+    let m = select(1.0, clamp(in_mask[idx], 0.0, 1.0), has_mask);
+
+    let angle = radians(uniforms.p0.x);
+    let base_offset = uniforms.p0.y;
+    let throw_h = uniforms.p0.z;
+    let shear_amt = uniforms.p0.w;
+    let width = max(uniforms.p1.x, 0.004);
+    let curve_amp = uniforms.p1.y;
+    let curve_freq = max(uniforms.p1.z, 0.25);
+
+    let strike = vec2<f32>(cos(angle), sin(angle));
+    let perp = vec2<f32>(-strike.y, strike.x);
+    let uv = world_uv(gid.xy, uniforms);
+    let local_uv = vec2<f32>(f32(gid.x), f32(gid.y)) / max(f32(res - 1u), 1.0);
+
+    var sample_uv = local_uv;
+    var throw_sum = 0.0;
+    var line_mask = 0.0;
+    let denom = max(f32(count), 1.0);
+
+    for (var fi = 0u; fi < count; fi = fi + 1u) {
+        let f_seed = seed ^ (fi * 0x9e3779b9u);
+        let spread = select(0.0, (f32(fi) / max(denom - 1.0, 1.0) - 0.5) * 0.62, count > 1u);
+        let rel = uv - vec2<f32>(0.5, 0.5);
+        let along = dot(rel, strike);
+        let across = dot(rel, perp) - base_offset - spread;
+        let meander = (fbm2d(vec2<f32>(along * curve_freq + 3.1, f32(fi) * 1.7), 3u, 0.5, 2.0, f_seed) - 0.5) * 2.0 * curve_amp;
+        let dist = across - meander;
+        let step_t = smoothstep(-width, width, dist);
+        let scarp = exp(-(dist * dist) / max(width * width * 1.2, 1e-5));
+        let weight = 1.0 / sqrt(denom);
+        sample_uv = sample_uv + strike * ((step_t - 0.5) * shear_amt * weight * m);
+        throw_sum = throw_sum + (step_t - 0.5) * throw_h * weight;
+        line_mask = max(line_mask, scarp);
+    }
+
+    if (output_mode == 1u) {
+        out_field[idx] = clamp(line_mask * m, 0.0, 1.0);
+        return;
+    }
+
+    let base_h = in_a[idx];
+    let sheared_h = sample_in_a_bilinear(sample_uv, res);
+    let h = mix(base_h, sheared_h, m);
+    out_field[idx] = clamp(h + throw_sum * m, -1.0, 2.0);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_transpose_extract(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let res = uniforms.u.x;
+    if (gid.x >= res || gid.y >= res) { return; }
+    let idx = gid.y * res + gid.x;
+    let detail_raw = in_a[idx];
+    let detail_low = in_b[idx];
+    let clamp_d = max(uniforms.p0.x, 0.01);
+    out_field[idx] = clamp(detail_raw - detail_low, -clamp_d, clamp_d);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_transpose_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let res = uniforms.u.x;
+    if (gid.x >= res || gid.y >= res) { return; }
+    let idx = gid.y * res + gid.x;
+    let has_mask = (uniforms.u.w & 1u) != 0u;
+    let output_mode = (uniforms.u.w >> 1u) & 1u;
+    let m = select(1.0, clamp(in_mask[idx], 0.0, 1.0), has_mask);
+
+    let target_h = in_a[idx];
+    let detail_hi = in_b[idx];
+    let strength = uniforms.p0.x;
+    let slope_adapt = clamp(uniforms.p0.y, 0.0, 1.0);
+    let vol_preserve = clamp(uniforms.p0.z, 0.0, 1.0);
+    let clamp_d = max(uniforms.p0.w, 0.01);
+
+    if (output_mode == 1u) {
+        out_field[idx] = clamp(0.5 + detail_hi / (2.0 * clamp_d), 0.0, 1.0);
+        return;
+    }
+
+    let ix = i32(gid.x);
+    let iy = i32(gid.y);
+    let hx = 0.5 * (sample_texel(ix + 1, iy, res) - sample_texel(ix - 1, iy, res));
+    let hy = 0.5 * (sample_texel(ix, iy + 1, res) - sample_texel(ix, iy - 1, res));
+    let grad = length(vec2<f32>(hx, hy)) * 0.325 * f32(res - 1u);
+    let slope_w = mix(1.0, 1.0 - smoothstep(0.18, 0.85, grad) * 0.65, slope_adapt);
+    // Volume preservation gently compresses very small flat-area drift while keeping macro silhouette intact
+    let flat_atten = mix(1.0, smoothstep(0.01, 0.22, grad), vol_preserve * 0.35);
+    let delta = clamp(detail_hi * strength * slope_w * flat_atten, -clamp_d, clamp_d);
+    out_field[idx] = clamp(target_h + delta * m, -1.0, 2.0);
 }

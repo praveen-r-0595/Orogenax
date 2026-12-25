@@ -154,6 +154,7 @@ pub enum Icon {
     Compass,
     ChevronUp,
     ChevronDown,
+    ChevronLeft,
     ChevronRight,
     Copy,
     ExternalLink,
@@ -240,6 +241,7 @@ impl Icon {
         Icon::Compass,
         Icon::ChevronUp,
         Icon::ChevronDown,
+        Icon::ChevronLeft,
         Icon::ChevronRight,
         Icon::Copy,
         Icon::ExternalLink,
@@ -326,6 +328,7 @@ impl Icon {
             Icon::Compass => "compass",
             Icon::ChevronUp => "chevron-up",
             Icon::ChevronDown => "chevron-down",
+            Icon::ChevronLeft => "chevron-left",
             Icon::ChevronRight => "chevron-right",
             Icon::Copy => "copy",
             Icon::ExternalLink => "external-link",
@@ -427,12 +430,47 @@ pub fn rich(icon: Icon, size: f32, color: Color32) -> egui::RichText {
         .color(color)
 }
 
+pub fn icon_label_job(
+    icon: Icon,
+    icon_size: f32,
+    icon_color: Color32,
+    text: &str,
+    text_size: f32,
+    text_color: Color32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let (_, ch) = glyph(icon);
+    job.append(
+        &ch.to_string(),
+        0.0,
+        egui::TextFormat {
+            font_id: font_id(icon, icon_size),
+            color: icon_color,
+            ..Default::default()
+        },
+    );
+    job.append(
+        &format!("  {text}"),
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::proportional(text_size),
+            color: text_color,
+            ..Default::default()
+        },
+    );
+    job
+}
+
 pub fn category_icon(cat: NodeCategory) -> Icon {
     match cat {
-        NodeCategory::Primitive => Icon::Mountain,
+        NodeCategory::Primitive => Icon::Shapes,
+        NodeCategory::Landform => Icon::Mountain,
+        NodeCategory::Surface => Icon::Layers,
         NodeCategory::Modifier => Icon::Sliders,
         NodeCategory::Erosion => Icon::Droplets,
+        NodeCategory::Sculpt => Icon::Paintbrush,
         NodeCategory::Mask => Icon::Contrast,
+        NodeCategory::Biome => Icon::Trees,
         NodeCategory::Color => Icon::Palette,
         NodeCategory::Workflow => Icon::GitBranch,
         NodeCategory::Output => Icon::FileOutput,

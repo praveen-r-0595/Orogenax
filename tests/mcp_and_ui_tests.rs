@@ -2465,3 +2465,270 @@ fn test_app_svg_icon_rasterizes_and_renders_in_titlebar() {
     );
 }
 
+#[test]
+fn test_macro_dive_in_exposed_params_and_prefs_roundtrip() {
+    use orogenax::core::AppPreferences;
+    use orogenax::graph::macro_def::ExposedMacroParam;
+    use orogenax::graph::{collapse_to_group, MacroDef};
+    use orogenax::ui::inspector::show_inspector_pane_full;
+    use orogenax::ui::viewport_bar::show_viewport_bar;
+    use orogenax::viewport::camera::OrbitCamera;
+    use orogenax::viewport::{EnvironmentPreset, ViewportSettings};
+
+    // 1. AppPreferences round-trip
+    let tmp_dir = std::env::temp_dir().join("orogenax_prefs_test");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let prefs_path = tmp_dir.join("prefs.json");
+    let prefs = AppPreferences {
+        window_maximized: false,
+        window_fullscreen: true,
+        window_size: [1600.0, 900.0],
+        theme_mode: ThemeMode::Light,
+        ui_scale_pct: 125,
+    };
+    prefs.save_to_path(&prefs_path).expect("save prefs");
+    let loaded = AppPreferences::load_from_path(&prefs_path);
+    assert_eq!(loaded, prefs);
+    let _ = std::fs::remove_file(&prefs_path);
+
+    // 2. MacroDef exposed_params round-trip
+    let mut snarl = egui_snarl::Snarl::new();
+    let p_id = snarl.insert_node(pos2(0.0, 0.0), TerrainNode::default_perlin());
+    let f_id = snarl.insert_node(pos2(180.0, 0.0), TerrainNode::default_fracture());
+    snarl.connect(
+        OutPinId { node: p_id, output: 0 },
+        InPinId { node: f_id, input: 0 },
+    );
+    let mut sel = std::collections::HashSet::new();
+    sel.insert(p_id);
+    sel.insert(f_id);
+    let gid = collapse_to_group(&mut snarl, &sel, "TestMacro".to_string()).expect("collapse");
+    let TerrainNode::Group { def_json, .. } = snarl.get_node_mut(gid).unwrap() else {
+        panic!("expected Group");
+    };
+    let mut def: MacroDef = serde_json::from_str(def_json.as_str()).expect("decode macro");
+    let (inner_id, _) = def
+        .snarl
+        .node_ids()
+        .find(|(_, n)| matches!(n, TerrainNode::Fracture { .. }))
+        .expect("Fracture inside macro");
+    def.exposed_params.push(ExposedMacroParam {
+        node_id: inner_id,
+        param_key: "depth".to_string(),
+        label: "Crack Depth".to_string(),
+    });
+    *def_json = serde_json::to_string(&def).expect("re-encode macro");
+    let def_back: MacroDef = serde_json::from_str(def_json.as_str()).expect("decode round-trip");
+    assert_eq!(def_back.exposed_params.len(), 1);
+    assert_eq!(def_back.exposed_params[0].param_key, "depth");
+
+    // 3. Headless UI smoke check: ViewportBarActions + DesertSun + Inspector telemetry + Group exposed params
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, ThemeMode::Dark);
+    let mut vp_settings = ViewportSettings::default();
+    vp_settings.apply_env_preset(EnvironmentPreset::DesertSun);
+    let mut camera = OrbitCamera::default();
+    let preview = Preview2D::default();
+    let mut out = ctx.run_ui(base_input(0.2, vec![]), |ui| {
+        let bar_actions = show_viewport_bar(ui, &mut vp_settings, &mut camera, "Test", false);
+        assert!(!bar_actions.capture_png);
+        let node_mut = snarl.get_node_mut(gid);
+        let _insp = show_inspector_pane_full(
+            ui,
+            Some(gid),
+            node_mut,
+            &[],
+            None,
+            None,
+            Some(&preview),
+            Some(&preview.elev_hist),
+            |_| {},
+        );
+    });
+    out.textures_delta.clear();
+}
+
+#[test]
+fn test_node_categories_reorganized_and_library_renders_headless() {
+    use orogenax::graph::node::NodeCategory;
+    use orogenax::ui::library::{show_node_library, NodeLibraryState};
+
+    let catalog = TerrainNode::catalog();
+    assert_eq!(NodeCategory::ALL.len(), 11);
+    for &cat in NodeCategory::ALL {
+        let count = catalog.iter().filter(|e| e.category == cat).count();
+        assert!(count > 0, "Category {:?} must contain at least one node", cat);
+    }
+    for entry in catalog {
+        let instance = (entry.make)();
+        assert_eq!(
+            entry.category,
+            instance.category(),
+            "Catalog entry '{}' category {:?} does not match instance category {:?}",
+            entry.name,
+            entry.category,
+            instance.category()
+        );
+        assert!(
+            entry.description.trim().len() >= 15,
+            "Catalog entry '{}' must have a helpful tooltip description",
+            entry.name
+        );
+        assert!(
+            instance.description().trim().len() >= 15,
+            "TerrainNode '{}' must have a helpful description()",
+            entry.name
+        );
+    }
+
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, ThemeMode::Dark);
+    let mut state = NodeLibraryState::default();
+    let mut out = ctx.run_ui(base_input(0.3, vec![]), |ui| {
+        let _ = show_node_library(ui, &mut state);
+    });
+    out.textures_delta.clear();
+    // Collapse one category and filter by another
+    state.collapsed_categories.insert(NodeCategory::Modifier);
+    state.query = "frac".to_string();
+    let mut out2 = ctx.run_ui(base_input(0.4, vec![]), |ui| {
+        let _ = show_node_library(ui, &mut state);
+    });
+    out2.textures_delta.clear();
+}
+
+#[test]
+fn test_inspector_enum_hover_arrow_cycles_mode() {
+    use orogenax::graph::node::CombineMode;
+    use orogenax::ui::inspector::{is_enum_dropdown_hovered, show_inspector_pane};
+
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, ThemeMode::Dark);
+    let mut doc = build_preset(PresetKind::AlpinePeaks);
+    let combine_id = doc.snarl.insert_node(
+        pos2(0.0, 0.0),
+        TerrainNode::Combine {
+            mode: CombineMode::Add,
+            ratio: 0.4,
+            smoothness: 0.15,
+        },
+    );
+
+    let run_frame = |time: f64, events: Vec<egui::Event>, node: &mut TerrainNode| {
+        let mut changed = false;
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(340.0, 600.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let res = show_inspector_pane(ui, Some(combine_id), Some(node), &[], None, None);
+                changed = res.params_changed;
+            },
+        );
+        out.textures_delta.clear();
+        changed
+    };
+
+    let node = doc.snarl.get_node_mut(combine_id).unwrap();
+    // Frame 1: initial layout registers enum hover rects
+    let _ = run_frame(0.1, vec![], node);
+
+    // Retrieve the registered Mode dropdown rect directly from temp data
+    let mode_rect = ctx.data(|d| {
+        d.get_temp::<Vec<Rect>>(egui::Id::unique("orogenax-insp-enum-rects"))
+            .and_then(|v| v.first().copied())
+    });
+    let mode_pos = mode_rect
+        .expect("Mode enum dropdown rect must be registered")
+        .center();
+
+    // Frame 2: hover over the Mode dropdown
+    let _ = run_frame(0.2, vec![egui::Event::PointerMoved(mode_pos)], node);
+    assert!(
+        is_enum_dropdown_hovered(&ctx),
+        "Hovering over Mode dropdown must set enum hover state"
+    );
+
+    // Frame 3: press ArrowDown -> Add -> Subtract
+    let changed_down = run_frame(
+        0.3,
+        vec![
+            egui::Event::PointerMoved(mode_pos),
+            egui::Event::Key {
+                key: Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        node,
+    );
+    assert!(changed_down, "ArrowDown while hovering Mode must change param");
+    assert!(matches!(
+        node,
+        TerrainNode::Combine {
+            mode: CombineMode::Subtract,
+            ..
+        }
+    ));
+
+    // Frame 4: press ArrowUp -> Subtract -> Add
+    let changed_up1 = run_frame(
+        0.4,
+        vec![
+            egui::Event::PointerMoved(mode_pos),
+            egui::Event::Key {
+                key: Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        node,
+    );
+    assert!(changed_up1, "ArrowUp while hovering Mode must change param");
+    assert!(matches!(
+        node,
+        TerrainNode::Combine {
+            mode: CombineMode::Add,
+            ..
+        }
+    ));
+
+    // Frame 5: press ArrowUp again -> wrap around to Power
+    let changed_up2 = run_frame(
+        0.5,
+        vec![
+            egui::Event::PointerMoved(mode_pos),
+            egui::Event::Key {
+                key: Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        node,
+    );
+    assert!(changed_up2, "ArrowUp on first variant must wrap around");
+    assert!(matches!(
+        node,
+        TerrainNode::Combine {
+            mode: CombineMode::Power,
+            ..
+        }
+    ));
+
+    // Frame 6: move pointer away -> no longer hovered
+    let _ = run_frame(0.6, vec![egui::Event::PointerMoved(pos2(330.0, 580.0))], node);
+    assert!(
+        !is_enum_dropdown_hovered(&ctx),
+        "Moving away from Mode dropdown must clear hover state"
+    );
+}
+

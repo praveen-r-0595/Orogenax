@@ -22,6 +22,8 @@ pub struct ComputeJobResult {
     pub insp_m: Option<GpuField>,
     pub compare_h: Option<GpuField>,
     pub hole_h: Option<GpuField>,
+    pub river_water_h: Option<GpuField>,
+    pub river_flow: Option<GpuField>,
     pub scatter_preview: Vec<ScatterInstance>,
     pub source_label: String,
     pub raycast_heights: Vec<f32>,
@@ -306,6 +308,7 @@ fn build_job_result(
     let (insp_h, insp_c, insp_m, source_label) = eng.resolve_inspected_fields(doc);
     let compare_h = eng.resolve_compare_height(doc);
     let hole_h = eng.get_output_hole_mask(doc);
+    let (river_water_h, river_flow) = eng.resolve_river_water_fields(doc);
     let mut scatter_preview = eng.all_scatter_instances();
     scatter_preview.truncate(1500);
     let node_cook_ms = eng.node_cook_ms().clone();
@@ -569,6 +572,8 @@ fn build_job_result(
         insp_m,
         compare_h,
         hole_h,
+        river_water_h,
+        river_flow,
         scatter_preview,
         source_label,
         raycast_heights,

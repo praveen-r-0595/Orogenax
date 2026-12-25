@@ -1284,6 +1284,16 @@ fn test_graph03_combiner_modes_and_multi_switch_gpu() {
         CombineMode::Difference,
         CombineMode::Blend,
         CombineMode::HeightBlend,
+        CombineMode::SignedAdd,
+        CombineMode::SoftLight,
+        CombineMode::HardLight,
+        CombineMode::Exclusion,
+        CombineMode::Dodge,
+        CombineMode::Burn,
+        CombineMode::LinearLight,
+        CombineMode::PinLight,
+        CombineMode::Hypotenuse,
+        CombineMode::Power,
     ];
     for mode in all_modes {
         if let Some(TerrainNode::Combine { mode: m, .. }) = doc.snarl.get_node_mut(c) {
@@ -1291,7 +1301,9 @@ fn test_graph03_combiner_modes_and_multi_switch_gpu() {
         }
         engine.evaluate(&doc, 64);
         let out = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(c, 0).unwrap());
-        assert!(out.iter().all(|v| v.is_finite()), "Non-finite output for {mode:?}");
+        assert!(out.iter().all(|v| v.is_finite()), "Non-finite GPU output for {mode:?}");
+        let cpu_out = orogenax::engine::cpu_fallback::cpu_combine(&va, &vb, None, mode, 1.0);
+        assert!(cpu_out.iter().all(|v| v.is_finite()), "Non-finite CPU output for {mode:?}");
         outputs_by_mode.push((mode, out));
     }
 
@@ -1309,12 +1321,56 @@ fn test_graph03_combiner_modes_and_multi_switch_gpu() {
     let smax_v = get_out(CombineMode::SmoothMax);
     let diff_v = get_out(CombineMode::Difference);
     let hb_v = get_out(CombineMode::HeightBlend);
+    let signed_add_v = get_out(CombineMode::SignedAdd);
+    let hyp_v = get_out(CombineMode::Hypotenuse);
+    let excl_v = get_out(CombineMode::Exclusion);
     for i in 0..va.len() {
         assert!((avg[i] - 0.5 * (va[i] + vb[i])).abs() < 1e-4);
         assert!(smin_v[i] <= min_v[i] + 1e-5);
         assert!(smax_v[i] >= max_v[i] - 1e-5);
         assert!(diff_v[i] >= -1e-5);
         assert!(hb_v[i].is_finite());
+        assert!((signed_add_v[i] - (va[i] + (vb[i] - 0.5) * 2.0).clamp(-1.0, 2.0)).abs() < 1e-4);
+        let expected_hyp = va[i].max(0.0).hypot(vb[i].max(0.0));
+        assert!((hyp_v[i] - expected_hyp).abs() < 1e-4);
+        assert!(hyp_v[i] >= va[i].max(vb[i]).max(0.0) - 1e-5);
+        assert!(excl_v[i] >= -1e-5 && excl_v[i] <= 1.0001);
+    }
+
+    // ColorBlend modes GPU check (all 10 modes)
+    use orogenax::graph::node::ColorBlendMode;
+    let cr_a = doc.snarl.insert_node(pos2(0.0, 380.0), TerrainNode::default_color_ramp());
+    let cr_b = doc.snarl.insert_node(pos2(0.0, 500.0), TerrainNode::default_color_ramp());
+    let cb = doc.snarl.insert_node(
+        pos2(240.0, 440.0),
+        TerrainNode::ColorBlend {
+            opacity: 0.75,
+            mode: ColorBlendMode::Normal,
+        },
+    );
+    doc.snarl.connect(OutPinId { node: a, output: 0 }, InPinId { node: cr_a, input: 0 });
+    doc.snarl.connect(OutPinId { node: b, output: 0 }, InPinId { node: cr_b, input: 0 });
+    doc.snarl.connect(OutPinId { node: cr_a, output: 0 }, InPinId { node: cb, input: 0 });
+    doc.snarl.connect(OutPinId { node: cr_b, output: 0 }, InPinId { node: cb, input: 1 });
+    let all_color_modes = [
+        ColorBlendMode::Normal,
+        ColorBlendMode::Multiply,
+        ColorBlendMode::Overlay,
+        ColorBlendMode::Screen,
+        ColorBlendMode::SoftLight,
+        ColorBlendMode::HardLight,
+        ColorBlendMode::Darken,
+        ColorBlendMode::Lighten,
+        ColorBlendMode::Add,
+        ColorBlendMode::Difference,
+    ];
+    for cm in all_color_modes {
+        if let Some(TerrainNode::ColorBlend { mode: m, .. }) = doc.snarl.get_node_mut(cb) {
+            *m = cm;
+        }
+        engine.evaluate(&doc, 64);
+        let rgba = read_color_field(&engine.device, &engine.queue, engine.get_cached_output(cb, 0).unwrap());
+        assert_eq!(rgba.len(), 64 * 64 * 4, "ColorBlend {cm:?} output size mismatch");
     }
 
     // MultiSwitch index & Selector mask
@@ -4534,6 +4590,244 @@ fn test_stratify_node_gpu_tilted_folded_and_mask() {
         .expect("cpu fallback stratify");
     assert_finite_and_bounded(&cpu_h, -1.0, 2.0).unwrap();
     assert!(range(&cpu_h) > 0.05);
+}
+
+#[test]
+fn test_fracture_fault_transpose_gpu_and_cpu_parity() {
+    use orogenax::core::hash::assert_finite_and_bounded;
+    let mut engine = GpuEngine::new_headless().expect("Headless wgpu adapter required");
+    let mut doc = GraphDoc::default();
+    doc.snarl = Snarl::new();
+    let mtn = doc
+        .snarl
+        .insert_node(pos2(0.0, 0.0), TerrainNode::default_mountain());
+    let detail = doc
+        .snarl
+        .insert_node(pos2(0.0, 140.0), TerrainNode::default_perlin());
+    let frac = doc
+        .snarl
+        .insert_node(pos2(180.0, 0.0), TerrainNode::default_fracture());
+    let flt = doc
+        .snarl
+        .insert_node(pos2(360.0, 0.0), TerrainNode::default_fault());
+    let trp = doc
+        .snarl
+        .insert_node(pos2(540.0, 60.0), TerrainNode::default_transpose());
+    let out = doc
+        .snarl
+        .insert_node(pos2(720.0, 60.0), TerrainNode::Output);
+
+    doc.snarl.connect(
+        OutPinId { node: mtn, output: 0 },
+        InPinId { node: frac, input: 0 },
+    );
+    doc.snarl.connect(
+        OutPinId { node: frac, output: 0 },
+        InPinId { node: flt, input: 0 },
+    );
+    doc.snarl.connect(
+        OutPinId { node: flt, output: 0 },
+        InPinId { node: trp, input: 0 },
+    );
+    doc.snarl.connect(
+        OutPinId { node: detail, output: 0 },
+        InPinId { node: trp, input: 1 },
+    );
+    doc.snarl.connect(
+        OutPinId { node: trp, output: 0 },
+        InPinId { node: out, input: 0 },
+    );
+
+    let _ = engine.evaluate(&doc, 96);
+    let range = |v: &[f32]| {
+        let mn = v.iter().copied().fold(f32::INFINITY, f32::min);
+        let mx = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        mx - mn
+    };
+    let mean = |v: &[f32]| v.iter().copied().sum::<f32>() / v.len().max(1) as f32;
+
+    let frac_h = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(frac, 0).unwrap());
+    let frac_m = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(frac, 1).unwrap());
+    assert_finite_and_bounded(&frac_h, -1.0, 2.0).unwrap();
+    assert_finite_and_bounded(&frac_m, 0.0, 1.0).unwrap();
+    assert!(range(&frac_m) > 0.25, "Fracture Cracks mask must be non-trivial");
+
+    let flt_h = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(flt, 0).unwrap());
+    let flt_m = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(flt, 1).unwrap());
+    assert_finite_and_bounded(&flt_h, -1.0, 2.0).unwrap();
+    assert_finite_and_bounded(&flt_m, 0.0, 1.0).unwrap();
+    assert!(range(&flt_m) > 0.25, "Fault FaultLine mask must be non-trivial");
+
+    let trp_h = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(trp, 0).unwrap());
+    let trp_d = read_scalar_field(&engine.device, &engine.queue, engine.get_cached_output(trp, 1).unwrap());
+    assert_finite_and_bounded(&trp_h, -1.0, 2.0).unwrap();
+    assert_finite_and_bounded(&trp_d, 0.0, 1.0).unwrap();
+    assert!(range(&trp_d) > 0.05, "Transpose DetailDelta mask must carry detail");
+    assert!(
+        (mean(&trp_h) - mean(&flt_h)).abs() < 0.03,
+        "Transpose must preserve target mean elevation (delta={})",
+        (mean(&trp_h) - mean(&flt_h)).abs()
+    );
+
+    // CPU fallback parity over Mountain -> Warp -> Fracture -> Fault -> Stratify -> Transpose -> Output
+    let mut cpu_doc = GraphDoc::default();
+    cpu_doc.snarl = Snarl::new();
+    let cm = cpu_doc.snarl.insert_node(pos2(0.0, 0.0), TerrainNode::default_mountain());
+    let cw = cpu_doc.snarl.insert_node(pos2(160.0, 0.0), TerrainNode::default_warp());
+    let cf = cpu_doc.snarl.insert_node(pos2(320.0, 0.0), TerrainNode::default_fracture());
+    let cfl = cpu_doc.snarl.insert_node(pos2(480.0, 0.0), TerrainNode::default_fault());
+    let cs = cpu_doc.snarl.insert_node(pos2(640.0, 0.0), TerrainNode::default_stratify());
+    let cd = cpu_doc.snarl.insert_node(pos2(640.0, 140.0), TerrainNode::default_perlin());
+    let ct = cpu_doc.snarl.insert_node(pos2(800.0, 40.0), TerrainNode::default_transpose());
+    let co = cpu_doc.snarl.insert_node(pos2(960.0, 40.0), TerrainNode::Output);
+    cpu_doc.snarl.connect(OutPinId { node: cm, output: 0 }, InPinId { node: cw, input: 0 });
+    cpu_doc.snarl.connect(OutPinId { node: cw, output: 0 }, InPinId { node: cf, input: 0 });
+    cpu_doc.snarl.connect(OutPinId { node: cf, output: 0 }, InPinId { node: cfl, input: 0 });
+    cpu_doc.snarl.connect(OutPinId { node: cfl, output: 0 }, InPinId { node: cs, input: 0 });
+    cpu_doc.snarl.connect(OutPinId { node: cs, output: 0 }, InPinId { node: ct, input: 0 });
+    cpu_doc.snarl.connect(OutPinId { node: cd, output: 0 }, InPinId { node: ct, input: 1 });
+    cpu_doc.snarl.connect(OutPinId { node: ct, output: 0 }, InPinId { node: co, input: 0 });
+
+    let cpu_h = orogenax::engine::cpu_fallback::cpu_evaluate_heightfield(&cpu_doc, 64)
+        .expect("CPU fallback full chain");
+    assert_finite_and_bounded(&cpu_h, -1.0, 2.0).unwrap();
+    assert!(range(&cpu_h) > 0.10, "CPU fallback must produce meaningful relief");
+
+    // Verify recursive Group macro evaluation on CPU fallback
+    let mut sel = std::collections::HashSet::new();
+    sel.insert(cf);
+    sel.insert(cfl);
+    let _gid = orogenax::graph::collapse_to_group(&mut cpu_doc.snarl, &sel, "RockWeather".to_string())
+        .expect("collapse group");
+    let cpu_group_h = orogenax::engine::cpu_fallback::cpu_evaluate_heightfield(&cpu_doc, 64)
+        .expect("CPU fallback recursive Group macro");
+    assert_finite_and_bounded(&cpu_group_h, -1.0, 2.0).unwrap();
+    assert!(range(&cpu_group_h) > 0.10);
+}
+
+#[test]
+fn test_river_water_surface_resolution_and_viewport_render() {
+    use orogenax::viewport::camera::OrbitCamera;
+    use orogenax::viewport::{EnvironmentPreset, ViewportRenderer, ViewportSettings};
+
+    let mut engine = GpuEngine::new_headless().expect("Headless wgpu adapter required");
+    let mut doc = GraphDoc::default();
+    doc.snarl = Snarl::new();
+    let mtn = doc.snarl.insert_node(pos2(0.0, 0.0), TerrainNode::default_mountain());
+    let rl = doc.snarl.insert_node(pos2(220.0, 0.0), TerrainNode::default_rivers_lakes());
+    let out = doc.snarl.insert_node(pos2(440.0, 0.0), TerrainNode::Output);
+    doc.snarl.connect(OutPinId { node: mtn, output: 0 }, InPinId { node: rl, input: 0 });
+    doc.snarl.connect(OutPinId { node: rl, output: 0 }, InPinId { node: out, input: 0 });
+    doc.inspected = Some((out, 0));
+    doc.inspected_sheet = 0;
+
+    let _ = engine.evaluate(&doc, 64);
+    let (river_w, river_f) = engine.resolve_river_water_fields(&doc);
+    assert!(river_w.is_some(), "Expected river water surface from RiversLakes");
+    assert!(river_f.is_some(), "Expected river flow map from RiversLakes");
+
+    let mut vp = ViewportRenderer::new(engine.device.clone(), engine.queue.clone());
+    vp.resize_headless([256, 160]);
+    let cam = OrbitCamera::default();
+    let mut settings = ViewportSettings::default();
+    settings.apply_env_preset(EnvironmentPreset::DesertSun);
+    settings.elapsed_sec = 1.25;
+    let dummy_s = engine.dummy_scalar_field(64);
+    let dummy_c = engine.dummy_color_field(64);
+    let h_field = engine.get_cached_output(rl, 0).unwrap();
+
+    vp.render_full(
+        &cam,
+        &settings,
+        h_field,
+        None,
+        None,
+        None,
+        None,
+        river_w.as_ref(),
+        river_f.as_ref(),
+        &dummy_s,
+        &dummy_c,
+    );
+    let (rw, rh, rgba) = vp.readback_rgba();
+    assert_eq!((rw, rh), (256, 160));
+    assert_eq!(rgba.len(), (rw * rh * 4) as usize);
+    let variance: u32 = rgba.chunks_exact(4).take(4096).map(|p| p[0] as u32 + p[1] as u32 + p[2] as u32).sum();
+    assert!(variance > 1000, "Viewport render must produce non-empty image");
+}
+
+#[test]
+fn test_scatter_removed_and_bypassed_clears_viewport_instances() {
+    let mut engine = GpuEngine::new_headless().expect("Headless wgpu adapter required");
+    let mut doc = GraphDoc::default();
+    doc.snarl = Snarl::new();
+    let mtn = doc
+        .snarl
+        .insert_node(pos2(0.0, 0.0), TerrainNode::default_mountain());
+    let asset = doc
+        .snarl
+        .insert_node(pos2(220.0, 0.0), TerrainNode::default_asset_scatter());
+    let debris = doc
+        .snarl
+        .insert_node(pos2(220.0, 140.0), TerrainNode::default_debris_scatter());
+    let out = doc
+        .snarl
+        .insert_node(pos2(440.0, 0.0), TerrainNode::Output);
+    doc.snarl.connect(
+        OutPinId { node: mtn, output: 0 },
+        InPinId { node: asset, input: 0 },
+    );
+    doc.snarl.connect(
+        OutPinId { node: mtn, output: 0 },
+        InPinId { node: debris, input: 0 },
+    );
+    doc.snarl.connect(
+        OutPinId { node: mtn, output: 0 },
+        InPinId { node: out, input: 0 },
+    );
+
+    let _ = engine.evaluate(&doc, 64);
+    assert!(
+        !engine.all_scatter_instances().is_empty(),
+        "Expected AssetScatter instances before bypass/removal"
+    );
+    assert!(
+        !engine.all_scatter_points().is_empty(),
+        "Expected DebrisScatter points before removal"
+    );
+
+    // Bypass AssetScatter -> viewport instances must clear immediately
+    doc.node_flags_mut(0, asset).bypassed = true;
+    let _ = engine.evaluate(&doc, 64);
+    assert!(
+        engine.all_scatter_instances().is_empty(),
+        "Bypassed AssetScatter must not remain in scatter_instances"
+    );
+    assert!(
+        !engine.all_scatter_points().is_empty(),
+        "DebrisScatter should remain while active"
+    );
+
+    // Unbypass -> instances reappear
+    doc.node_flags_mut(0, asset).bypassed = false;
+    let _ = engine.evaluate(&doc, 64);
+    assert!(
+        !engine.all_scatter_instances().is_empty(),
+        "Unbypassed AssetScatter should repopulate instances"
+    );
+
+    // Remove both scatter nodes -> both caches must clear
+    doc.snarl.remove_node(asset);
+    doc.snarl.remove_node(debris);
+    let _ = engine.evaluate(&doc, 64);
+    assert!(
+        engine.all_scatter_instances().is_empty(),
+        "Deleted AssetScatter must be pruned from scatter_instances"
+    );
+    assert!(
+        engine.all_scatter_points().is_empty(),
+        "Deleted DebrisScatter must be pruned from scatter_clouds"
+    );
 }
 
 

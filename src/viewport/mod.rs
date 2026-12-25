@@ -68,15 +68,17 @@ pub enum EnvironmentPreset {
     #[default]
     AlpineSky,
     GoldenHour,
+    DesertSun,
     Overcast,
     StudioDark,
     Moonlight,
 }
 
 impl EnvironmentPreset {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::AlpineSky,
         Self::GoldenHour,
+        Self::DesertSun,
         Self::Overcast,
         Self::StudioDark,
         Self::Moonlight,
@@ -89,6 +91,7 @@ impl EnvironmentPreset {
             Self::Overcast => 2,
             Self::StudioDark => 3,
             Self::Moonlight => 4,
+            Self::DesertSun => 5,
         }
     }
 
@@ -96,6 +99,7 @@ impl EnvironmentPreset {
         match self {
             Self::AlpineSky => "Alpine",
             Self::GoldenHour => "Golden Hour",
+            Self::DesertSun => "Desert Sun",
             Self::Overcast => "Overcast",
             Self::StudioDark => "Studio",
             Self::Moonlight => "Moonlight",
@@ -103,12 +107,19 @@ impl EnvironmentPreset {
     }
 
     pub fn recommended_sun(self) -> (f32, f32) {
+        let (az, el, _, _) = self.recommended_lookdev();
+        (az, el)
+    }
+
+    /// Returns `(sun_azimuth_deg, sun_elevation_deg, exposure, fog_density)`.
+    pub fn recommended_lookdev(self) -> (f32, f32, f32, f32) {
         match self {
-            Self::AlpineSky => (42.0, 36.0),
-            Self::GoldenHour => (28.0, 14.0),
-            Self::Overcast => (60.0, 52.0),
-            Self::StudioDark => (48.0, 42.0),
-            Self::Moonlight => (210.0, 28.0),
+            Self::AlpineSky => (42.0, 36.0, 1.12, 0.0),
+            Self::GoldenHour => (28.0, 14.0, 1.18, 0.0),
+            Self::DesertSun => (58.0, 34.0, 1.16, 0.0),
+            Self::Overcast => (60.0, 52.0, 1.08, 0.0),
+            Self::StudioDark => (48.0, 42.0, 1.15, 0.0),
+            Self::Moonlight => (210.0, 28.0, 1.25, 0.0),
         }
     }
 }
@@ -285,7 +296,7 @@ impl Default for ViewportSettings {
             env_preset: EnvironmentPreset::AlpineSky,
             mesh_quality: MeshQuality::High,
             exposure: 1.12,
-            fog_density: 0.18,
+            fog_density: 0.0,
             ao_strength: 0.62,
             diorama_base: true,
             ground_grid: true,
@@ -293,6 +304,17 @@ impl Default for ViewportSettings {
             turntable_speed: 0.28,
             elapsed_sec: 0.0,
         }
+    }
+}
+
+impl ViewportSettings {
+    pub fn apply_env_preset(&mut self, preset: EnvironmentPreset) {
+        self.env_preset = preset;
+        let (az, el, exp, fog) = preset.recommended_lookdev();
+        self.sun_azimuth_deg = az;
+        self.sun_elevation_deg = el;
+        self.exposure = exp;
+        self.fog_density = fog;
     }
 }
 
@@ -310,6 +332,7 @@ struct RenderUniforms {
     pbr: [f32; 4],
     atmo: [f32; 4],
     extra: [f32; 4],
+    water_info: [f32; 4],
 }
 
 const MSAA_SAMPLES: u32 = 4;
@@ -323,6 +346,7 @@ pub struct ViewportRenderer {
     terrain_pipeline: wgpu::RenderPipeline,
     skirt_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
+    river_water_pipeline: wgpu::RenderPipeline,
     grid: GridMesh,
     skirt: SkirtMesh,
     floor_quad: GridMesh,
@@ -392,6 +416,26 @@ impl ViewportRenderer {
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
@@ -610,12 +654,48 @@ impl ViewportRenderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_water"),
-                buffers: &[Some(vertex_layout)],
+                buffers: &[Some(vertex_layout.clone())],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_water"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample,
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let river_water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("river-water-render-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_river_water"),
+                buffers: &[Some(vertex_layout)],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_river_water"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8UnormSrgb,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -665,6 +745,7 @@ impl ViewportRenderer {
             terrain_pipeline,
             skirt_pipeline,
             water_pipeline,
+            river_water_pipeline,
             grid,
             skirt,
             floor_quad,
@@ -889,6 +970,36 @@ impl ViewportRenderer {
         dummy_scalar: &GpuField,
         dummy_color: &GpuField,
     ) {
+        self.render_full(
+            camera,
+            settings,
+            height_field,
+            color_field,
+            mask_field,
+            compare_field,
+            hole_field,
+            None,
+            None,
+            dummy_scalar,
+            dummy_color,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_full(
+        &self,
+        camera: &OrbitCamera,
+        settings: &ViewportSettings,
+        height_field: &GpuField,
+        color_field: Option<&GpuField>,
+        mask_field: Option<&GpuField>,
+        compare_field: Option<&GpuField>,
+        hole_field: Option<&GpuField>,
+        river_water_field: Option<&GpuField>,
+        river_flow_field: Option<&GpuField>,
+        dummy_scalar: &GpuField,
+        dummy_color: &GpuField,
+    ) {
         let aspect = self.size[0] as f32 / self.size[1].max(1) as f32;
         let vp = if settings.shading == ShadingMode::TopDown2D {
             camera.view_proj_top_down(aspect)
@@ -902,6 +1013,9 @@ impl ViewportRenderer {
         let hole_active = hole_field.is_some()
             && mask_field.is_none()
             && settings.shading != ShadingMode::MaskHeatmap;
+        let river_res = river_water_field
+            .map(|f| f.width as f32)
+            .unwrap_or(height_field.width as f32);
 
         let inv_vp = vp.inverse();
         let uniforms = RenderUniforms {
@@ -959,6 +1073,12 @@ impl ViewportRenderer {
                 if settings.diorama_base { 1.0 } else { 0.0 },
                 self.size[1].max(1) as f32,
             ],
+            water_info: [
+                if river_water_field.is_some() { 1.0 } else { 0.0 },
+                if river_flow_field.is_some() { 1.0 } else { 0.0 },
+                river_res,
+                0.0,
+            ],
         };
         self.queue.write_buffer(&self.uniform_buf, 0, bytes_of(&uniforms));
 
@@ -967,6 +1087,8 @@ impl ViewportRenderer {
             .or(if hole_active { hole_field } else { None })
             .unwrap_or(dummy_scalar);
         let cmp_buf = compare_field.unwrap_or(height_field);
+        let r_wat_buf = river_water_field.unwrap_or(dummy_scalar);
+        let r_flw_buf = river_flow_field.unwrap_or(dummy_color);
 
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("viewport-bg"),
@@ -977,6 +1099,8 @@ impl ViewportRenderer {
                 wgpu::BindGroupEntry { binding: 2, resource: col_buf.buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: msk_buf.buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: cmp_buf.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: r_wat_buf.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: r_flw_buf.buffer.as_entire_binding() },
             ],
         });
 
@@ -1057,13 +1181,26 @@ impl ViewportRenderer {
                 rpass.draw_indexed(0..self.floor_quad.index_count, 0, 0..1);
             }
 
-            // 5. Realistic Animated Water Plane
+            // 5. Realistic Animated Sea-Level Water Plane
             if settings.water_enabled {
                 rpass.set_pipeline(&self.water_pipeline);
                 rpass.set_bind_group(0, &bg, &[]);
                 rpass.set_vertex_buffer(0, self.water_quad.vertex_buffer.slice(..));
                 rpass.set_index_buffer(self.water_quad.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 rpass.draw_indexed(0..self.water_quad.index_count, 0, 0..1);
+            }
+
+            // 6. Flow-Advected River & Lake Water Surface Overlay
+            if river_water_field.is_some()
+                && settings.shading != ShadingMode::Wireframe
+                && settings.shading != ShadingMode::Normals
+                && settings.shading != ShadingMode::MaskHeatmap
+            {
+                rpass.set_pipeline(&self.river_water_pipeline);
+                rpass.set_bind_group(0, &bg, &[]);
+                rpass.set_vertex_buffer(0, self.grid.vertex_buffer.slice(..));
+                rpass.set_index_buffer(self.grid.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..self.grid.index_count, 0, 0..1);
             }
         }
 

@@ -182,6 +182,29 @@ fn cs_color_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
         let lo = 2.0 * base_c.rgb * over_c.rgb;
         let hi = vec3<f32>(1.0) - 2.0 * (vec3<f32>(1.0) - base_c.rgb) * (vec3<f32>(1.0) - over_c.rgb);
         blended = select(hi, lo, base_c.rgb < vec3<f32>(0.5));
+    } else if (mode == 3u) {
+        // Screen
+        blended = vec3<f32>(1.0) - (vec3<f32>(1.0) - base_c.rgb) * (vec3<f32>(1.0) - over_c.rgb);
+    } else if (mode == 4u) {
+        // SoftLight
+        blended = (vec3<f32>(1.0) - 2.0 * over_c.rgb) * base_c.rgb * base_c.rgb + 2.0 * over_c.rgb * base_c.rgb;
+    } else if (mode == 5u) {
+        // HardLight
+        let lo = 2.0 * base_c.rgb * over_c.rgb;
+        let hi = vec3<f32>(1.0) - 2.0 * (vec3<f32>(1.0) - base_c.rgb) * (vec3<f32>(1.0) - over_c.rgb);
+        blended = select(hi, lo, over_c.rgb < vec3<f32>(0.5));
+    } else if (mode == 6u) {
+        // Darken
+        blended = min(base_c.rgb, over_c.rgb);
+    } else if (mode == 7u) {
+        // Lighten
+        blended = max(base_c.rgb, over_c.rgb);
+    } else if (mode == 8u) {
+        // Add
+        blended = min(base_c.rgb + over_c.rgb, vec3<f32>(1.0));
+    } else if (mode == 9u) {
+        // Difference
+        blended = abs(base_c.rgb - over_c.rgb);
     }
 
     let final_rgb = mix(base_c.rgb, blended, opacity);

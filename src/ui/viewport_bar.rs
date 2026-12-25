@@ -26,13 +26,19 @@ fn vp_divider(ui: &mut egui::Ui, color: egui::Color32) {
         .vline(r.center().x, r.y_range(), egui::Stroke::new(1.0, color));
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ViewportBarActions {
+    pub capture_png: bool,
+}
+
 pub fn show_viewport_bar(
     ui: &mut egui::Ui,
     settings: &mut ViewportSettings,
     camera: &mut OrbitCamera,
     inspecting_label: &str,
     has_brush_node: bool,
-) {
+) -> ViewportBarActions {
+    let mut actions = ViewportBarActions::default();
     icons::ensure_icon_fonts(ui.ctx());
     let p = theme::palette_for_ui(ui);
 
@@ -54,6 +60,23 @@ pub fn show_viewport_bar(
                     })
                     .response
                     .on_hover_text("Shading Mode");
+            });
+
+            // 1b. Lighting / Environment Preset Quick Switch
+            flex.add_ui(item(), |ui| {
+                let mut preset = settings.env_preset;
+                egui::ComboBox::from_id_salt("vp-env-preset-quick")
+                    .width(86.0)
+                    .selected_text(preset.label())
+                    .show_ui(ui, |ui| {
+                        for ep in EnvironmentPreset::ALL {
+                            if ui.selectable_value(&mut preset, ep, ep.label()).changed() {
+                                settings.apply_env_preset(preset);
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Lighting & Sky Environment Preset");
             });
 
             flex.add_ui(item(), |ui| vp_divider(ui, p.border_subtle));
@@ -84,10 +107,20 @@ pub fn show_viewport_bar(
                     let cam_open = egui::Popup::is_id_open(ui.ctx(), cam_id);
                     let resp = icons::icon_button(
                         ui,
-                        Icon::Camera,
+                        Icon::Video,
                         cam_open || settings.turntable,
                         "Camera Views, FOV & Turntable",
                     );
+                    if icons::icon_button(
+                        ui,
+                        Icon::Camera,
+                        false,
+                        "Capture Clean Viewport PNG (F12)",
+                    )
+                    .clicked()
+                    {
+                        actions.capture_png = true;
+                    }
                     egui::Popup::from_toggle_button_response(&resp)
                         .id(cam_id)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -175,10 +208,7 @@ pub fn show_viewport_bar(
                                     )
                                     .clicked()
                                 {
-                                    settings.env_preset = preset;
-                                    let (az, el) = preset.recommended_sun();
-                                    settings.sun_azimuth_deg = az;
-                                    settings.sun_elevation_deg = el;
+                                    settings.apply_env_preset(preset);
                                 }
                             }
                         });
@@ -392,4 +422,5 @@ pub fn show_viewport_bar(
                 });
             });
         });
+    actions
 }

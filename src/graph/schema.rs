@@ -251,6 +251,16 @@ static COMBINE_SCHEMA: &[ParamDescriptor] = &[
             "Difference",
             "Blend",
             "HeightBlend",
+            "Signed Add",
+            "Soft Light",
+            "Hard Light",
+            "Exclusion",
+            "Color Dodge",
+            "Color Burn",
+            "Linear Light",
+            "Pin Light",
+            "Hypotenuse",
+            "Power",
         ],
     ),
     f_range("ratio", "Ratio", "Blend weight for input B", 0.0, 1.0, 0.01, ""),
@@ -305,6 +315,37 @@ static STRATIFY_SCHEMA: &[ParamDescriptor] = &[
     f_range("thickness_variation", "Bed Variation", "Alternating thick/thin layer thickness variance", 0.0, 1.0, 0.01, ""),
     f_range("slope_bias", "Cliff Focus", "Concentrate exposed strata on steeper slopes", 0.0, 1.0, 0.01, ""),
     seed_param(),
+];
+
+static FRACTURE_SCHEMA: &[ParamDescriptor] = &[
+    f_range("scale", "Scale", "Primary Voronoi fracture cell density", 2.0, 40.0, 0.25, ""),
+    f_range("depth", "Depth", "Carved crack depth and block displacement", 0.0, 0.35, 0.005, ""),
+    f_range("crack_width", "Crack Width", "Width of primary rock joints", 0.01, 0.35, 0.005, ""),
+    f_range("sharpness", "Sharpness", "Edge crispness of fracture fissures", 0.0, 1.0, 0.01, ""),
+    f_range("warp_strength", "Warp", "Organic domain warping along rock joints", 0.0, 1.0, 0.01, ""),
+    f_range("block_tilt", "Block Offset", "Per-plate rock block height shift", 0.0, 1.0, 0.01, ""),
+    f_range("slope_bias", "Cliff Focus", "Emphasize fracturing on steep rock faces", 0.0, 1.0, 0.01, ""),
+    seed_param(),
+];
+
+static FAULT_SCHEMA: &[ParamDescriptor] = &[
+    f_range("angle_deg", "Strike Angle", "Compass orientation of tectonic fault line", 0.0, 360.0, 1.0, "deg"),
+    f_range("offset", "Offset", "Shift fault trace perpendicular to strike", -0.45, 0.45, 0.005, ""),
+    f_range("throw", "Vertical Throw", "Uplift step height across the fault scarp", -0.45, 0.45, 0.005, ""),
+    f_range("shear", "Lateral Shear", "Horizontal strike-slip displacement", -0.25, 0.25, 0.002, ""),
+    f_range("width", "Scarp Width", "Transition width of the fault ramp", 0.005, 0.25, 0.002, ""),
+    f_range("curve_amp", "Curve Amp", "Meander amplitude along the fault trace", 0.0, 0.35, 0.005, ""),
+    f_range("curve_freq", "Curve Freq", "Meander spatial frequency along the fault", 0.5, 10.0, 0.1, ""),
+    i_range("count", "Fault Count", "Number of parallel curved fault traces", 1, 6, ""),
+    seed_param(),
+];
+
+static TRANSPOSE_SCHEMA: &[ParamDescriptor] = &[
+    f_range("detail_radius", "Detail Radius", "Gaussian separation radius between macro shape & detail", 1.0, 12.0, 0.25, "px"),
+    f_range("strength", "Strength", "Intensity of transferred high-frequency detail", 0.0, 2.0, 0.02, ""),
+    f_range("slope_adapt", "Slope Adapt", "Attenuate detail on extreme cliffs or flat pads", 0.0, 1.0, 0.01, ""),
+    f_range("volume_preserve", "Volume Preserve", "Suppress macro drift on flat target regions", 0.0, 1.0, 0.01, ""),
+    f_range("clamp_detail", "Detail Clamp", "Maximum height delta transferred per sample", 0.02, 0.6, 0.01, ""),
 ];
 
 static CLAMP_SCHEMA: &[ParamDescriptor] = &[
@@ -475,7 +516,23 @@ static COLOR_RAMP_SCHEMA: &[ParamDescriptor] = &[ParamDescriptor {
 }];
 
 static COLOR_BLEND_SCHEMA: &[ParamDescriptor] = &[
-    e_param("mode", "Mode", "Color compositing mode", &["Normal", "Multiply", "Overlay"]),
+    e_param(
+        "mode",
+        "Mode",
+        "Color compositing mode",
+        &[
+            "Normal",
+            "Multiply",
+            "Overlay",
+            "Screen",
+            "Soft Light",
+            "Hard Light",
+            "Darken",
+            "Lighten",
+            "Add",
+            "Difference",
+        ],
+    ),
     f_range("opacity", "Opacity", "Overlay opacity", 0.0, 1.0, 0.01, ""),
 ];
 
@@ -835,6 +892,9 @@ impl TerrainNodeMeta for TerrainNode {
             Self::EdgeFalloff { .. } => EDGE_FALLOFF_SCHEMA,
             Self::Terrace { .. } => TERRACE_SCHEMA,
             Self::Stratify { .. } => STRATIFY_SCHEMA,
+            Self::Fracture { .. } => FRACTURE_SCHEMA,
+            Self::Fault { .. } => FAULT_SCHEMA,
+            Self::Transpose { .. } => TRANSPOSE_SCHEMA,
             Self::Clamp { .. } => CLAMP_SCHEMA,
             Self::Blur { .. } => BLUR_SCHEMA,
             Self::Transform { .. } => TRANSFORM_SCHEMA,
@@ -993,6 +1053,16 @@ impl TerrainNodeMeta for TerrainNode {
                 CombineMode::Difference => 11,
                 CombineMode::Blend => 12,
                 CombineMode::HeightBlend => 13,
+                CombineMode::SignedAdd => 14,
+                CombineMode::SoftLight => 15,
+                CombineMode::HardLight => 16,
+                CombineMode::Exclusion => 17,
+                CombineMode::Dodge => 18,
+                CombineMode::Burn => 19,
+                CombineMode::LinearLight => 20,
+                CombineMode::PinLight => 21,
+                CombineMode::Hypotenuse => 22,
+                CombineMode::Power => 23,
             })),
             (Self::Combine { ratio, .. }, "ratio") => Some(V::Float(*ratio)),
             (Self::Combine { smoothness, .. }, "smoothness") => Some(V::Float(*smoothness)),
@@ -1033,6 +1103,31 @@ impl TerrainNodeMeta for TerrainNode {
             (Self::Stratify { thickness_variation, .. }, "thickness_variation") => Some(V::Float(*thickness_variation)),
             (Self::Stratify { slope_bias, .. }, "slope_bias") => Some(V::Float(*slope_bias)),
             (Self::Stratify { seed, .. }, "seed") => Some(V::Seed(*seed)),
+
+            (Self::Fracture { scale, .. }, "scale") => Some(V::Float(*scale)),
+            (Self::Fracture { depth, .. }, "depth") => Some(V::Float(*depth)),
+            (Self::Fracture { crack_width, .. }, "crack_width") => Some(V::Float(*crack_width)),
+            (Self::Fracture { sharpness, .. }, "sharpness") => Some(V::Float(*sharpness)),
+            (Self::Fracture { warp_strength, .. }, "warp_strength") => Some(V::Float(*warp_strength)),
+            (Self::Fracture { block_tilt, .. }, "block_tilt") => Some(V::Float(*block_tilt)),
+            (Self::Fracture { slope_bias, .. }, "slope_bias") => Some(V::Float(*slope_bias)),
+            (Self::Fracture { seed, .. }, "seed") => Some(V::Seed(*seed)),
+
+            (Self::Fault { angle_deg, .. }, "angle_deg") => Some(V::Float(*angle_deg)),
+            (Self::Fault { offset, .. }, "offset") => Some(V::Float(*offset)),
+            (Self::Fault { throw, .. }, "throw") => Some(V::Float(*throw)),
+            (Self::Fault { shear, .. }, "shear") => Some(V::Float(*shear)),
+            (Self::Fault { width, .. }, "width") => Some(V::Float(*width)),
+            (Self::Fault { curve_amp, .. }, "curve_amp") => Some(V::Float(*curve_amp)),
+            (Self::Fault { curve_freq, .. }, "curve_freq") => Some(V::Float(*curve_freq)),
+            (Self::Fault { count, .. }, "count") => Some(V::Int(*count as i64)),
+            (Self::Fault { seed, .. }, "seed") => Some(V::Seed(*seed)),
+
+            (Self::Transpose { detail_radius, .. }, "detail_radius") => Some(V::Float(*detail_radius)),
+            (Self::Transpose { strength, .. }, "strength") => Some(V::Float(*strength)),
+            (Self::Transpose { slope_adapt, .. }, "slope_adapt") => Some(V::Float(*slope_adapt)),
+            (Self::Transpose { volume_preserve, .. }, "volume_preserve") => Some(V::Float(*volume_preserve)),
+            (Self::Transpose { clamp_detail, .. }, "clamp_detail") => Some(V::Float(*clamp_detail)),
 
             (Self::Clamp { min, .. }, "min") => Some(V::Float(*min)),
             (Self::Clamp { max, .. }, "max") => Some(V::Float(*max)),
@@ -1230,6 +1325,13 @@ impl TerrainNodeMeta for TerrainNode {
                 ColorBlendMode::Normal => 0,
                 ColorBlendMode::Multiply => 1,
                 ColorBlendMode::Overlay => 2,
+                ColorBlendMode::Screen => 3,
+                ColorBlendMode::SoftLight => 4,
+                ColorBlendMode::HardLight => 5,
+                ColorBlendMode::Darken => 6,
+                ColorBlendMode::Lighten => 7,
+                ColorBlendMode::Add => 8,
+                ColorBlendMode::Difference => 9,
             })),
             (Self::ColorBlend { opacity, .. }, "opacity") => Some(V::Float(*opacity)),
 
@@ -1647,6 +1749,16 @@ impl TerrainNodeMeta for TerrainNode {
                     11 => CombineMode::Difference,
                     12 => CombineMode::Blend,
                     13 => CombineMode::HeightBlend,
+                    14 => CombineMode::SignedAdd,
+                    15 => CombineMode::SoftLight,
+                    16 => CombineMode::HardLight,
+                    17 => CombineMode::Exclusion,
+                    18 => CombineMode::Dodge,
+                    19 => CombineMode::Burn,
+                    20 => CombineMode::LinearLight,
+                    21 => CombineMode::PinLight,
+                    22 => CombineMode::Hypotenuse,
+                    23 => CombineMode::Power,
                     _ => CombineMode::Add,
                 };
             }
@@ -1693,6 +1805,31 @@ impl TerrainNodeMeta for TerrainNode {
             (Self::Stratify { thickness_variation, .. }, "thickness_variation", V::Float(v)) => *thickness_variation = v,
             (Self::Stratify { slope_bias, .. }, "slope_bias", V::Float(v)) => *slope_bias = v,
             (Self::Stratify { seed, .. }, "seed", V::Seed(v)) => *seed = v,
+
+            (Self::Fracture { scale, .. }, "scale", V::Float(v)) => *scale = v,
+            (Self::Fracture { depth, .. }, "depth", V::Float(v)) => *depth = v,
+            (Self::Fracture { crack_width, .. }, "crack_width", V::Float(v)) => *crack_width = v,
+            (Self::Fracture { sharpness, .. }, "sharpness", V::Float(v)) => *sharpness = v,
+            (Self::Fracture { warp_strength, .. }, "warp_strength", V::Float(v)) => *warp_strength = v,
+            (Self::Fracture { block_tilt, .. }, "block_tilt", V::Float(v)) => *block_tilt = v,
+            (Self::Fracture { slope_bias, .. }, "slope_bias", V::Float(v)) => *slope_bias = v,
+            (Self::Fracture { seed, .. }, "seed", V::Seed(v)) => *seed = v,
+
+            (Self::Fault { angle_deg, .. }, "angle_deg", V::Float(v)) => *angle_deg = v,
+            (Self::Fault { offset, .. }, "offset", V::Float(v)) => *offset = v,
+            (Self::Fault { throw, .. }, "throw", V::Float(v)) => *throw = v,
+            (Self::Fault { shear, .. }, "shear", V::Float(v)) => *shear = v,
+            (Self::Fault { width, .. }, "width", V::Float(v)) => *width = v,
+            (Self::Fault { curve_amp, .. }, "curve_amp", V::Float(v)) => *curve_amp = v,
+            (Self::Fault { curve_freq, .. }, "curve_freq", V::Float(v)) => *curve_freq = v,
+            (Self::Fault { count, .. }, "count", V::Int(v)) => *count = v.clamp(1, 6) as u32,
+            (Self::Fault { seed, .. }, "seed", V::Seed(v)) => *seed = v,
+
+            (Self::Transpose { detail_radius, .. }, "detail_radius", V::Float(v)) => *detail_radius = v,
+            (Self::Transpose { strength, .. }, "strength", V::Float(v)) => *strength = v,
+            (Self::Transpose { slope_adapt, .. }, "slope_adapt", V::Float(v)) => *slope_adapt = v,
+            (Self::Transpose { volume_preserve, .. }, "volume_preserve", V::Float(v)) => *volume_preserve = v,
+            (Self::Transpose { clamp_detail, .. }, "clamp_detail", V::Float(v)) => *clamp_detail = v,
 
             (Self::Clamp { min, .. }, "min", V::Float(v)) => *min = v,
             (Self::Clamp { max, .. }, "max", V::Float(v)) => *max = v,
@@ -1945,6 +2082,13 @@ impl TerrainNodeMeta for TerrainNode {
                 *mode = match idx {
                     1 => ColorBlendMode::Multiply,
                     2 => ColorBlendMode::Overlay,
+                    3 => ColorBlendMode::Screen,
+                    4 => ColorBlendMode::SoftLight,
+                    5 => ColorBlendMode::HardLight,
+                    6 => ColorBlendMode::Darken,
+                    7 => ColorBlendMode::Lighten,
+                    8 => ColorBlendMode::Add,
+                    9 => ColorBlendMode::Difference,
                     _ => ColorBlendMode::Normal,
                 };
             }

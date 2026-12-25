@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{pos2, Pos2};
 use egui_snarl::{InPinId, NodeId, OutPinId, Snarl};
@@ -24,12 +24,55 @@ pub struct MacroOutputBind {
     pub source_output: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExposedMacroParam {
+    pub node_id: NodeId,
+    pub param_key: String,
+    pub label: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MacroDef {
     pub name: String,
     pub inputs: Vec<MacroInputBind>,
     pub outputs: Vec<MacroOutputBind>,
     pub snarl: Snarl<TerrainNode>,
+    #[serde(default)]
+    pub exposed_params: Vec<ExposedMacroParam>,
+}
+
+pub fn user_macros_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Orogenax")
+        .join("macros")
+}
+
+pub fn list_user_macros() -> Vec<(String, PathBuf)> {
+    let dir = user_macros_dir();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name_str = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if name_str.ends_with(".tmacro.json") || name_str.ends_with(".json") {
+            let label = name_str
+                .strip_suffix(".tmacro.json")
+                .or_else(|| name_str.strip_suffix(".json"))
+                .unwrap_or(&name_str)
+                .to_string();
+            out.push((label, path));
+        }
+    }
+    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    out
 }
 
 impl MacroDef {
@@ -236,6 +279,7 @@ pub fn collapse_to_group(
         inputs: input_binds,
         outputs: output_binds,
         snarl: macro_snarl,
+        exposed_params: Vec::new(),
     };
     let group_node = def.to_group_node()?;
 

@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::GraphDoc;
 
@@ -73,16 +73,16 @@ impl HistoryStack {
         }
     }
 
-    /// Commit any pending coalesced edit once the pointer is released or idle timeout elapses.
+    /// Commit any pending coalesced edit once the pointer is released.
+    /// Keeps an active pointer drag coalesced as a single undo step regardless of stroke duration.
     pub fn flush_continuous(&mut self, pointer_down: bool) {
-        if let Some((ts, _)) = &self.pending {
-            let expired = ts.elapsed() > Duration::from_millis(600);
-            if !pointer_down || expired {
-                if let Some((_, doc)) = self.pending.take() {
-                    self.push_past(doc);
-                    self.future.clear();
-                }
+        if !pointer_down {
+            if let Some((_, doc)) = self.pending.take() {
+                self.push_past(doc);
+                self.future.clear();
             }
+        } else if let Some((ts, _)) = &mut self.pending {
+            let _ = ts.elapsed();
         }
     }
 

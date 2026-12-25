@@ -178,6 +178,7 @@ pub struct SnarlCanvasState {
     pub lock_transform_frames: u8,
     pub pending_fit_all: bool,
     pub pending_optimize_arrange: bool,
+    pub pending_dive_group: Option<NodeId>,
 }
 
 impl Default for SnarlCanvasState {
@@ -214,6 +215,7 @@ impl Default for SnarlCanvasState {
             lock_transform_frames: 0,
             pending_fit_all: false,
             pending_optimize_arrange: false,
+            pending_dive_group: None,
         }
     }
 }
@@ -449,7 +451,23 @@ pub fn show_snarl_with_marquee(
     let mut wire_double_clicked = false;
     let primary_double_clicked =
         ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+    if primary_double_clicked && !over_minimap && !egui::Popup::is_any_open(ui.ctx()) {
+        if let Some(pos) = press_pos.or(latest_pos) {
+            if let Some((nid, _)) = canvas
+                .node_screen_rects
+                .iter()
+                .find(|(id, r)| {
+                    r.expand(6.0).contains(pos)
+                        && matches!(snarl.get_node(**id), Some(TerrainNode::Group { .. }))
+                })
+            {
+                canvas.pending_dive_group = Some(*nid);
+                wire_double_clicked = true;
+            }
+        }
+    }
     if primary_double_clicked
+        && !wire_double_clicked
         && !backdrop_closed
         && !middle_down
         && !alt_down
@@ -744,6 +762,13 @@ pub fn show_snarl_with_marquee(
     if ui.ctx().data(|d| d.get_temp::<bool>(ctx_fit_all_id).unwrap_or(false)) {
         ui.ctx().data_mut(|d| d.remove::<bool>(ctx_fit_all_id));
         canvas.pending_fit_all = true;
+        ui.ctx().request_repaint();
+    }
+
+    let ctx_dive_id = egui::Id::unique("orogenax-ctx-dive-group");
+    if let Some(gid) = ui.ctx().data(|d| d.get_temp::<NodeId>(ctx_dive_id)) {
+        ui.ctx().data_mut(|d| d.remove::<NodeId>(ctx_dive_id));
+        canvas.pending_dive_group = Some(gid);
         ui.ctx().request_repaint();
     }
 
@@ -1318,13 +1343,25 @@ impl<'a, 'ov> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a, 'ov> {
             return;
         }
         let s = self.crisp_scale.max(1.0);
-        let (title, cat_icon, cat_color) = snarl
+        let (title, cat_icon, cat_color, node_desc) = snarl
             .get_node(node)
             .map(|n| {
                 let cat = n.category();
-                (n.display_title(), icons::category_icon(cat), cat.header_color())
+                (
+                    n.display_title(),
+                    icons::category_icon(cat),
+                    cat.header_color(),
+                    n.description(),
+                )
             })
-            .unwrap_or_else(|| ("Node".to_string(), Icon::Box, self.palette.border_strong));
+            .unwrap_or_else(|| {
+                (
+                    "Node".to_string(),
+                    Icon::Box,
+                    self.palette.border_strong,
+                    "Terrain graph node.",
+                )
+            });
         let flags = self.flags_for(node);
         let accent_color = if let Some([r, g, b]) = flags.custom_color {
             Color32::from_rgb(r, g, b)
@@ -1381,7 +1418,8 @@ impl<'a, 'ov> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a, 'ov> {
             }
             ui.add(
                 egui::Label::new(icons::rich(cat_icon, 12.5 * s, icon_col)).selectable(false),
-            );
+            )
+            .on_hover_text(node_desc);
             let title_col = if flags.bypassed {
                 self.palette.text_muted
             } else {
@@ -1394,7 +1432,8 @@ impl<'a, 'ov> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a, 'ov> {
                         .color(title_col),
                 )
                 .selectable(false),
-            );
+            )
+            .on_hover_text(node_desc);
 
             if !diag_msgs.is_empty() {
                 let is_err = diag_msgs
@@ -1894,40 +1933,48 @@ impl<'a, 'ov> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a, 'ov> {
     }
 
     fn show_graph_menu(&mut self, pos: Pos2, ui: &mut Ui, snarl: &mut Snarl<TerrainNode>) {
+        icons::ensure_icon_fonts(ui.ctx());
         ui.label(egui::RichText::new("Add Node").strong());
         ui.separator();
-        for cat in [
-            NodeCategory::Primitive,
-            NodeCategory::Modifier,
-            NodeCategory::Erosion,
-            NodeCategory::Mask,
-            NodeCategory::Color,
-            NodeCategory::Workflow,
-            NodeCategory::Output,
-        ] {
-            ui.menu_button(cat.label(), |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(400.0)
-                    .id_salt(("graph-menu-cat", cat.label()))
-                    .show(ui, |ui| {
-                        for entry in TerrainNode::catalog()
-                            .iter()
-                            .filter(|e| e.category == cat)
-                        {
-                            let label = format!("{}  [{}]", entry.name, entry.shortcode);
-                            if ui.button(label).clicked() {
-                                let insert_pos = self
-                                    .context_menu_screen_pos
-                                    .map(|sp| self.to_global.inverse() * sp)
-                                    .unwrap_or(pos);
-                                let id = snarl.insert_node(insert_pos, (entry.make)());
-                                self.select_node(id, false);
-                                *self.graph_changed = true;
-                                ui.close();
+        for &cat in NodeCategory::ALL {
+            let count = TerrainNode::catalog()
+                .iter()
+                .filter(|e| e.category == cat)
+                .count();
+            let job = icons::icon_label_job(
+                icons::category_icon(cat),
+                13.0,
+                cat.header_color(),
+                &format!("{}  ({count})", cat.label()),
+                12.5,
+                self.palette.text_primary,
+            );
+            ui.menu_button(
+                job,
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(400.0)
+                        .id_salt(("graph-menu-cat", cat.label()))
+                        .show(ui, |ui| {
+                            for entry in TerrainNode::catalog()
+                                .iter()
+                                .filter(|e| e.category == cat)
+                            {
+                                let label = format!("{}  [{}]", entry.name, entry.shortcode);
+                                if ui.button(label).on_hover_text(entry.description).clicked() {
+                                    let insert_pos = self
+                                        .context_menu_screen_pos
+                                        .map(|sp| self.to_global.inverse() * sp)
+                                        .unwrap_or(pos);
+                                    let id = snarl.insert_node(insert_pos, (entry.make)());
+                                    self.select_node(id, false);
+                                    *self.graph_changed = true;
+                                    ui.close();
+                                }
                             }
-                        }
-                    });
-            });
+                        });
+                },
+            );
         }
         ui.separator();
         if ui.button("Fit All Nodes  [Home]").clicked() {
@@ -1953,6 +2000,7 @@ impl<'a, 'ov> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a, 'ov> {
         src_pins: AnyPins,
         snarl: &mut Snarl<TerrainNode>,
     ) {
+        icons::ensure_icon_fonts(ui.ctx());
         *self.dropped_wire_menu_shown = true;
         let (from_out, src_socket) = match src_pins {
             AnyPins::Out(pins) => {
@@ -1973,65 +2021,163 @@ impl<'a, 'ov> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a, 'ov> {
             }
         };
 
-        ui.label(egui::RichText::new("Add Connected Node").strong());
-
         let search_id = ui.scope_id().with("dropped_wire_search");
         let mut query = ui.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
-        let te = ui.add(
-            egui::TextEdit::singleline(&mut query)
-                .hint_text("Search node or shortcode...")
-                .desired_width(220.0),
-        );
-        if !te.has_focus() && query.is_empty() {
-            te.request_focus();
-        }
-        let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let mut enter_pressed = false;
+        ui.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Text(text) = ev {
+                    for ch in text.chars() {
+                        if !ch.is_control() {
+                            query.push(ch);
+                        }
+                    }
+                }
+            }
+            if i.key_pressed(egui::Key::Backspace) {
+                query.pop();
+            }
+            if i.key_pressed(egui::Key::Escape) {
+                query.clear();
+            }
+            if i.key_pressed(egui::Key::Enter) {
+                enter_pressed = true;
+            }
+        });
         ui.data_mut(|d| d.insert_temp(search_id, query.clone()));
+
+        let compatible_entries: Vec<_> = TerrainNode::catalog()
+            .iter()
+            .filter(|entry| {
+                let proto = (entry.make)();
+                if matches!(proto, TerrainNode::Reroute { .. }) {
+                    return true;
+                }
+                match src_socket {
+                    Some(sock) => {
+                        if from_out {
+                            proto
+                                .input_specs()
+                                .iter()
+                                .any(|s| sock.is_compatible_with(s.socket))
+                        } else {
+                            proto
+                                .output_specs()
+                                .iter()
+                                .any(|s| s.socket.is_compatible_with(sock))
+                        }
+                    }
+                    None => true,
+                }
+            })
+            .collect();
+
+        ui.label(egui::RichText::new("Add Connected Node").strong());
+        ui.separator();
 
         let q = query.trim().to_lowercase();
         let mut chosen: Option<fn() -> TerrainNode> = None;
-        let mut first_match: Option<fn() -> TerrainNode> = None;
 
-        ui.separator();
-        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-            for entry in TerrainNode::catalog() {
-                let proto = (entry.make)();
-                let compatible = if matches!(proto, TerrainNode::Reroute { .. }) {
-                    true
+        if q.is_empty() {
+            for &cat in NodeCategory::ALL {
+                let entries: Vec<_> = compatible_entries
+                    .iter()
+                    .copied()
+                    .filter(|e| e.category == cat)
+                    .collect();
+                if entries.is_empty() {
+                    continue;
+                }
+                let job = icons::icon_label_job(
+                    icons::category_icon(cat),
+                    13.0,
+                    cat.header_color(),
+                    &format!("{}  ({})", cat.label(), entries.len()),
+                    12.5,
+                    self.palette.text_primary,
+                );
+                ui.menu_button(job, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(400.0)
+                        .id_salt(("dropped-wire-cat", cat.label()))
+                        .show(ui, |ui| {
+                            for entry in entries {
+                                let label = format!("{}  [{}]", entry.name, entry.shortcode);
+                                if ui.button(label).on_hover_text(entry.description).clicked() {
+                                    chosen = Some(entry.make);
+                                    ui.close();
+                                }
+                            }
+                        });
+                });
+            }
+        } else {
+            let mut clear_filter = false;
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Filter: {query}"))
+                        .size(11.0)
+                        .color(self.palette.text_muted),
+                );
+                if icons::small_icon_button(ui, Icon::X, false, "Clear filter").clicked() {
+                    clear_filter = true;
+                }
+            });
+            if clear_filter {
+                query.clear();
+                ui.data_mut(|d| d.remove::<String>(search_id));
+            }
+            ui.separator();
+
+            let mut matches: Vec<_> = compatible_entries
+                .into_iter()
+                .filter(|entry| {
+                    entry.name.to_lowercase().contains(&q)
+                        || entry.shortcode.eq_ignore_ascii_case(&q)
+                        || entry.category.label().to_lowercase().contains(&q)
+                })
+                .collect();
+            matches.sort_by_key(|e| {
+                if e.shortcode.eq_ignore_ascii_case(&q) {
+                    0u8
+                } else if e.name.to_lowercase().starts_with(&q) {
+                    1u8
                 } else {
-                    match src_socket {
-                        Some(sock) => {
-                            if from_out {
-                                proto.input_specs().iter().any(|s| sock.is_compatible_with(s.socket))
-                            } else {
-                                proto.output_specs().iter().any(|s| s.socket.is_compatible_with(sock))
+                    2u8
+                }
+            });
+            let first_match = matches.first().map(|e| e.make);
+
+            egui::ScrollArea::vertical()
+                .max_height(260.0)
+                .id_salt("dropped-wire-filter")
+                .show(ui, |ui| {
+                    if matches.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No matching compatible nodes")
+                                .size(11.0)
+                                .color(self.palette.text_muted),
+                        );
+                    } else {
+                        for entry in matches {
+                            let job = icons::icon_label_job(
+                                icons::category_icon(entry.category),
+                                12.0,
+                                entry.category.header_color(),
+                                &format!("{}  [{}]", entry.name, entry.shortcode),
+                                12.0,
+                                self.palette.text_primary,
+                            );
+                            if ui.button(job).on_hover_text(entry.description).clicked() {
+                                chosen = Some(entry.make);
                             }
                         }
-                        None => true,
                     }
-                };
-                if !compatible {
-                    continue;
-                }
-                if !q.is_empty()
-                    && !entry.name.to_lowercase().contains(&q)
-                    && entry.shortcode != q
-                    && !entry.category.label().to_lowercase().contains(&q)
-                {
-                    continue;
-                }
-                if first_match.is_none() {
-                    first_match = Some(entry.make);
-                }
-                let label = format!("{}  [{}]  —  {}", entry.name, entry.shortcode, entry.category.label());
-                if ui.button(label).clicked() {
-                    chosen = Some(entry.make);
-                }
-            }
-        });
+                });
 
-        if chosen.is_none() && enter_pressed {
-            chosen = first_match;
+            if chosen.is_none() && enter_pressed {
+                chosen = first_match;
+            }
         }
 
         if let Some(make_fn) = chosen {
@@ -2205,6 +2351,11 @@ impl<'a, 'ov> SnarlViewer<TerrainNode> for TerrainSnarlViewer<'a, 'ov> {
                 });
             }
             if matches!(snarl.get_node(node), Some(TerrainNode::Group { .. })) {
+                if ui.button("Edit Inside Macro").clicked() {
+                    let ctx_dive_id = egui::Id::unique("orogenax-ctx-dive-group");
+                    ui.ctx().data_mut(|d| d.insert_temp(ctx_dive_id, node));
+                    ui.close();
+                }
                 if ui.button("Expand Group").clicked() {
                     *self.expand_requested = Some(node);
                     ui.close();

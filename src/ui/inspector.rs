@@ -39,6 +39,7 @@ impl Default for Preview2D {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InspectorAction {
+    DiveGroup(NodeId),
     ExpandGroup(NodeId),
     SaveMacro(NodeId),
     OpenSeedExplorer(NodeId),
@@ -80,7 +81,63 @@ pub fn show_inspector_pane_with_footer(
     elev_hist: Option<&[f32; 64]>,
     add_footer: impl FnOnce(&mut egui::Ui),
 ) -> InspectorOutput {
+    show_inspector_pane_full(
+        ui,
+        selected,
+        node,
+        portal_names,
+        scatter_count,
+        preview,
+        preview,
+        elev_hist,
+        add_footer,
+    )
+}
+
+fn enum_hover_rects_id() -> egui::Id {
+    egui::Id::unique("orogenax-insp-enum-rects")
+}
+
+pub fn clear_enum_hover_rects(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.insert_temp::<Vec<egui::Rect>>(enum_hover_rects_id(), Vec::new());
+    });
+}
+
+fn register_enum_hover_rect(ctx: &egui::Context, rect: egui::Rect) {
+    ctx.data_mut(|d| {
+        let mut rects = d
+            .get_temp::<Vec<egui::Rect>>(enum_hover_rects_id())
+            .unwrap_or_default();
+        rects.push(rect);
+        d.insert_temp(enum_hover_rects_id(), rects);
+    });
+}
+
+pub fn is_enum_dropdown_hovered(ctx: &egui::Context) -> bool {
+    let Some(pos) = ctx.pointer_hover_pos() else {
+        return false;
+    };
+    ctx.data(|d| {
+        d.get_temp::<Vec<egui::Rect>>(enum_hover_rects_id())
+            .is_some_and(|rects| rects.iter().any(|r| r.contains(pos)))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_inspector_pane_full(
+    ui: &mut egui::Ui,
+    selected: Option<NodeId>,
+    node: Option<&mut TerrainNode>,
+    portal_names: &[(String, SocketType)],
+    scatter_count: Option<usize>,
+    preview: Option<&Preview2D>,
+    telemetry: Option<&Preview2D>,
+    elev_hist: Option<&[f32; 64]>,
+    add_footer: impl FnOnce(&mut egui::Ui),
+) -> InspectorOutput {
     icons::ensure_icon_fonts(ui.ctx());
+    clear_enum_hover_rects(ui.ctx());
     let mut out = InspectorOutput {
         params_changed: false,
         inspect_requested: None,
@@ -111,7 +168,8 @@ pub fn show_inspector_pane_with_footer(
             egui::RichText::new(node.title())
                 .font(icons::semibold_font_id(14.0))
                 .color(p.text_primary),
-        );
+        )
+        .on_hover_text(node.description());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icons::icon_button(ui, Icon::Grid3x3, false, "3x3 Seed Explorer")
                 .clicked()
@@ -130,7 +188,14 @@ pub fn show_inspector_pane_with_footer(
         sep_rect.top(),
         egui::Stroke::new(1.0, p.border_subtle),
     );
-    ui.add_space(8.0);
+    ui.add_space(6.0);
+
+    if let Some(tel) = telemetry {
+        if !matches!(node, TerrainNode::Output | TerrainNode::Reroute { .. }) {
+            show_telemetry_strip(ui, tel);
+            ui.add_space(6.0);
+        }
+    }
 
     egui::ScrollArea::vertical()
         .id_salt("inspector-scroll")
@@ -280,6 +345,100 @@ pub fn show_preview_pane(ui: &mut egui::Ui, preview: &Preview2D) {
     } else {
         ui.label(egui::RichText::new("No field evaluated.").color(p.text_muted));
     }
+}
+
+fn show_telemetry_strip(ui: &mut egui::Ui, tel: &Preview2D) {
+    let p = theme::palette_for_ui(ui);
+    egui::Frame::NONE
+        .fill(p.bg_base)
+        .stroke(egui::Stroke::new(1.0, p.border_subtle))
+        .corner_radius(egui::CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{:.1}m – {:.1}m", tel.min_m, tel.max_m))
+                        .monospace()
+                        .size(10.5)
+                        .color(p.text_primary),
+                )
+                .on_hover_text(format!("Normalized range: {:.3} .. {:.3}", tel.min_val, tel.max_val));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mem_kb = tel.mem_bytes as f64 / 1024.0;
+                    let mem_str = if mem_kb >= 1024.0 {
+                        format!("{:.1} MB", mem_kb / 1024.0)
+                    } else {
+                        format!("{:.0} KB", mem_kb)
+                    };
+                    ui.label(
+                        egui::RichText::new(mem_str)
+                            .monospace()
+                            .size(10.0)
+                            .color(p.text_muted),
+                    );
+                });
+            });
+            ui.add_space(3.0);
+            let total_w = ui.available_width().max(96.0);
+            let gap = 6.0;
+            let half_w = ((total_w - gap) * 0.5).max(40.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                // Elevation histogram (filled curve)
+                let (erect, eresp) =
+                    ui.allocate_exact_size(egui::vec2(half_w, 22.0), egui::Sense::hover());
+                let ep = ui.painter_at(erect);
+                ep.rect_filled(erect, 2.0, p.bg_surface);
+                let mut pts = Vec::with_capacity(66);
+                pts.push(egui::pos2(erect.left(), erect.bottom() - 1.0));
+                for (i, &frac) in tel.elev_hist.iter().enumerate() {
+                    let t = i as f32 / 63.0;
+                    let x = egui::lerp(erect.left()..=erect.right(), t);
+                    let y = erect.bottom() - 1.0 - frac.clamp(0.0, 1.0) * (erect.height() - 3.0);
+                    pts.push(egui::pos2(x, y));
+                }
+                pts.push(egui::pos2(erect.right(), erect.bottom() - 1.0));
+                ep.add(egui::Shape::line(
+                    pts[1..pts.len() - 1].to_vec(),
+                    egui::Stroke::new(1.2, p.accent),
+                ));
+                for w in pts[1..pts.len() - 1].windows(2) {
+                    let quad = vec![
+                        egui::pos2(w[0].x, erect.bottom() - 1.0),
+                        w[0],
+                        w[1],
+                        egui::pos2(w[1].x, erect.bottom() - 1.0),
+                    ];
+                    ep.add(egui::Shape::convex_polygon(
+                        quad,
+                        p.accent.gamma_multiply(0.22),
+                        egui::Stroke::NONE,
+                    ));
+                }
+                eresp.on_hover_text("Elevation distribution (low → high)");
+
+                // Slope histogram (0°..90°)
+                let (srect, sresp) =
+                    ui.allocate_exact_size(egui::vec2(half_w, 22.0), egui::Sense::hover());
+                let sp = ui.painter_at(srect);
+                sp.rect_filled(srect, 2.0, p.bg_surface);
+                let bw = srect.width() / 16.0;
+                for (i, &frac) in tel.slope_hist.iter().enumerate() {
+                    let bar_h = (frac.clamp(0.0, 1.0) * (srect.height() - 3.0)).max(1.0);
+                    let bx0 = srect.left() + i as f32 * bw + 0.5;
+                    let bx1 = (bx0 + bw - 1.0).max(bx0 + 1.0);
+                    sp.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(bx0, srect.bottom() - 1.0 - bar_h),
+                            egui::pos2(bx1, srect.bottom() - 1.0),
+                        ),
+                        1.0,
+                        p.text_muted,
+                    );
+                }
+                sresp.on_hover_text("Slope distribution (0° → 90°)");
+            });
+        });
 }
 
 fn show_preview_block(ui: &mut egui::Ui, preview: &Preview2D) {
@@ -604,6 +763,7 @@ fn draw_single_param(
         (ParamKind::Enum { variants }, ParamValue::EnumIdx(mut idx)) => {
             let selected_text = variants.get(idx).copied().unwrap_or("Unknown");
             let mut c = false;
+            let row_min = ui.cursor().min;
             param_row_layout(ui, desc.label, desc.tooltip, |ui, ctrl_w| {
                 let resp = egui::ComboBox::from_id_salt(("insp-enum", desc.key))
                     .width(ctrl_w)
@@ -615,7 +775,30 @@ fn draw_single_param(
                             }
                         }
                     });
-                resp.response.on_hover_text(desc.tooltip);
+                let popup_open = resp.inner.is_some();
+                let row_rect = egui::Rect::from_min_max(row_min, resp.response.rect.max);
+                register_enum_hover_rect(ui.ctx(), row_rect);
+                let hovered = resp.response.hovered() || ui.rect_contains_pointer(row_rect);
+                if !variants.is_empty() && (hovered || popup_open) {
+                    let step_down = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+                    let step_up = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+                    if step_down {
+                        idx = (idx + 1) % variants.len();
+                        c = true;
+                    } else if step_up {
+                        idx = (idx + variants.len() - 1) % variants.len();
+                        c = true;
+                    }
+                    if c {
+                        ui.ctx().request_repaint();
+                    }
+                }
+                let tip = if desc.tooltip.is_empty() {
+                    "Hover + ↑/↓ to cycle live".to_string()
+                } else {
+                    format!("{}\nHover + ↑/↓ to cycle live", desc.tooltip)
+                };
+                resp.response.on_hover_text(tip);
             });
             if c {
                 return node.set_param(desc.key, ParamValue::EnumIdx(idx));
@@ -921,17 +1104,32 @@ fn draw_node_extras(
         }
         TerrainNode::Group {
             name,
+            def_json,
             inputs,
             outputs,
-            ..
         } => {
             ui.horizontal(|ui| {
                 ui.label("Group Name");
                 c |= ui.text_edit_singleline(name).changed();
             });
-            ui.label(format!("Inputs: {}   Outputs: {}", inputs.len(), outputs.len()));
+            ui.label(
+                egui::RichText::new(format!("Inputs: {}   Outputs: {}", inputs.len(), outputs.len()))
+                    .size(11.0)
+                    .weak(),
+            );
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                if icons::icon_text_button(
+                    ui,
+                    Icon::FolderOpen,
+                    "Open Inside",
+                    false,
+                    "Dive inside macro graph (or double-click node)",
+                )
+                .clicked()
+                {
+                    action = Some(InspectorAction::DiveGroup(node_id));
+                }
                 if icons::icon_text_button(
                     ui,
                     Icon::Ungroup,
@@ -955,6 +1153,86 @@ fn draw_node_extras(
                     action = Some(InspectorAction::SaveMacro(node_id));
                 }
             });
+
+            if let Ok(mut def) = serde_json::from_str::<crate::graph::MacroDef>(def_json) {
+                let mut def_dirty = false;
+                if !def.exposed_params.is_empty() {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    let p = theme::palette_for_ui(ui);
+                    ui.label(
+                        egui::RichText::new("EXPOSED PARAMETERS")
+                            .font(icons::semibold_font_id(10.0))
+                            .color(p.text_muted),
+                    );
+                    for exp in def.exposed_params.clone() {
+                        if let Some(inner_node) = def.snarl.get_node_mut(exp.node_id) {
+                            let schema_opt = inner_node
+                                .param_schema()
+                                .iter()
+                                .find(|d| d.key == exp.param_key)
+                                .cloned();
+                            if let Some(desc) = schema_opt {
+                                ui.push_id((exp.node_id, exp.param_key.as_str()), |ui| {
+                                    if draw_single_param(ui, inner_node, &desc) {
+                                        def_dirty = true;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new("Expose Parameters")
+                    .id_salt(("macro-expose", node_id))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let inner_list: Vec<(NodeId, String, Vec<(String, String)>)> = def
+                            .snarl
+                            .node_ids()
+                            .filter(|(_, n)| !matches!(n, TerrainNode::Output | TerrainNode::Reroute { .. }))
+                            .map(|(iid, n)| {
+                                let keys = n
+                                    .param_schema()
+                                    .iter()
+                                    .map(|d| (d.key.to_string(), d.label.to_string()))
+                                    .collect();
+                                (iid, n.title().to_string(), keys)
+                            })
+                            .collect();
+                        for (iid, ntitle, keys) in inner_list {
+                            if keys.is_empty() {
+                                continue;
+                            }
+                            ui.label(egui::RichText::new(&ntitle).strong().size(11.0));
+                            for (key, lbl) in keys {
+                                let mut checked = def
+                                    .exposed_params
+                                    .iter()
+                                    .any(|e| e.node_id == iid && e.param_key == key);
+                                if ui.checkbox(&mut checked, &lbl).changed() {
+                                    if checked {
+                                        def.exposed_params.push(crate::graph::macro_def::ExposedMacroParam {
+                                            node_id: iid,
+                                            param_key: key,
+                                            label: format!("{ntitle}.{lbl}"),
+                                        });
+                                    } else {
+                                        def.exposed_params
+                                            .retain(|e| !(e.node_id == iid && e.param_key == key));
+                                    }
+                                    def_dirty = true;
+                                }
+                            }
+                        }
+                    });
+                if def_dirty {
+                    if let Ok(updated) = serde_json::to_string(&def) {
+                        *def_json = updated;
+                        c = true;
+                    }
+                }
+            }
         }
         TerrainNode::Sculpt {
             delta, revision, ..

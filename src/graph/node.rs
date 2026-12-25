@@ -32,23 +32,45 @@ impl SocketType {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NodeCategory {
-    Primitive,
-    Modifier,
-    Erosion,
-    Mask,
-    Color,
-    Workflow,
-    Output,
+    Primitive, // Base noises, patterns & inputs
+    Landform,  // Parametric geological landforms
+    Surface,   // Structural geology, warp & surface transforms
+    Modifier,  // Combine, curves, levels, tonal & filter ops
+    Erosion,   // Hydraulic, thermal, wind, coastal, hydrology, snow & glacier sims
+    Sculpt,    // Interactive 3D viewport sculpt, stamp, spline & gameplay tools
+    Mask,      // Topographic, proximity & utility masks
+    Biome,     // Biomes & procedural asset/debris scattering
+    Color,     // Colorization, splatmaps & channel packing
+    Workflow,  // Portals, reroutes & groups
+    Output,    // Final outputs
 }
 
 impl NodeCategory {
+    pub const ALL: &'static [NodeCategory] = &[
+        Self::Primitive,
+        Self::Landform,
+        Self::Surface,
+        Self::Modifier,
+        Self::Erosion,
+        Self::Sculpt,
+        Self::Mask,
+        Self::Biome,
+        Self::Color,
+        Self::Workflow,
+        Self::Output,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::Primitive => "Primitive",
-            Self::Modifier => "Modifier",
-            Self::Erosion => "Erosion",
-            Self::Mask => "Mask",
-            Self::Color => "Color",
+            Self::Primitive => "Primitives",
+            Self::Landform => "Landforms",
+            Self::Surface => "Geology & Surface",
+            Self::Modifier => "Adjust & Combine",
+            Self::Erosion => "Simulation",
+            Self::Sculpt => "Sculpt & Level",
+            Self::Mask => "Selectors & Masks",
+            Self::Biome => "Biomes & Scatter",
+            Self::Color => "Color & Texturing",
             Self::Workflow => "Workflow",
             Self::Output => "Output",
         }
@@ -57,9 +79,13 @@ impl NodeCategory {
     pub fn header_color(self) -> Color32 {
         match self {
             Self::Primitive => Color32::from_rgb(76, 139, 245),
+            Self::Landform => Color32::from_rgb(99, 122, 245),
+            Self::Surface => Color32::from_rgb(56, 163, 184),
             Self::Modifier => Color32::from_rgb(56, 178, 172),
             Self::Erosion => Color32::from_rgb(232, 121, 63),
+            Self::Sculpt => Color32::from_rgb(46, 184, 134),
             Self::Mask => Color32::from_rgb(217, 165, 58),
+            Self::Biome => Color32::from_rgb(78, 168, 100),
             Self::Color => Color32::from_rgb(219, 92, 126),
             Self::Workflow => Color32::from_rgb(138, 128, 232),
             Self::Output => Color32::from_rgb(62, 184, 132),
@@ -422,6 +448,16 @@ pub enum CombineMode {
     Difference,
     Blend,
     HeightBlend,
+    SignedAdd,
+    SoftLight,
+    HardLight,
+    Exclusion,
+    Dodge,
+    Burn,
+    LinearLight,
+    PinLight,
+    Hypotenuse,
+    Power,
 }
 
 fn default_combine_smoothness() -> f32 {
@@ -442,6 +478,13 @@ pub enum ColorBlendMode {
     Normal,
     Multiply,
     Overlay,
+    Screen,
+    SoftLight,
+    HardLight,
+    Darken,
+    Lighten,
+    Add,
+    Difference,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -716,6 +759,34 @@ pub enum TerrainNode {
         thickness_variation: f32,
         slope_bias: f32,
         seed: u32,
+    },
+    Fracture {
+        scale: f32,
+        depth: f32,
+        crack_width: f32,
+        sharpness: f32,
+        warp_strength: f32,
+        block_tilt: f32,
+        slope_bias: f32,
+        seed: u32,
+    },
+    Fault {
+        angle_deg: f32,
+        offset: f32,
+        throw: f32,
+        shear: f32,
+        width: f32,
+        curve_amp: f32,
+        curve_freq: f32,
+        count: u32,
+        seed: u32,
+    },
+    Transpose {
+        detail_radius: f32,
+        strength: f32,
+        slope_adapt: f32,
+        volume_preserve: f32,
+        clamp_detail: f32,
     },
     Clamp {
         min: f32,
@@ -1112,6 +1183,7 @@ pub struct NodeCatalogEntry {
     pub name: &'static str,
     pub shortcode: &'static str,
     pub category: NodeCategory,
+    pub description: &'static str,
     pub make: fn() -> TerrainNode,
 }
 
@@ -1134,6 +1206,9 @@ impl TerrainNode {
             Self::EdgeFalloff { .. } => "EdgeFalloff",
             Self::Terrace { .. } => "Terrace",
             Self::Stratify { .. } => "Stratify",
+            Self::Fracture { .. } => "Fracture",
+            Self::Fault { .. } => "Fault",
+            Self::Transpose { .. } => "Transpose",
             Self::Clamp { .. } => "Clamp",
             Self::Blur { .. } => "Blur",
             Self::Transform { .. } => "Transform",
@@ -1193,34 +1268,164 @@ impl TerrainNode {
         }
     }
 
+    pub fn description(&self) -> &'static str {
+        match self {
+            // Primitives
+            Self::Perlin { .. } => "Generates smooth fractal Perlin noise for rolling hills, base heightfields, and organic masks.",
+            Self::Ridged { .. } => "Generates sharp ridged multifractal noise ideal for alpine peaks, crests, and mountain spines.",
+            Self::Voronoi { .. } => "Creates cellular Worley/Voronoi patterns (F1, F2, edges) for rock plates, cracks, and crags.",
+            Self::Noise { .. } => "Multi-basis world-meter noise generator (Perlin, Simplex, Value, Worley, Gabor, Curl) with fractal modes.",
+            Self::Gradient { .. } => "Creates linear, radial, angular, or conical ramps for masking, sloping, and macro layout shaping.",
+            Self::PolygonShape { .. } => "Rasterizes a crisp or feathered regular polygon/star shape for plateaus, pads, and masks.",
+            Self::TectonicPlates { .. } => "Simulates continental Voronoi plate boundaries with uplift ridges and subduction trenches.",
+            Self::FileInput { .. } => "Imports an external heightmap or image (16-bit PNG, .r16 RAW, 8-bit image) into the graph.",
+
+            // Landforms
+            Self::Mountain { .. } => "Generates a classic isolated mountain massif with configurable ridge sharpness and falloff.",
+            Self::GeoPrimitive { kind, .. } => match kind {
+                GeoPrimitiveKind::MountainRange => "Sculpts a directional mountain range with main ridge line, peaks, and rugged flanks.",
+                GeoPrimitiveKind::Volcano => "Creates a volcanic cone with caldera rim, crater basin, and radial erosion gullies.",
+                GeoPrimitiveKind::Canyon => "Carves a meandering gorge with steep stepped canyon walls and a flat floor.",
+                GeoPrimitiveKind::Mesa => "Forms a flat-topped desert plateau with sharp caprock cliffs and a sloped talus skirt.",
+                GeoPrimitiveKind::Island => "Generates a natural island mass with irregular coastline and gentle coastal shelf falloff.",
+                GeoPrimitiveKind::SandDunes => "Builds wind-shaped dune ridges with asymmetric windward and slip faces.",
+                GeoPrimitiveKind::FaultEscarpment => "Forms a tilted tectonic fault scarp with a steep cliff drop along the strike line.",
+                GeoPrimitiveKind::FoldedRidges => "Creates repeating folded geological ridges and parallel syncline valleys.",
+                GeoPrimitiveKind::Badlands => "Generates sharply eroded arid ridges, tight gullies, and layered badlands crests.",
+                GeoPrimitiveKind::GlacialValley => "Carves a wide U-shaped glacial trough with steep flanking cirque walls.",
+            },
+            Self::Crater { .. } => "Generates an impact crater bowl with raised ejecta rim and organic breakup noise.",
+
+            // Geology & Surface
+            Self::Warp { .. } => "Distorts terrain coordinates using multi-pass directional or curl domain warping for organic flow.",
+            Self::Stratify { .. } => "Applies tilted, folded sedimentary rock strata shelves with per-layer hardness and a Strata mask.",
+            Self::Terrace { .. } => "Shapes heightfields into stepped elevation ledges or agricultural/geological terraces.",
+            Self::Fracture { .. } => "Carves warped Voronoi rock fissures and block plate offsets, outputting a Cracks mask.",
+            Self::Fault { .. } => "Applies curved tectonic fault lines with vertical uplift throw, lateral shear, and a FaultLine mask.",
+            Self::Transpose { .. } => "Transfers high-frequency surface detail from one terrain onto another while preserving macro shape.",
+            Self::EdgeFalloff { .. } => "Smoothly fades terrain height toward zero at the world borders for islands or stamps.",
+            Self::Transform { .. } => "Scales, rotates, pans, flips, crops, tiles, or resamples a heightfield or mask.",
+
+            // Adjust & Combine
+            Self::Combine { .. } => "Blends two heightfields or masks using Add, Subtract, Multiply, Min/Max, SmoothMin/Max, or HeightBlend.",
+            Self::MultiSwitch { .. } => "Selects or smoothly blends across up to four input terrains using an index or selector mask.",
+            Self::Clamp { .. } => "Clamps, normalizes, inverts, or adjusts bias/gain range of a heightfield or mask.",
+            Self::Blur { .. } => "Applies fast separable Gaussian smoothing to soften harsh edges, ridges, or masks.",
+            Self::ModifierOp { modifier, .. } => match modifier {
+                InlineModifier::Clamp { .. } => "Clamps values strictly between a minimum and maximum range.",
+                InlineModifier::Invert => "Flips heightfield or mask values upside down (1 - value).",
+                InlineModifier::BiasGain { .. } => "Reshapes midtone distribution and S-curve contrast using Schlick bias and gain.",
+                InlineModifier::AutoLevel => "Stretches the input's actual min/max range to fill 0..1.",
+                InlineModifier::Terrace { .. } => "Steps continuous slopes into discrete terrace shelves.",
+                InlineModifier::Smooth { .. } => "Softens fine surface noise and sharp transitions.",
+                InlineModifier::Sharpen { .. } => "Boosts high-frequency ridge crests and local elevation detail.",
+                InlineModifier::Flip { .. } => "Mirrors the field horizontally and/or vertically.",
+                InlineModifier::DropToFloor => "Shifts the lowest point of the terrain down to zero elevation.",
+                InlineModifier::Curve { .. } => "Applies a smooth power gamma curve to raise or lower midtones.",
+                InlineModifier::Levels { .. } => "Remaps black point, white point, midtone gamma, and output bounds interactively.",
+                InlineModifier::SplineCurve { .. } => "Remaps elevations through a custom multi-point spline transfer curve.",
+                InlineModifier::Equalize { .. } => "Redistributes heights by histogram equalization to maximize relief across all elevations.",
+                InlineModifier::Contrast { .. } => "Expands or compresses elevation contrast around a pivot height.",
+                InlineModifier::HeightScale { .. } => "Multiplies height amplitude and adds a vertical offset.",
+                InlineModifier::Fold { .. } => "Reflects peaks above a threshold back downward to form ridges and plateaus.",
+                InlineModifier::Inflate { .. } => "Expands high areas (inflate) or tightens crests (pinch) via morphological min/max.",
+                InlineModifier::Abs { .. } => "Folds elevations around a pivot to carve sharp ridge creases or valleys.",
+                InlineModifier::Quantize { .. } => "Posterizes continuous heights into a fixed number of discrete bands.",
+                InlineModifier::MicroDetail { .. } => "Adds subtle bounded high-frequency rock/soil surface detail without shifting macro shape.",
+                InlineModifier::EdgeFalloff { .. } => "Fades elevations gently down toward zero along the world perimeter.",
+            },
+
+            // Simulation
+            Self::HydraulicErosion { .. } => "Runs shallow-water dual-load hydraulic erosion carving gullies, fans, flow, wear, and deposition masks.",
+            Self::StreamPowerErosion { .. } => "Carves fast tectonic drainage networks using the stream-power law with optional rock strata resistance.",
+            Self::DropletErosion { .. } => "Simulates deterministic raindrop particles rolling downhill to carve natural channels and masks.",
+            Self::ThermalErosion { .. } => "Relaxes slopes steeper than the angle of repose, producing talus scree cones and exposed bedrock.",
+            Self::WindErosion { .. } => "Simulates directional aeolian wind scouring and drifted sand ripple accumulation.",
+            Self::CoastalErosion { .. } => "Shapes sea-level coastlines with wave-cut beaches, sea cliffs, and shallow underwater shoals.",
+            Self::ColorErosion { .. } => "Advects color/albedo maps downhill along water erosion channels for natural mineral staining.",
+            Self::RiversLakes { .. } => "Fills sinks, routes drainage (D8/D-Inf), carves rivers/lakes, and outputs WaterSurface and FlowMap.",
+            Self::Snowfield { .. } => "Accumulates altitude/slope snow with wind drift transport and outputs a snow depth mask.",
+            Self::Glacier { .. } => "Simulates slow glacial ice flow widening U-shaped valleys and depositing moraines.",
+
+            // Sculpt & Level
+            Self::Sculpt { .. } => "Interactive 3D terrain brush layer for raising, lowering, smoothing, flattening, ramps, and symmetry.",
+            Self::MaskPaint { .. } => "Interactive 3D brush layer for hand-painting grayscale masks directly on the terrain mesh.",
+            Self::Stamp { .. } => "Places built-in or custom heightmap stamps interactively in the 3D viewport with move/scale/rotate gizmo.",
+            Self::Spline { .. } => "Draws interactive 3D Bezier/Catmull-Rom road or river splines with cut/fill grading and flow maps.",
+            Self::PoiZone { .. } => "Flattens or raises radial/polygon pads for towns, arenas, or landing zones with soft noise breakup.",
+            Self::HoleMask { .. } => "Cuts visibility holes in terrain for cave entrances, tunnels, and underground structures.",
+
+            // Selectors & Masks
+            Self::SlopeMask { .. } => "Selects terrain areas between a minimum and maximum slope angle in degrees.",
+            Self::HeightMask { .. } => "Selects terrain areas within a target elevation range with smooth feathering.",
+            Self::CurvatureMask { .. } => "Isolates convex ridges, concave valleys, or mean surface curvature.",
+            Self::AmbientOcclusion { .. } => "Computes heightfield horizon-based ambient occlusion to highlight sheltered crevices and valleys.",
+            Self::AspectMask { .. } => "Selects slopes facing a specific compass azimuth (great for north-facing snow or moss).",
+            Self::CavityMask { .. } => "Highlights fine local dips, cracks, and recessed rock pockets.",
+            Self::RoughnessMask { .. } => "Measures local elevation variance to isolate jagged rocky areas from smooth plains.",
+            Self::DistanceField { .. } => "Computes exact Euclidean distance (SDF) outward from any thresholded mask, river, or coastline.",
+            Self::SoilWetness { .. } => "Synthesizes soil regolith depth and moisture wetness masks from slope, flow, and water level.",
+            Self::MaskCurves { .. } => "Shapes any mask using an interactive multi-point spline curve editor.",
+            Self::MaskUtility { .. } => "Applies mask ops: Levels, AutoLevel, HistogramScan, Dilate, Erode, Sharpen, NoiseBreakup, or Quantize.",
+            Self::PhysMatId { .. } => "Builds discrete physical surface IDs (Grass, Dirt, Rock, Sand, Mud, Snow, Gravel, Water) for audio/VFX.",
+
+            // Biomes & Scatter
+            Self::BiomeComposer { .. } => "Combines elevation, slope, temperature, and moisture into normalized biome weights and BiomeID map.",
+            Self::AssetScatter { .. } => "Places vegetation/prop instances using Poisson-Disk, jittered, or clustered sampling with rule filters.",
+            Self::DebrisScatter { .. } => "Generates scattered rock/boulder points along steep slopes and embeds subtle surface bumps.",
+
+            // Color & Texturing
+            Self::ColorRamp { .. } => "Maps heightfield or mask values to a multi-stop gradient color map with biome presets.",
+            Self::ColorBlend { .. } => "Composites two color maps using blend modes and optional opacity/mask weighting.",
+            Self::SplatStack { .. } => "Combines procedural masks into normalized RGBA splatmaps or texture-ID/weight layers for game engines.",
+            Self::ChannelPacker { .. } => "Packs up to four grayscale masks into the R, G, B, and A channels of a single texture.",
+            Self::SatelliteColor { .. } => "Matches real-world reference photo colors onto terrain elevation, slope, and flow maps.",
+
+            // Workflow
+            Self::PortalOut { .. } => "Sends a named Height, Mask, or Color signal wirelessly to matching PortalIn nodes across sheets.",
+            Self::PortalIn { .. } => "Receives a named signal broadcast by a PortalOut node to keep complex graphs tidy.",
+            Self::Reroute { .. } => "Creates a clean spline waypoint knot along any wire; double-click a wire to insert one.",
+            Self::Group { .. } => "Reusable sub-graph macro — double-click to edit inside or expose parameters in the Inspector.",
+
+            // Output
+            Self::Output => "Final graph sink routing Height, Color, RGBA splat masks, and HoleMask to the 3D viewport and exporter.",
+        }
+    }
+
     pub fn category(&self) -> NodeCategory {
         match self {
             Self::Perlin { .. }
             | Self::Ridged { .. }
             | Self::Voronoi { .. }
             | Self::Noise { .. }
-            | Self::GeoPrimitive { .. }
-            | Self::Mountain { .. }
-            | Self::Crater { .. }
             | Self::Gradient { .. }
             | Self::PolygonShape { .. }
             | Self::TectonicPlates { .. }
             | Self::FileInput { .. } => NodeCategory::Primitive,
-            Self::Combine { .. }
-            | Self::MultiSwitch { .. }
-            | Self::Warp { .. }
+
+            Self::GeoPrimitive { .. }
+            | Self::Mountain { .. }
+            | Self::Crater { .. } => NodeCategory::Landform,
+
+            Self::Warp { .. }
             | Self::EdgeFalloff { .. }
             | Self::Terrace { .. }
             | Self::Stratify { .. }
+            | Self::Fracture { .. }
+            | Self::Fault { .. }
+            | Self::Transpose { .. }
+            | Self::Transform { .. }
+            | Self::ModifierOp {
+                modifier: InlineModifier::MicroDetail { .. },
+                ..
+            } => NodeCategory::Surface,
+
+            Self::Combine { .. }
+            | Self::MultiSwitch { .. }
             | Self::Clamp { .. }
             | Self::Blur { .. }
-            | Self::Transform { .. }
-            | Self::Sculpt { .. }
-            | Self::Stamp { .. }
-            | Self::Spline { .. }
-            | Self::PoiZone { .. }
-            | Self::ModifierOp { .. }
-            | Self::HoleMask { .. } => NodeCategory::Modifier,
+            | Self::ModifierOp { .. } => NodeCategory::Modifier,
+
             Self::HydraulicErosion { .. }
             | Self::DropletErosion { .. }
             | Self::ThermalErosion { .. }
@@ -1230,9 +1435,15 @@ impl TerrainNode {
             | Self::ColorErosion { .. }
             | Self::RiversLakes { .. }
             | Self::Snowfield { .. }
-            | Self::Glacier { .. }
-            | Self::DebrisScatter { .. }
-            | Self::AssetScatter { .. } => NodeCategory::Erosion,
+            | Self::Glacier { .. } => NodeCategory::Erosion,
+
+            Self::Sculpt { .. }
+            | Self::MaskPaint { .. }
+            | Self::Stamp { .. }
+            | Self::Spline { .. }
+            | Self::PoiZone { .. }
+            | Self::HoleMask { .. } => NodeCategory::Sculpt,
+
             Self::SlopeMask { .. }
             | Self::HeightMask { .. }
             | Self::CurvatureMask { .. }
@@ -1242,20 +1453,25 @@ impl TerrainNode {
             | Self::RoughnessMask { .. }
             | Self::MaskCurves { .. }
             | Self::MaskUtility { .. }
-            | Self::MaskPaint { .. }
             | Self::DistanceField { .. }
             | Self::SoilWetness { .. }
-            | Self::PhysMatId { .. }
-            | Self::BiomeComposer { .. } => NodeCategory::Mask,
+            | Self::PhysMatId { .. } => NodeCategory::Mask,
+
+            Self::BiomeComposer { .. }
+            | Self::AssetScatter { .. }
+            | Self::DebrisScatter { .. } => NodeCategory::Biome,
+
             Self::ColorRamp { .. }
             | Self::ColorBlend { .. }
             | Self::SplatStack { .. }
             | Self::ChannelPacker { .. }
             | Self::SatelliteColor { .. } => NodeCategory::Color,
+
             Self::PortalOut { .. }
             | Self::PortalIn { .. }
             | Self::Group { .. }
             | Self::Reroute { .. } => NodeCategory::Workflow,
+
             Self::Output => NodeCategory::Output,
         }
     }
@@ -1292,8 +1508,17 @@ impl TerrainNode {
                 p("WarpField", SocketType::Heightfield, true),
                 p("Mask", SocketType::Mask, true),
             ],
-            Self::Terrace { .. } | Self::Stratify { .. } | Self::ModifierOp { .. } => vec![
+            Self::Terrace { .. }
+            | Self::Stratify { .. }
+            | Self::Fracture { .. }
+            | Self::Fault { .. }
+            | Self::ModifierOp { .. } => vec![
                 p("In", SocketType::Heightfield, false),
+                p("Mask", SocketType::Mask, true),
+            ],
+            Self::Transpose { .. } => vec![
+                p("Target", SocketType::Heightfield, false),
+                p("Detail", SocketType::Heightfield, false),
                 p("Mask", SocketType::Mask, true),
             ],
             Self::EdgeFalloff { .. }
@@ -1451,6 +1676,18 @@ impl TerrainNode {
             Self::Stratify { .. } => vec![
                 p("Height", SocketType::Heightfield, false),
                 p("Strata", SocketType::Mask, false),
+            ],
+            Self::Fracture { .. } => vec![
+                p("Height", SocketType::Heightfield, false),
+                p("Cracks", SocketType::Mask, false),
+            ],
+            Self::Fault { .. } => vec![
+                p("Height", SocketType::Heightfield, false),
+                p("FaultLine", SocketType::Mask, false),
+            ],
+            Self::Transpose { .. } => vec![
+                p("Height", SocketType::Heightfield, false),
+                p("DetailDelta", SocketType::Mask, false),
             ],
             Self::Stamp { .. } => vec![
                 p("Height", SocketType::Heightfield, false),
@@ -1793,6 +2030,59 @@ impl TerrainNode {
                 thickness_variation.to_bits().hash(state);
                 slope_bias.to_bits().hash(state);
                 seed.hash(state);
+            }
+            Self::Fracture {
+                scale,
+                depth,
+                crack_width,
+                sharpness,
+                warp_strength,
+                block_tilt,
+                slope_bias,
+                seed,
+            } => {
+                scale.to_bits().hash(state);
+                depth.to_bits().hash(state);
+                crack_width.to_bits().hash(state);
+                sharpness.to_bits().hash(state);
+                warp_strength.to_bits().hash(state);
+                block_tilt.to_bits().hash(state);
+                slope_bias.to_bits().hash(state);
+                seed.hash(state);
+            }
+            Self::Fault {
+                angle_deg,
+                offset,
+                throw,
+                shear,
+                width,
+                curve_amp,
+                curve_freq,
+                count,
+                seed,
+            } => {
+                angle_deg.to_bits().hash(state);
+                offset.to_bits().hash(state);
+                throw.to_bits().hash(state);
+                shear.to_bits().hash(state);
+                width.to_bits().hash(state);
+                curve_amp.to_bits().hash(state);
+                curve_freq.to_bits().hash(state);
+                count.hash(state);
+                seed.hash(state);
+            }
+            Self::Transpose {
+                detail_radius,
+                strength,
+                slope_adapt,
+                volume_preserve,
+                clamp_detail,
+            } => {
+                detail_radius.to_bits().hash(state);
+                strength.to_bits().hash(state);
+                slope_adapt.to_bits().hash(state);
+                volume_preserve.to_bits().hash(state);
+                clamp_detail.to_bits().hash(state);
             }
             Self::Clamp {
                 min,
@@ -2598,6 +2888,43 @@ impl TerrainNode {
         }
     }
 
+    pub fn default_fracture() -> Self {
+        Self::Fracture {
+            scale: 10.0,
+            depth: 0.075,
+            crack_width: 0.08,
+            sharpness: 0.72,
+            warp_strength: 0.38,
+            block_tilt: 0.25,
+            slope_bias: 0.35,
+            seed: 701,
+        }
+    }
+
+    pub fn default_fault() -> Self {
+        Self::Fault {
+            angle_deg: 28.0,
+            offset: 0.0,
+            throw: 0.16,
+            shear: 0.06,
+            width: 0.045,
+            curve_amp: 0.10,
+            curve_freq: 2.4,
+            count: 2,
+            seed: 809,
+        }
+    }
+
+    pub fn default_transpose() -> Self {
+        Self::Transpose {
+            detail_radius: 5.0,
+            strength: 1.0,
+            slope_adapt: 0.35,
+            volume_preserve: 0.85,
+            clamp_detail: 0.22,
+        }
+    }
+
     pub fn default_clamp() -> Self {
         Self::Clamp {
             min: 0.0,
@@ -3079,92 +3406,116 @@ impl TerrainNode {
 
     pub fn catalog() -> &'static [NodeCatalogEntry] {
         &[
-            NodeCatalogEntry { name: "Mountain", shortcode: "m", category: NodeCategory::Primitive, make: Self::default_mountain },
-            NodeCatalogEntry { name: "GeoPrimitive", shortcode: "geo", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::MountainRange) },
-            NodeCatalogEntry { name: "Volcano", shortcode: "vol", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::Volcano) },
-            NodeCatalogEntry { name: "Canyon", shortcode: "can", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::Canyon) },
-            NodeCatalogEntry { name: "Mesa", shortcode: "mesa", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::Mesa) },
-            NodeCatalogEntry { name: "Island", shortcode: "isl", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::Island) },
-            NodeCatalogEntry { name: "SandDunes", shortcode: "dune", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::SandDunes) },
-            NodeCatalogEntry { name: "FaultEscarpment", shortcode: "fault", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::FaultEscarpment) },
-            NodeCatalogEntry { name: "FoldedRidges", shortcode: "fold", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::FoldedRidges) },
-            NodeCatalogEntry { name: "Badlands", shortcode: "bad", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::Badlands) },
-            NodeCatalogEntry { name: "GlacialValley", shortcode: "gv", category: NodeCategory::Primitive, make: || Self::default_geo_primitive(GeoPrimitiveKind::GlacialValley) },
-            NodeCatalogEntry { name: "Perlin", shortcode: "p", category: NodeCategory::Primitive, make: Self::default_perlin },
-            NodeCatalogEntry { name: "Ridged", shortcode: "r", category: NodeCategory::Primitive, make: Self::default_ridged },
-            NodeCatalogEntry { name: "Voronoi", shortcode: "v", category: NodeCategory::Primitive, make: Self::default_voronoi },
-            NodeCatalogEntry { name: "Noise", shortcode: "n", category: NodeCategory::Primitive, make: Self::default_noise },
-            NodeCatalogEntry { name: "Crater", shortcode: "crater", category: NodeCategory::Primitive, make: Self::default_crater },
-            NodeCatalogEntry { name: "Gradient", shortcode: "g", category: NodeCategory::Primitive, make: Self::default_gradient },
-            NodeCatalogEntry { name: "PolygonShape", shortcode: "poly", category: NodeCategory::Primitive, make: Self::default_polygon_shape },
-            NodeCatalogEntry { name: "TectonicPlates", shortcode: "tec", category: NodeCategory::Primitive, make: Self::default_tectonic_plates },
-            NodeCatalogEntry { name: "FileInput", shortcode: "fi", category: NodeCategory::Primitive, make: Self::default_file_input },
-            NodeCatalogEntry { name: "Combine", shortcode: "c", category: NodeCategory::Modifier, make: Self::default_combine },
-            NodeCatalogEntry { name: "MultiSwitch", shortcode: "ms", category: NodeCategory::Modifier, make: Self::default_multi_switch },
-            NodeCatalogEntry { name: "Warp", shortcode: "w", category: NodeCategory::Modifier, make: Self::default_warp },
-            NodeCatalogEntry { name: "Levels", shortcode: "lvl", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Levels { in_min: 0.0, in_max: 1.0, gamma: 1.0, out_min: 0.0, out_max: 1.0 }) },
-            NodeCatalogEntry { name: "Spline Curve", shortcode: "cur", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::SplineCurve { points: vec![[0.0, 0.0], [0.32, 0.22], [0.68, 0.78], [1.0, 1.0]] }) },
-            NodeCatalogEntry { name: "Equalize", shortcode: "eq", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Equalize { strength: 0.75 }) },
-            NodeCatalogEntry { name: "Contrast", shortcode: "con", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Contrast { contrast: 1.35, pivot: 0.5 }) },
-            NodeCatalogEntry { name: "Bias / Gain", shortcode: "bg", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::BiasGain { bias: 0.5, gain: 0.5 }) },
-            NodeCatalogEntry { name: "Curve Gamma", shortcode: "gam", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Curve { gamma: 1.25, strength: 1.0 }) },
-            NodeCatalogEntry { name: "Auto-Level", shortcode: "al", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::AutoLevel) },
-            NodeCatalogEntry { name: "Invert", shortcode: "inv", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Invert) },
-            NodeCatalogEntry { name: "Scale / Offset", shortcode: "so", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::HeightScale { scale: 1.0, offset: 0.0 }) },
-            NodeCatalogEntry { name: "Fold", shortcode: "fld", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Fold { threshold: 0.65, strength: 1.0 }) },
-            NodeCatalogEntry { name: "Inflate / Pinch", shortcode: "inf", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Inflate { strength: 0.5, radius: 2 }) },
-            NodeCatalogEntry { name: "Abs / Ridge", shortcode: "abs", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Abs { pivot: 0.5, invert: true }) },
-            NodeCatalogEntry { name: "Quantize", shortcode: "qnt", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Quantize { levels: 12, blend: 1.0 }) },
-            NodeCatalogEntry { name: "EdgeFalloff", shortcode: "ef", category: NodeCategory::Modifier, make: Self::default_edge_falloff },
-            NodeCatalogEntry { name: "Terrace", shortcode: "tr", category: NodeCategory::Modifier, make: Self::default_terrace },
-            NodeCatalogEntry { name: "Stratify", shortcode: "str", category: NodeCategory::Modifier, make: Self::default_stratify },
-            NodeCatalogEntry { name: "Clamp", shortcode: "cl", category: NodeCategory::Modifier, make: Self::default_clamp },
-            NodeCatalogEntry { name: "Blur", shortcode: "b", category: NodeCategory::Modifier, make: Self::default_blur },
-            NodeCatalogEntry { name: "Sharpen", shortcode: "sh", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Sharpen { strength: 0.8 }) },
-            NodeCatalogEntry { name: "Micro Detail", shortcode: "md", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::MicroDetail { amplitude: 0.04, frequency: 24.0, seed: 42 }) },
-            NodeCatalogEntry { name: "Drop to Floor", shortcode: "df", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::DropToFloor) },
-            NodeCatalogEntry { name: "Flip", shortcode: "flp", category: NodeCategory::Modifier, make: || Self::default_modifier_op(InlineModifier::Flip { flip_x: true, flip_y: false }) },
-            NodeCatalogEntry { name: "Transform", shortcode: "xf", category: NodeCategory::Modifier, make: Self::default_transform },
-            NodeCatalogEntry { name: "Sculpt", shortcode: "sc", category: NodeCategory::Modifier, make: Self::default_sculpt },
-            NodeCatalogEntry { name: "Stamp", shortcode: "st", category: NodeCategory::Modifier, make: Self::default_stamp },
-            NodeCatalogEntry { name: "Spline", shortcode: "sp", category: NodeCategory::Modifier, make: Self::default_spline },
-            NodeCatalogEntry { name: "PoiZone", shortcode: "poi", category: NodeCategory::Modifier, make: Self::default_poi_zone },
-            NodeCatalogEntry { name: "HoleMask", shortcode: "hole", category: NodeCategory::Modifier, make: Self::default_hole_mask },
-            NodeCatalogEntry { name: "HydraulicErosion", shortcode: "e", category: NodeCategory::Erosion, make: Self::default_hydraulic },
-            NodeCatalogEntry { name: "StreamPowerErosion", shortcode: "spe", category: NodeCategory::Erosion, make: Self::default_stream_power_erosion },
-            NodeCatalogEntry { name: "DropletErosion", shortcode: "de", category: NodeCategory::Erosion, make: Self::default_droplet_erosion },
-            NodeCatalogEntry { name: "ThermalErosion", shortcode: "t", category: NodeCategory::Erosion, make: Self::default_thermal },
-            NodeCatalogEntry { name: "WindErosion", shortcode: "wind", category: NodeCategory::Erosion, make: Self::default_wind_erosion },
-            NodeCatalogEntry { name: "CoastalErosion", shortcode: "coast", category: NodeCategory::Erosion, make: Self::default_coastal_erosion },
-            NodeCatalogEntry { name: "ColorErosion", shortcode: "ce", category: NodeCategory::Erosion, make: Self::default_color_erosion },
-            NodeCatalogEntry { name: "RiversLakes", shortcode: "rl", category: NodeCategory::Erosion, make: Self::default_rivers_lakes },
-            NodeCatalogEntry { name: "Snowfield", shortcode: "sn", category: NodeCategory::Erosion, make: Self::default_snowfield },
-            NodeCatalogEntry { name: "Glacier", shortcode: "gl", category: NodeCategory::Erosion, make: Self::default_glacier },
-            NodeCatalogEntry { name: "DebrisScatter", shortcode: "db", category: NodeCategory::Erosion, make: Self::default_debris_scatter },
-            NodeCatalogEntry { name: "AssetScatter", shortcode: "scx", category: NodeCategory::Erosion, make: Self::default_asset_scatter },
-            NodeCatalogEntry { name: "SlopeMask", shortcode: "s", category: NodeCategory::Mask, make: Self::default_slope_mask },
-            NodeCatalogEntry { name: "HeightMask", shortcode: "h", category: NodeCategory::Mask, make: Self::default_height_mask },
-            NodeCatalogEntry { name: "CurvatureMask", shortcode: "cv", category: NodeCategory::Mask, make: Self::default_curvature_mask },
-            NodeCatalogEntry { name: "AmbientOcclusion", shortcode: "ao", category: NodeCategory::Mask, make: Self::default_ao },
-            NodeCatalogEntry { name: "AspectMask", shortcode: "am", category: NodeCategory::Mask, make: Self::default_aspect_mask },
-            NodeCatalogEntry { name: "CavityMask", shortcode: "cm", category: NodeCategory::Mask, make: Self::default_cavity_mask },
-            NodeCatalogEntry { name: "RoughnessMask", shortcode: "rm", category: NodeCategory::Mask, make: Self::default_roughness_mask },
-            NodeCatalogEntry { name: "MaskCurves", shortcode: "mc", category: NodeCategory::Mask, make: Self::default_mask_curves },
-            NodeCatalogEntry { name: "MaskUtility", shortcode: "mu", category: NodeCategory::Mask, make: Self::default_mask_utility },
-            NodeCatalogEntry { name: "MaskPaint", shortcode: "mp", category: NodeCategory::Mask, make: Self::default_mask_paint },
-            NodeCatalogEntry { name: "DistanceField", shortcode: "sdf", category: NodeCategory::Mask, make: Self::default_distance_field },
-            NodeCatalogEntry { name: "SoilWetness", shortcode: "sw", category: NodeCategory::Mask, make: Self::default_soil_wetness },
-            NodeCatalogEntry { name: "PhysMatId", shortcode: "pm", category: NodeCategory::Mask, make: Self::default_physmat_id },
-            NodeCatalogEntry { name: "BiomeComposer", shortcode: "bio", category: NodeCategory::Mask, make: Self::default_biome_composer },
-            NodeCatalogEntry { name: "ColorRamp", shortcode: "cr", category: NodeCategory::Color, make: Self::default_color_ramp },
-            NodeCatalogEntry { name: "ColorBlend", shortcode: "cb", category: NodeCategory::Color, make: Self::default_color_blend },
-            NodeCatalogEntry { name: "SplatStack", shortcode: "ss", category: NodeCategory::Color, make: Self::default_splat_stack },
-            NodeCatalogEntry { name: "ChannelPacker", shortcode: "cp", category: NodeCategory::Color, make: Self::default_channel_packer },
-            NodeCatalogEntry { name: "SatelliteColor", shortcode: "sat", category: NodeCategory::Color, make: Self::default_satellite_color },
-            NodeCatalogEntry { name: "PortalOut", shortcode: "po", category: NodeCategory::Workflow, make: Self::default_portal_out },
-            NodeCatalogEntry { name: "PortalIn", shortcode: "pi", category: NodeCategory::Workflow, make: Self::default_portal_in },
-            NodeCatalogEntry { name: "Reroute", shortcode: "rr", category: NodeCategory::Workflow, make: Self::default_reroute },
-            NodeCatalogEntry { name: "Output", shortcode: "o", category: NodeCategory::Output, make: || Self::Output },
+            // --- Primitives (base noises, shapes & external inputs) ---
+            NodeCatalogEntry { name: "Perlin", shortcode: "p", category: NodeCategory::Primitive, description: "Smooth fractal Perlin noise for rolling hills, base terrain, and organic masks.", make: Self::default_perlin },
+            NodeCatalogEntry { name: "Ridged", shortcode: "r", category: NodeCategory::Primitive, description: "Sharp ridged multifractal noise ideal for alpine peaks, spines, and crests.", make: Self::default_ridged },
+            NodeCatalogEntry { name: "Voronoi", shortcode: "v", category: NodeCategory::Primitive, description: "Cellular Worley/Voronoi patterns (F1, F2, edges) for rock plates, cracks, and crags.", make: Self::default_voronoi },
+            NodeCatalogEntry { name: "Noise", shortcode: "n", category: NodeCategory::Primitive, description: "Multi-basis world-meter noise (Perlin, Simplex, Value, Worley, Gabor, Curl) with fractal modes.", make: Self::default_noise },
+            NodeCatalogEntry { name: "Gradient", shortcode: "g", category: NodeCategory::Primitive, description: "Linear, radial, angular, or conical ramps for masking and directional shaping.", make: Self::default_gradient },
+            NodeCatalogEntry { name: "PolygonShape", shortcode: "poly", category: NodeCategory::Primitive, description: "Crisp or feathered regular polygon/star shape for plateaus, pads, and masks.", make: Self::default_polygon_shape },
+            NodeCatalogEntry { name: "TectonicPlates", shortcode: "tec", category: NodeCategory::Primitive, description: "Continental Voronoi plate boundaries with uplift ridges and subduction trenches.", make: Self::default_tectonic_plates },
+            NodeCatalogEntry { name: "FileInput", shortcode: "fi", category: NodeCategory::Primitive, description: "Imports an external heightmap or image (16-bit PNG, .r16 RAW, 8-bit image).", make: Self::default_file_input },
+
+            // --- Landforms (parametric geological shapes) ---
+            NodeCatalogEntry { name: "Mountain", shortcode: "m", category: NodeCategory::Landform, description: "Classic isolated mountain massif with ridge sharpness and falloff controls.", make: Self::default_mountain },
+            NodeCatalogEntry { name: "GeoPrimitive", shortcode: "geo", category: NodeCategory::Landform, description: "Art-directable geological landform primitive with selectable landform type.", make: || Self::default_geo_primitive(GeoPrimitiveKind::MountainRange) },
+            NodeCatalogEntry { name: "Volcano", shortcode: "vol", category: NodeCategory::Landform, description: "Volcanic cone with caldera rim, crater basin, and radial erosion gullies.", make: || Self::default_geo_primitive(GeoPrimitiveKind::Volcano) },
+            NodeCatalogEntry { name: "Canyon", shortcode: "can", category: NodeCategory::Landform, description: "Meandering gorge with steep stepped canyon walls and a flat floor.", make: || Self::default_geo_primitive(GeoPrimitiveKind::Canyon) },
+            NodeCatalogEntry { name: "Mesa", shortcode: "mesa", category: NodeCategory::Landform, description: "Flat-topped desert plateau with sharp caprock cliffs and sloped talus skirt.", make: || Self::default_geo_primitive(GeoPrimitiveKind::Mesa) },
+            NodeCatalogEntry { name: "Island", shortcode: "isl", category: NodeCategory::Landform, description: "Natural island mass with irregular coastline and gentle coastal shelf falloff.", make: || Self::default_geo_primitive(GeoPrimitiveKind::Island) },
+            NodeCatalogEntry { name: "SandDunes", shortcode: "dune", category: NodeCategory::Landform, description: "Wind-shaped dune ridges with asymmetric windward and slip faces.", make: || Self::default_geo_primitive(GeoPrimitiveKind::SandDunes) },
+            NodeCatalogEntry { name: "FaultEscarpment", shortcode: "fault", category: NodeCategory::Landform, description: "Tilted tectonic fault scarp with a steep cliff drop along the strike line.", make: || Self::default_geo_primitive(GeoPrimitiveKind::FaultEscarpment) },
+            NodeCatalogEntry { name: "FoldedRidges", shortcode: "fold", category: NodeCategory::Landform, description: "Repeating folded geological ridges and parallel syncline valleys.", make: || Self::default_geo_primitive(GeoPrimitiveKind::FoldedRidges) },
+            NodeCatalogEntry { name: "Badlands", shortcode: "bad", category: NodeCategory::Landform, description: "Sharply eroded arid ridges, tight gullies, and layered badlands crests.", make: || Self::default_geo_primitive(GeoPrimitiveKind::Badlands) },
+            NodeCatalogEntry { name: "GlacialValley", shortcode: "gv", category: NodeCategory::Landform, description: "Wide U-shaped glacial trough with steep flanking cirque walls.", make: || Self::default_geo_primitive(GeoPrimitiveKind::GlacialValley) },
+            NodeCatalogEntry { name: "Crater", shortcode: "crater", category: NodeCategory::Landform, description: "Impact crater bowl with raised ejecta rim and organic breakup noise.", make: Self::default_crater },
+
+            // --- Geology & Surface (structural geology, warping & spatial transforms) ---
+            NodeCatalogEntry { name: "Warp", shortcode: "w", category: NodeCategory::Surface, description: "Multi-pass directional or curl domain warping for organic ridges and flow.", make: Self::default_warp },
+            NodeCatalogEntry { name: "Stratify", shortcode: "str", category: NodeCategory::Surface, description: "Tilted, folded sedimentary rock strata shelves with per-layer hardness and Strata mask.", make: Self::default_stratify },
+            NodeCatalogEntry { name: "Terrace", shortcode: "tr", category: NodeCategory::Surface, description: "Shapes heightfields into stepped elevation ledges or geological terraces.", make: Self::default_terrace },
+            NodeCatalogEntry { name: "Fracture", shortcode: "frac", category: NodeCategory::Surface, description: "Carves warped Voronoi rock fissures and block offsets, outputting a Cracks mask.", make: Self::default_fracture },
+            NodeCatalogEntry { name: "Fault", shortcode: "flt", category: NodeCategory::Surface, description: "Curved tectonic fault lines with vertical uplift throw, lateral shear, and FaultLine mask.", make: Self::default_fault },
+            NodeCatalogEntry { name: "Transpose", shortcode: "trp", category: NodeCategory::Surface, description: "Transfers high-frequency detail from a source terrain onto a target while keeping macro shape.", make: Self::default_transpose },
+            NodeCatalogEntry { name: "Micro Detail", shortcode: "md", category: NodeCategory::Surface, description: "Adds bounded high-frequency rock/soil surface detail without drifting macro height.", make: || Self::default_modifier_op(InlineModifier::MicroDetail { amplitude: 0.04, frequency: 24.0, seed: 42 }) },
+            NodeCatalogEntry { name: "EdgeFalloff", shortcode: "ef", category: NodeCategory::Surface, description: "Smoothly fades terrain elevation down toward zero at the world borders.", make: Self::default_edge_falloff },
+            NodeCatalogEntry { name: "Transform", shortcode: "xf", category: NodeCategory::Surface, description: "Scales, rotates, pans, flips, crops, tiles, or resamples a heightfield or mask.", make: Self::default_transform },
+
+            // --- Adjust & Combine (combiners, tonal curves & filters) ---
+            NodeCatalogEntry { name: "Combine", shortcode: "c", category: NodeCategory::Modifier, description: "Blends two fields via Add, Subtract, Multiply, Min/Max, SmoothMin/Max, or HeightBlend.", make: Self::default_combine },
+            NodeCatalogEntry { name: "MultiSwitch", shortcode: "ms", category: NodeCategory::Modifier, description: "Selects or smoothly blends across up to four inputs using an index or selector mask.", make: Self::default_multi_switch },
+            NodeCatalogEntry { name: "Levels", shortcode: "lvl", category: NodeCategory::Modifier, description: "Remaps black point, white point, midtone gamma, and output range interactively.", make: || Self::default_modifier_op(InlineModifier::Levels { in_min: 0.0, in_max: 1.0, gamma: 1.0, out_min: 0.0, out_max: 1.0 }) },
+            NodeCatalogEntry { name: "Spline Curve", shortcode: "cur", category: NodeCategory::Modifier, description: "Remaps elevations through a custom multi-point spline transfer curve.", make: || Self::default_modifier_op(InlineModifier::SplineCurve { points: vec![[0.0, 0.0], [0.32, 0.22], [0.68, 0.78], [1.0, 1.0]] }) },
+            NodeCatalogEntry { name: "Equalize", shortcode: "eq", category: NodeCategory::Modifier, description: "Histogram-equalizes heights to spread relief evenly across the full elevation range.", make: || Self::default_modifier_op(InlineModifier::Equalize { strength: 0.75 }) },
+            NodeCatalogEntry { name: "Contrast", shortcode: "con", category: NodeCategory::Modifier, description: "Expands or compresses height contrast around a configurable pivot elevation.", make: || Self::default_modifier_op(InlineModifier::Contrast { contrast: 1.35, pivot: 0.5 }) },
+            NodeCatalogEntry { name: "Bias / Gain", shortcode: "bg", category: NodeCategory::Modifier, description: "Reshapes midtone distribution and S-curve steepness using Schlick bias and gain.", make: || Self::default_modifier_op(InlineModifier::BiasGain { bias: 0.5, gain: 0.5 }) },
+            NodeCatalogEntry { name: "Curve Gamma", shortcode: "gam", category: NodeCategory::Modifier, description: "Applies a smooth power gamma curve to lift or lower midtone elevations.", make: || Self::default_modifier_op(InlineModifier::Curve { gamma: 1.25, strength: 1.0 }) },
+            NodeCatalogEntry { name: "Auto-Level", shortcode: "al", category: NodeCategory::Modifier, description: "Stretches the input's actual min/max range to span the full 0..1 range.", make: || Self::default_modifier_op(InlineModifier::AutoLevel) },
+            NodeCatalogEntry { name: "Invert", shortcode: "inv", category: NodeCategory::Modifier, description: "Flips heightfield or mask values upside down (1 - value).", make: || Self::default_modifier_op(InlineModifier::Invert) },
+            NodeCatalogEntry { name: "Scale / Offset", shortcode: "so", category: NodeCategory::Modifier, description: "Multiplies height amplitude and shifts elevation vertically by an offset.", make: || Self::default_modifier_op(InlineModifier::HeightScale { scale: 1.0, offset: 0.0 }) },
+            NodeCatalogEntry { name: "Fold", shortcode: "fld", category: NodeCategory::Modifier, description: "Reflects peaks above a threshold back downward to sculpt folded ridges.", make: || Self::default_modifier_op(InlineModifier::Fold { threshold: 0.65, strength: 1.0 }) },
+            NodeCatalogEntry { name: "Inflate / Pinch", shortcode: "inf", category: NodeCategory::Modifier, description: "Expands high areas (inflate) or tightens crests (pinch) via morphological filtering.", make: || Self::default_modifier_op(InlineModifier::Inflate { strength: 0.5, radius: 2 }) },
+            NodeCatalogEntry { name: "Abs / Ridge", shortcode: "abs", category: NodeCategory::Modifier, description: "Folds elevations around a pivot height to carve sharp ridge creases or valleys.", make: || Self::default_modifier_op(InlineModifier::Abs { pivot: 0.5, invert: true }) },
+            NodeCatalogEntry { name: "Quantize", shortcode: "qnt", category: NodeCategory::Modifier, description: "Posterizes continuous heights into a fixed number of discrete elevation bands.", make: || Self::default_modifier_op(InlineModifier::Quantize { levels: 12, blend: 1.0 }) },
+            NodeCatalogEntry { name: "Clamp", shortcode: "cl", category: NodeCategory::Modifier, description: "Clamps, normalizes, inverts, or adjusts bias/gain range of a heightfield or mask.", make: Self::default_clamp },
+            NodeCatalogEntry { name: "Blur", shortcode: "b", category: NodeCategory::Modifier, description: "Fast separable Gaussian smoothing to soften sharp edges, ridges, or masks.", make: Self::default_blur },
+            NodeCatalogEntry { name: "Sharpen", shortcode: "sh", category: NodeCategory::Modifier, description: "Boosts crisp ridge crests and fine local elevation contrast.", make: || Self::default_modifier_op(InlineModifier::Sharpen { strength: 0.8 }) },
+            NodeCatalogEntry { name: "Drop to Floor", shortcode: "df", category: NodeCategory::Modifier, description: "Shifts the lowest point of the terrain down to zero elevation.", make: || Self::default_modifier_op(InlineModifier::DropToFloor) },
+            NodeCatalogEntry { name: "Flip", shortcode: "flp", category: NodeCategory::Modifier, description: "Mirrors the heightfield or mask horizontally and/or vertically.", make: || Self::default_modifier_op(InlineModifier::Flip { flip_x: true, flip_y: false }) },
+
+            // --- Simulation (erosion, hydrology & weather) ---
+            NodeCatalogEntry { name: "HydraulicErosion", shortcode: "e", category: NodeCategory::Erosion, description: "Shallow-water dual-load erosion carving gullies, fans, flow, wear, and deposition masks.", make: Self::default_hydraulic },
+            NodeCatalogEntry { name: "StreamPowerErosion", shortcode: "spe", category: NodeCategory::Erosion, description: "Fast tectonic drainage carving using the stream-power law and strata hardness.", make: Self::default_stream_power_erosion },
+            NodeCatalogEntry { name: "DropletErosion", shortcode: "de", category: NodeCategory::Erosion, description: "Deterministic raindrop particle erosion carving channels, wear, and sediment masks.", make: Self::default_droplet_erosion },
+            NodeCatalogEntry { name: "ThermalErosion", shortcode: "t", category: NodeCategory::Erosion, description: "Relaxes overly steep cliffs to the angle of repose, building talus scree and bedrock masks.", make: Self::default_thermal },
+            NodeCatalogEntry { name: "WindErosion", shortcode: "wind", category: NodeCategory::Erosion, description: "Directional aeolian wind scouring and drifted sand ripple accumulation.", make: Self::default_wind_erosion },
+            NodeCatalogEntry { name: "CoastalErosion", shortcode: "coast", category: NodeCategory::Erosion, description: "Wave-cut beaches, retreating sea cliffs, and shallow underwater shoal profiles.", make: Self::default_coastal_erosion },
+            NodeCatalogEntry { name: "ColorErosion", shortcode: "ce", category: NodeCategory::Erosion, description: "Advects color/albedo maps downhill along erosion flow paths for natural staining.", make: Self::default_color_erosion },
+            NodeCatalogEntry { name: "RiversLakes", shortcode: "rl", category: NodeCategory::Erosion, description: "Fills pits, routes drainage (D8/D-Inf), carves rivers/lakes, and outputs WaterSurface & FlowMap.", make: Self::default_rivers_lakes },
+            NodeCatalogEntry { name: "Snowfield", shortcode: "sn", category: NodeCategory::Erosion, description: "Accumulates altitude/slope snow with wind drift transport and a snow depth mask.", make: Self::default_snowfield },
+            NodeCatalogEntry { name: "Glacier", shortcode: "gl", category: NodeCategory::Erosion, description: "Simulates glacial ice flow widening U-shaped valleys and depositing moraines.", make: Self::default_glacier },
+
+            // --- Sculpt & Level (interactive 3D tools & gameplay shaping) ---
+            NodeCatalogEntry { name: "Sculpt", shortcode: "sc", category: NodeCategory::Sculpt, description: "Interactive 3D brush layer for raising, lowering, smoothing, flattening, ramps, and symmetry.", make: Self::default_sculpt },
+            NodeCatalogEntry { name: "MaskPaint", shortcode: "mp", category: NodeCategory::Sculpt, description: "Interactive 3D brush layer for painting grayscale masks directly on the terrain.", make: Self::default_mask_paint },
+            NodeCatalogEntry { name: "Stamp", shortcode: "st", category: NodeCategory::Sculpt, description: "Interactive 3D placement gizmo for built-in or custom heightmap stamps.", make: Self::default_stamp },
+            NodeCatalogEntry { name: "Spline", shortcode: "sp", category: NodeCategory::Sculpt, description: "Interactive 3D Bezier/Catmull-Rom road or river spline with grading and flow maps.", make: Self::default_spline },
+            NodeCatalogEntry { name: "PoiZone", shortcode: "poi", category: NodeCategory::Sculpt, description: "Radial or polygon grading pad for towns, arenas, and level landmarks.", make: Self::default_poi_zone },
+            NodeCatalogEntry { name: "HoleMask", shortcode: "hole", category: NodeCategory::Sculpt, description: "Punches landscape visibility holes for caves, tunnels, and underground entrances.", make: Self::default_hole_mask },
+
+            // --- Selectors & Masks (topographic, proximity & utility masks) ---
+            NodeCatalogEntry { name: "SlopeMask", shortcode: "s", category: NodeCategory::Mask, description: "Selects terrain areas between a minimum and maximum slope angle in degrees.", make: Self::default_slope_mask },
+            NodeCatalogEntry { name: "HeightMask", shortcode: "h", category: NodeCategory::Mask, description: "Selects terrain areas within a target elevation range with smooth feathering.", make: Self::default_height_mask },
+            NodeCatalogEntry { name: "CurvatureMask", shortcode: "cv", category: NodeCategory::Mask, description: "Isolates convex ridges, concave valleys, or mean surface curvature.", make: Self::default_curvature_mask },
+            NodeCatalogEntry { name: "AmbientOcclusion", shortcode: "ao", category: NodeCategory::Mask, description: "Horizon-based heightfield ambient occlusion highlighting sheltered crevices and valleys.", make: Self::default_ao },
+            NodeCatalogEntry { name: "AspectMask", shortcode: "am", category: NodeCategory::Mask, description: "Selects slopes facing a specific compass direction (e.g., north-facing snow or moss).", make: Self::default_aspect_mask },
+            NodeCatalogEntry { name: "CavityMask", shortcode: "cm", category: NodeCategory::Mask, description: "Highlights fine local dips, cracks, and recessed rock pockets.", make: Self::default_cavity_mask },
+            NodeCatalogEntry { name: "RoughnessMask", shortcode: "rm", category: NodeCategory::Mask, description: "Measures local elevation variance to separate jagged rock from smooth plains.", make: Self::default_roughness_mask },
+            NodeCatalogEntry { name: "DistanceField", shortcode: "sdf", category: NodeCategory::Mask, description: "Exact Euclidean distance transform (SDF) outward from any mask, river, or coastline.", make: Self::default_distance_field },
+            NodeCatalogEntry { name: "SoilWetness", shortcode: "sw", category: NodeCategory::Mask, description: "Derives soil regolith depth and wetness masks from slope, flow, and water level.", make: Self::default_soil_wetness },
+            NodeCatalogEntry { name: "MaskCurves", shortcode: "mc", category: NodeCategory::Mask, description: "Shapes any mask with an interactive multi-point spline curve editor.", make: Self::default_mask_curves },
+            NodeCatalogEntry { name: "MaskUtility", shortcode: "mu", category: NodeCategory::Mask, description: "Mask utilities: Levels, AutoLevel, HistogramScan, Dilate, Erode, Sharpen, Breakup, Quantize.", make: Self::default_mask_utility },
+            NodeCatalogEntry { name: "PhysMatId", shortcode: "pm", category: NodeCategory::Mask, description: "Generates discrete surface IDs (Grass, Rock, Sand, Mud, Snow, Water) for audio/VFX.", make: Self::default_physmat_id },
+
+            // --- Biomes & Scatter ---
+            NodeCatalogEntry { name: "BiomeComposer", shortcode: "bio", category: NodeCategory::Biome, description: "Blends elevation, slope, temperature, and moisture into normalized biome weights & ID map.", make: Self::default_biome_composer },
+            NodeCatalogEntry { name: "AssetScatter", shortcode: "scx", category: NodeCategory::Biome, description: "Scatters trees/props via Poisson-Disk, jittered, or clustered sampling with rule filters.", make: Self::default_asset_scatter },
+            NodeCatalogEntry { name: "DebrisScatter", shortcode: "db", category: NodeCategory::Biome, description: "Scatters rocks and boulders on steep slopes while embedding subtle terrain bumps.", make: Self::default_debris_scatter },
+
+            // --- Color & Texturing ---
+            NodeCatalogEntry { name: "ColorRamp", shortcode: "cr", category: NodeCategory::Color, description: "Maps heights or masks to a multi-stop color gradient with biome presets.", make: Self::default_color_ramp },
+            NodeCatalogEntry { name: "ColorBlend", shortcode: "cb", category: NodeCategory::Color, description: "Composites two color maps using blend modes and optional opacity/mask input.", make: Self::default_color_blend },
+            NodeCatalogEntry { name: "SplatStack", shortcode: "ss", category: NodeCategory::Color, description: "Packs procedural masks into normalized RGBA splatmaps or texture-ID/weight layers.", make: Self::default_splat_stack },
+            NodeCatalogEntry { name: "ChannelPacker", shortcode: "cp", category: NodeCategory::Color, description: "Packs up to four grayscale masks into custom R, G, B, and A texture channels.", make: Self::default_channel_packer },
+            NodeCatalogEntry { name: "SatelliteColor", shortcode: "sat", category: NodeCategory::Color, description: "Extracts real-world palette colors from a reference image onto terrain maps.", make: Self::default_satellite_color },
+
+            // --- Workflow ---
+            NodeCatalogEntry { name: "PortalOut", shortcode: "po", category: NodeCategory::Workflow, description: "Broadcasts a named signal wirelessly to PortalIn nodes across sheets.", make: Self::default_portal_out },
+            NodeCatalogEntry { name: "PortalIn", shortcode: "pi", category: NodeCategory::Workflow, description: "Receives a named signal from a matching PortalOut node to reduce wire clutter.", make: Self::default_portal_in },
+            NodeCatalogEntry { name: "Reroute", shortcode: "rr", category: NodeCategory::Workflow, description: "Spline waypoint knot for routing wires cleanly; double-click any wire to insert one.", make: Self::default_reroute },
+
+            // --- Output ---
+            NodeCatalogEntry { name: "Output", shortcode: "o", category: NodeCategory::Output, description: "Final graph output feeding Height, Color, RGBA splat masks, and HoleMask to viewport & export.", make: || Self::Output },
         ]
     }
 }

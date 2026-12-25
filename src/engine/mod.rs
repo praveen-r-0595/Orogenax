@@ -215,6 +215,10 @@ pub struct GpuEngine {
     cs_edge_falloff: wgpu::ComputePipeline,
     cs_terrace: wgpu::ComputePipeline,
     cs_stratify: wgpu::ComputePipeline,
+    cs_fracture: wgpu::ComputePipeline,
+    cs_fault: wgpu::ComputePipeline,
+    cs_transpose_extract: wgpu::ComputePipeline,
+    cs_transpose_apply: wgpu::ComputePipeline,
     cs_clamp: wgpu::ComputePipeline,
     cs_blur_h: wgpu::ComputePipeline,
     cs_blur_v: wgpu::ComputePipeline,
@@ -278,6 +282,51 @@ pub struct GpuEngine {
     node_cook_ms: HashMap<(usize, NodeId), f32>,
     scatter_clouds: HashMap<(u64, NodeId), Vec<ScatterPoint>>,
     scatter_instances: HashMap<(u64, NodeId), Vec<ScatterInstance>>,
+}
+
+fn collect_live_scatter_keys(doc: &GraphDoc) -> HashSet<(u64, NodeId)> {
+    let mut out = HashSet::new();
+    for sheet_idx in 0..doc.sheet_count() {
+        if let Some(snarl) = doc.snarl_at(sheet_idx) {
+            collect_snarl_scatter_keys(doc, Some(sheet_idx), snarl, sheet_idx as u64, 0, &mut out);
+        }
+    }
+    out
+}
+
+fn collect_snarl_scatter_keys(
+    doc: &GraphDoc,
+    sheet_idx: Option<usize>,
+    snarl: &egui_snarl::Snarl<TerrainNode>,
+    scope: u64,
+    depth: u32,
+    out: &mut HashSet<(u64, NodeId)>,
+) {
+    if depth >= 8 {
+        return;
+    }
+    for (nid, node) in snarl.node_ids() {
+        if let Some(s) = sheet_idx {
+            if doc.node_flags(s, nid).bypassed {
+                continue;
+            }
+        }
+        match node {
+            TerrainNode::AssetScatter { .. } | TerrainNode::DebrisScatter { .. } => {
+                out.insert((scope, nid));
+            }
+            TerrainNode::Group { def_json, .. } => {
+                if let Ok(def) = serde_json::from_str::<MacroDef>(def_json) {
+                    let mut sub_hasher = DefaultHasher::new();
+                    scope.hash(&mut sub_hasher);
+                    nid.hash(&mut sub_hasher);
+                    let sub_scope = sub_hasher.finish();
+                    collect_snarl_scatter_keys(doc, None, &def.snarl, sub_scope, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn bgl_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -503,6 +552,10 @@ impl GpuEngine {
             cs_edge_falloff: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_edge_falloff"),
             cs_terrace: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_terrace"),
             cs_stratify: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_stratify"),
+            cs_fracture: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_fracture"),
+            cs_fault: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_fault"),
+            cs_transpose_extract: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_transpose_extract"),
+            cs_transpose_apply: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_transpose_apply"),
             cs_clamp: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_clamp"),
             cs_blur_h: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_blur_h"),
             cs_blur_v: make_pipeline(&device, &mod_filt, &bgl_filter, "cs_blur_v"),
@@ -1289,6 +1342,47 @@ impl GpuEngine {
             .cloned()
     }
 
+    /// Resolves `(water_surface_height, flow_velocity_rgba)` from an active/inspected or upstream
+    /// `RiversLakes` or river `Spline` node for live animated water rendering in the 3D viewport.
+    pub fn resolve_river_water_fields(&self, doc: &GraphDoc) -> (Option<GpuField>, Option<GpuField>) {
+        let check_node = |sheet: usize, nid: NodeId| -> Option<(GpuField, Option<GpuField>)> {
+            let node = doc.snarl_at(sheet)?.get_node(nid)?;
+            match node {
+                TerrainNode::RiversLakes { .. } => {
+                    let wh = self.get_cached_output_in_sheet(sheet, nid, 3)?.clone();
+                    let fl = self.get_cached_output_in_sheet(sheet, nid, 5).cloned();
+                    Some((wh, fl))
+                }
+                TerrainNode::Spline {
+                    kind: crate::graph::node::SplineKind::River,
+                    ..
+                } => {
+                    let wh = self.get_cached_output_in_sheet(sheet, nid, 4)?.clone();
+                    let fl = self.get_cached_output_in_sheet(sheet, nid, 5).cloned();
+                    Some((wh, fl))
+                }
+                _ => None,
+            }
+        };
+
+        if let Some((nid, _)) = doc.inspected {
+            if let Some((wh, fl)) = check_node(doc.inspected_sheet, nid) {
+                return (Some(wh), fl);
+            }
+        }
+        if let Some(nid) = doc.selected {
+            if let Some((wh, fl)) = check_node(doc.active_sheet, nid) {
+                return (Some(wh), fl);
+            }
+        }
+        for (sheet, nid) in doc.global_topo_order().into_iter().rev() {
+            if let Some((wh, fl)) = check_node(sheet, nid) {
+                return (Some(wh), fl);
+            }
+        }
+        (None, None)
+    }
+
     pub fn resolve_inspected_fields(
         &self,
         doc: &GraphDoc,
@@ -1646,6 +1740,13 @@ impl GpuEngine {
                 cancelled: false,
             });
         }
+
+        let live_scatter = collect_live_scatter_keys(doc);
+        self.scatter_instances.retain(|k, _| live_scatter.contains(k));
+        self.scatter_clouds.retain(|k, _| live_scatter.contains(k));
+        self.node_cook_ms.retain(|&(s, nid), _| {
+            doc.snarl_at(s).is_some_and(|sn| sn.get_node(nid).is_some())
+        });
 
         self.enforce_cache_budget(&active_keys);
 
@@ -2355,6 +2456,16 @@ impl GpuEngine {
                         CombineMode::SmoothMax => 11,
                         CombineMode::Difference => 12,
                         CombineMode::HeightBlend => 13,
+                        CombineMode::SignedAdd => 14,
+                        CombineMode::SoftLight => 15,
+                        CombineMode::HardLight => 16,
+                        CombineMode::Exclusion => 17,
+                        CombineMode::Dodge => 18,
+                        CombineMode::Burn => 19,
+                        CombineMode::LinearLight => 20,
+                        CombineMode::PinLight => 21,
+                        CombineMode::Hypotenuse => 22,
+                        CombineMode::Power => 23,
                     };
                     uniform.u[3] = if has_mask { 1 } else { 0 };
                     uniform.p0 = [*ratio, *smoothness, 0.0, 0.0];
@@ -2481,6 +2592,104 @@ impl GpuEngine {
                     self.run_filter(&mut encoder, &self.cs_stratify, &mask_uniform, a, &dummy_s, mask, &out_m, resolution);
                     outputs.push((0, out_h));
                     outputs.push((1, out_m));
+                }
+                TerrainNode::Fracture {
+                    scale,
+                    depth,
+                    crack_width,
+                    sharpness,
+                    warp_strength,
+                    block_tilt,
+                    slope_bias,
+                    seed,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[1].is_some();
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let mask_bit = if has_mask { 1u32 } else { 0u32 };
+                    uniform.u[2] = derive_node_seed_u32(world_seed, 0, 0, *seed);
+                    uniform.u[3] = mask_bit;
+                    uniform.p0 = [*scale, *depth, *crack_width, *sharpness];
+                    uniform.p1 = [*warp_strength, *block_tilt, *slope_bias, 0.0];
+                    let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "fracture-height");
+                    self.run_filter(&mut encoder, &self.cs_fracture, &uniform, a, &dummy_s, mask, &out_h, resolution);
+                    let mut mask_uniform = uniform;
+                    mask_uniform.u[3] = mask_bit | 2u32;
+                    let out_m = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "fracture-cracks");
+                    self.run_filter(&mut encoder, &self.cs_fracture, &mask_uniform, a, &dummy_s, mask, &out_m, resolution);
+                    outputs.push((0, out_h));
+                    outputs.push((1, out_m));
+                }
+                TerrainNode::Fault {
+                    angle_deg,
+                    offset,
+                    throw,
+                    shear,
+                    width,
+                    curve_amp,
+                    curve_freq,
+                    count,
+                    seed,
+                } => {
+                    let a = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let has_mask = input_fields[1].is_some();
+                    let mask = input_fields[1].as_ref().unwrap_or(&dummy_s);
+                    let mask_bit = if has_mask { 1u32 } else { 0u32 };
+                    uniform.u[1] = (*count).clamp(1, 6);
+                    uniform.u[2] = derive_node_seed_u32(world_seed, 0, 0, *seed);
+                    uniform.u[3] = mask_bit;
+                    uniform.p0 = [*angle_deg, *offset, *throw, *shear];
+                    uniform.p1 = [*width, *curve_amp, *curve_freq, 0.0];
+                    let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "fault-height");
+                    self.run_filter(&mut encoder, &self.cs_fault, &uniform, a, &dummy_s, mask, &out_h, resolution);
+                    let mut mask_uniform = uniform;
+                    mask_uniform.u[3] = mask_bit | 2u32;
+                    let out_m = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "fault-line");
+                    self.run_filter(&mut encoder, &self.cs_fault, &mask_uniform, a, &dummy_s, mask, &out_m, resolution);
+                    outputs.push((0, out_h));
+                    outputs.push((1, out_m));
+                }
+                TerrainNode::Transpose {
+                    detail_radius,
+                    strength,
+                    slope_adapt,
+                    volume_preserve,
+                    clamp_detail,
+                } => {
+                    let target = input_fields[0].as_ref().unwrap_or(&dummy_s);
+                    let detail = input_fields[1].as_ref().unwrap_or(target);
+                    let has_mask = input_fields[2].is_some();
+                    let mask = input_fields[2].as_ref().unwrap_or(&dummy_s);
+                    let mask_bit = if has_mask { 1u32 } else { 0u32 };
+
+                    // 2-pass separable Gaussian blur to isolate low-frequency macro volume of Detail
+                    let mut blur_u = uniform;
+                    blur_u.p0 = [detail_radius.clamp(1.0, 12.0), 0.0, 0.0, 0.0];
+                    let tmp_b = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::ScalarF32, "trp-blur-mid");
+                    let low_b = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::ScalarF32, "trp-detail-low");
+                    self.run_filter(&mut encoder, &self.cs_blur_h, &blur_u, detail, &dummy_s, &dummy_s, &tmp_b, resolution);
+                    self.run_filter(&mut encoder, &self.cs_blur_v, &blur_u, &tmp_b, &dummy_s, &dummy_s, &low_b, resolution);
+                    self.run_filter(&mut encoder, &self.cs_blur_h, &blur_u, &low_b, &dummy_s, &dummy_s, &tmp_b, resolution);
+                    self.run_filter(&mut encoder, &self.cs_blur_v, &blur_u, &tmp_b, &dummy_s, &dummy_s, &low_b, resolution);
+
+                    let mut ext_u = uniform;
+                    ext_u.p0 = [clamp_detail.max(0.01), 0.0, 0.0, 0.0];
+                    let detail_hi = GpuField::create_storage(&self.device, resolution, resolution, FieldFormat::ScalarF32, "trp-detail-hi");
+                    self.run_filter(&mut encoder, &self.cs_transpose_extract, &ext_u, detail, &low_b, &dummy_s, &detail_hi, resolution);
+
+                    let mut app_u = uniform;
+                    app_u.u[3] = mask_bit;
+                    app_u.p0 = [*strength, *slope_adapt, *volume_preserve, clamp_detail.max(0.01)];
+                    let out_h = self.alloc_field(scope, node_id, 0, resolution, FieldFormat::ScalarF32, "transpose-height");
+                    self.run_filter(&mut encoder, &self.cs_transpose_apply, &app_u, target, &detail_hi, mask, &out_h, resolution);
+
+                    let mut delta_u = app_u;
+                    delta_u.u[3] = mask_bit | 2u32;
+                    let out_d = self.alloc_field(scope, node_id, 1, resolution, FieldFormat::ScalarF32, "transpose-delta");
+                    self.run_filter(&mut encoder, &self.cs_transpose_apply, &delta_u, target, &detail_hi, mask, &out_d, resolution);
+
+                    outputs.push((0, out_h));
+                    outputs.push((1, out_d));
                 }
                 TerrainNode::Clamp {
                     min,
@@ -3569,6 +3778,13 @@ impl GpuEngine {
                         ColorBlendMode::Normal => 0,
                         ColorBlendMode::Multiply => 1,
                         ColorBlendMode::Overlay => 2,
+                        ColorBlendMode::Screen => 3,
+                        ColorBlendMode::SoftLight => 4,
+                        ColorBlendMode::HardLight => 5,
+                        ColorBlendMode::Darken => 6,
+                        ColorBlendMode::Lighten => 7,
+                        ColorBlendMode::Add => 8,
+                        ColorBlendMode::Difference => 9,
                     };
                     uniform.u[3] = if has_mask { 1 } else { 0 };
                     uniform.p0 = [*opacity, 0.0, 0.0, 0.0];

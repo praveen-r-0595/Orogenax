@@ -110,12 +110,19 @@ fn main() -> eframe::Result<()> {
         });
     }
 
+    let prefs = orogenax::core::AppPreferences::load_default();
+    let win_w = prefs.window_size[0].clamp(960.0, 3840.0);
+    let win_h = prefs.window_size[1].clamp(640.0, 2160.0);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Orogenax — Procedural 3D Terrain Studio")
         .with_decorations(false)
-        .with_maximized(true)
-        .with_inner_size([1320.0, 760.0])
+        .with_inner_size([win_w, win_h])
         .with_min_inner_size([960.0, 640.0]);
+    if prefs.window_fullscreen {
+        viewport = viewport.with_fullscreen(true);
+    } else if prefs.window_maximized {
+        viewport = viewport.with_maximized(true);
+    }
     if let Some(icon) = orogenax::ui::icons::app_icon_data() {
         viewport = viewport.with_icon(icon);
     }

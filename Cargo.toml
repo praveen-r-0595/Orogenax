@@ -24,6 +24,12 @@ resvg = { version = "0.45", default-features = false }
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
 
+[build-dependencies]
+resvg = { version = "0.45", default-features = false }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [[bench]]
 name = "terrain_benchmarks"
 harness = false
